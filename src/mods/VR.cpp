@@ -13362,8 +13362,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             if (repair_enabled && live_stereo_window && uevr::prospi::trace::valid_source(native)) {
                 // Pin optics and separation together on the first matching eye; never wait for a new packet.
                 if (const auto runtime = get_runtime(); runtime && runtime->is_openxr()) {
-                    std::shared_lock lock{runtime->eyes_mtx, std::try_to_lock};
-                    if (lock.owns_lock()) {
+                    std::shared_lock pose_lock{runtime->pose_mtx, std::defer_lock};
+                    // This scope relies on the full pose/optics pair. OpenXR publishes pose before optics.
+                    const bool stable_pose = repair_scope != uevr::prospi::focus_guard::AuthoredScope::near_home_ball_follow ||
+                        pose_lock.try_lock();
+                    std::shared_lock lock{runtime->eyes_mtx, std::defer_lock};
+                    if (stable_pose && lock.try_lock()) {
                         const auto left_offset = glm::length(glm::vec3{runtime->eyes[0][3]});
                         const auto right_offset = glm::length(glm::vec3{runtime->eyes[1][3]});
                         if (std::isfinite(left_offset) && std::isfinite(right_offset)) {
