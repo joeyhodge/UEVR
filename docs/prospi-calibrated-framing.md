@@ -441,6 +441,23 @@ crossing. It does not identify those pans as the post-game podium. Nearby
 in-frame samples must remain unchanged. This fallback bounds framing; it does
 not identify the subject, measure stadium collision, or alter render pacing.
 
+### Low home-plate ball-follow pan
+
+The November 28 comparison log captured the same low `(1450, -1950, 50)` cm
+rig in two home-plate pans. Field Floor ball-follow assist moved it 2800 cm,
+past the verified look-at point. The unsigned height estimate also added
+lift even though the dolly was angled upward. Nearby presentation samples
+from that rig stayed in front of the target and keep their original offsets.
+
+On the existing eBaseball Native Mode 3 Authored Focus path, this rig can now
+shorten its automatic dolly only on a fresh, substantial crossing of an
+authored target in the recorded home-plate window. Signed height recomputes
+only the lift required to keep the existing field floor and both-eye framing;
+the repair cannot add lift or lower another safety policy's floor. The fixture
+replays 12 crossing observations and 30 in-front controls from the normal log.
+Other ball follow, elevated fouls, manual offsets/overrides, ProSpi 2025,
+crowd/visibility, and performance settings are unchanged.
+
 ### Outward outfield crossings
 
 The same verified eBaseball Native Stereo path can also protect an Outfield Low

@@ -13,7 +13,7 @@ enum class Reason : uint8_t {
     off, unchanged, protected_controls, unsupported_rig, source_unavailable,
     source_mismatch, no_safe_endpoint, interview_focus, dugout_focus, dugout_height, release_hold,
     home_pan_focus, home_pan_height, dugout_entry, upward_home, podium_closeup, low_infield_closeup,
-    first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus
+    first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus, near_home_ball_follow_focus
 };
 inline const char* reason_name(Reason reason) noexcept {
     switch (reason) {
@@ -37,6 +37,7 @@ inline const char* reason_name(Reason reason) noexcept {
     case Reason::first_base_dugout: return "First-base dugout pan framing recovered";
     case Reason::automatic_focus: return "Current authored framing recovered automatically";
     case Reason::outward_outfield_focus: return "Outward outfield overshoot corrected";
+    case Reason::near_home_ball_follow_focus: return "Low home-plate pan overshoot corrected";
     default: return "Off / unsupported build";
     }
 }
@@ -49,7 +50,7 @@ struct Request {
     focus_guard::AuthoredScope recorded_pan{};
     bool allow_automatic_window{};
     focus_guard::StereoWindow stereo_window{};
-    bool ball_follow{}, allow_outward_outfield{};
+    bool ball_follow{}, allow_outward_outfield{}, allow_near_home_ball_follow{};
 };
 struct Decision {
     Reason reason{};
@@ -152,7 +153,12 @@ inline bool automatic_window_candidate(const Request& r) noexcept {
 inline std::optional<focus_guard::AuthoredScope> select(const Request& r) noexcept {
     if (!valid_request(r)) { return {}; }
     if (r.ball_follow) {
-        // Keep ball-follow out of every legacy and ground-level repair scope.
+        // Ball follow bypasses the general repairs. Each admitted rig needs its own proof.
+        if (r.allow_near_home_ball_follow && std::isfinite(r.field_floor) && r.legacy_floor == r.field_floor) {
+            constexpr auto home = focus_guard::AuthoredScope::near_home_ball_follow;
+            const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, home);
+            if (focus_guard::crossing_candidate(c, true, home)) { return home; }
+        }
         constexpr auto outward = focus_guard::AuthoredScope::outward_outfield;
         if (!r.allow_outward_outfield) { return {}; }
         const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, outward);
@@ -188,7 +194,7 @@ inline bool window_contains(const Request& r, const trace::NativeSource& native,
     const auto projection = focus_guard::project_authored_target(c, native, *selected, r.stereo_window);
     if (focus_guard::live_stereo_window_scope(*selected) && projection &&
         projection->end_z(dolly, lift) + 0.001 < double(c.floor) + 2.0) { return false; }
-    if (*selected == focus_guard::AuthoredScope::outward_outfield && lift > c.lift) { return false; }
+    if (focus_guard::no_added_lift_scope(*selected) && lift > c.lift) { return false; }
     return projection && window_contains(c, *projection, dolly, lift, eye_margin);
 }
 
@@ -221,6 +227,7 @@ inline Decision evaluate(const Request& r, const trace::NativeSource& native, fl
     case focus_guard::AuthoredScope::first_base_dugout_repair: out.reason = Reason::first_base_dugout; return out;
     case focus_guard::AuthoredScope::automatic_window: out.reason = Reason::automatic_focus; return out;
     case focus_guard::AuthoredScope::outward_outfield: out.reason = Reason::outward_outfield_focus; return out;
+    case focus_guard::AuthoredScope::near_home_ball_follow: out.reason = Reason::near_home_ball_follow_focus; return out;
     default: break;
     }
     out.reason = *selected == focus_guard::AuthoredScope::home_pan_repair ?
@@ -278,7 +285,8 @@ public:
             const auto c = geometry(r, r.camera.camera, now, r.camera.dolly, r.camera.lift, *selected);
             if (const auto p = focus_guard::project_authored_target(c, native, *selected, r.stereo_window); p && p->up_z > 0) {
                 const auto lift = float((std::max)(0.0, (double(c.floor) + 2 - p->dolly_z(allowed)) / p->up_z));
-                const bool lift_allowed = (!outward && selected != focus_guard::AuthoredScope::low_infield_closeup_repair) || lift <= c.lift;
+                const bool lift_allowed = (!focus_guard::no_added_lift_scope(*selected) &&
+                    selected != focus_guard::AuthoredScope::low_infield_closeup_repair) || lift <= c.lift;
                 if (lift_allowed &&
                     window_contains(c, *p, allowed, lift, eye_margin)) {
                     result.dolly = allowed; result.lift = lift;

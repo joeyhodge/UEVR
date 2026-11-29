@@ -7,11 +7,16 @@ namespace uevr::prospi::focus_guard {
 enum class AuthoredScope : uint8_t {
     presentation, near_home_crossing, interview_repair, dugout_repair, home_pan_repair,
     dugout_entry_repair, upward_home_repair, podium_closeup_repair, low_infield_closeup_repair,
-    first_base_corner_repair, first_base_dugout_repair, automatic_window, outward_outfield
+    first_base_corner_repair, first_base_dugout_repair, automatic_window, outward_outfield, near_home_ball_follow
 };
 
 inline bool live_stereo_window_scope(AuthoredScope scope) noexcept {
-    return scope == AuthoredScope::automatic_window || scope == AuthoredScope::outward_outfield;
+    return scope == AuthoredScope::automatic_window || scope == AuthoredScope::outward_outfield ||
+        scope == AuthoredScope::near_home_ball_follow;
+}
+
+inline bool no_added_lift_scope(AuthoredScope scope) noexcept {
+    return scope == AuthoredScope::outward_outfield || scope == AuthoredScope::near_home_ball_follow;
 }
 
 inline bool recorded_first_base_scope(AuthoredScope scope) noexcept {
@@ -144,15 +149,26 @@ inline bool outward_outfield_rig(const trace::Pose& p) noexcept {
         trace::angle_delta(p.rotation[0], 0) <= 35 && std::sin(p.rotation[1] * 0.017453292519943295f) <= -0.35f;
 }
 
+inline bool near_home_ball_follow_rig(const trace::Pose& p) noexcept {
+    // The recorded low pan from the first-base side toward home. Do not mirror
+    // this envelope or admit standing gameplay or elevated foul-ball shots.
+    return trace::valid_pose(p) && std::abs(p.location[0] - 1450) <= 10 &&
+        std::abs(p.location[1] + 1950) <= 10 && std::abs(p.location[2] - 50) <= 5 &&
+        p.rotation[0] >= 0.75f && p.rotation[0] <= 2.5f && trace::angle_delta(p.rotation[1], 122.5f) <= 5 &&
+        trace::angle_delta(p.rotation[2], 0) <= 1 && p.fov >= 7 && p.fov <= 18;
+}
+
 inline bool crossing_candidate(const Request& r, bool presentation_camera,
     AuthoredScope scope = AuthoredScope::presentation) noexcept {
     const bool outward = scope == AuthoredScope::outward_outfield;
+    const bool home_ball_follow = scope == AuthoredScope::near_home_ball_follow;
     return presentation_camera && r.enabled && r.prospi && r.mode == 3 && r.dolly_enabled &&
         r.sequencer_enabled && r.safety_enabled && r.automatic_source && !r.protected_camera &&
         (outward ? r.zone == 4 : (r.zone == 1 || r.zone == 2)) && trace::valid_pose(r.camera) && r.camera.fov >= 0.5f &&
         r.camera.fov <= (scope == AuthoredScope::near_home_crossing || scope == AuthoredScope::interview_repair ||
             scope == AuthoredScope::home_pan_repair || live_stereo_window_scope(scope) ? 60.0f : 40.0f) &&
         (!outward || (r.dolly >= 2000 && outward_outfield_rig(r.camera))) &&
+        (!home_ball_follow || (r.zone == 1 && r.dolly >= 2000 && r.dolly <= 3150 && near_home_ball_follow_rig(r.camera))) &&
         ((scope != AuthoredScope::near_home_crossing && scope != AuthoredScope::interview_repair) || near_home_crossing_rig(r.camera)) &&
         (!dugout_scope(scope) || dugout_repair_rig(r.camera)) &&
         (scope != AuthoredScope::home_pan_repair || home_pan_repair_rig(r.camera)) &&
@@ -227,6 +243,10 @@ inline std::optional<AuthoredProjection> project_authored_target(const Request& 
     if (scope == AuthoredScope::home_pan_repair &&
         (std::abs(source.look_at[0]) > 1500 || source.look_at[1] < -2000 || source.look_at[1] > 750 ||
             source.look_at[2] < -50 || source.look_at[2] > 400)) { return {}; }
+    if (scope == AuthoredScope::near_home_ball_follow &&
+        (source.look_at[0] < 20 || source.look_at[0] > 400 || source.look_at[1] < -100 || source.look_at[1] > 150 ||
+            source.look_at[2] < 90 || source.look_at[2] > 145 ||
+            source.focus_distance < 2150 || source.focus_distance > 2580)) { return {}; }
     constexpr double radians = 0.017453292519943295;
     const auto pitch = r.camera.rotation[0] * radians, yaw = r.camera.rotation[1] * radians;
     const auto roll = r.camera.rotation[2] * radians;
@@ -353,7 +373,9 @@ inline Decision bound_authored_window(const Request& r, const trace::NativeSourc
             std::abs(p.x) + eye_margin <= (p.depth - eye_margin) * p.half_width &&
             std::abs(p.y) + eye_margin <= (p.depth - eye_margin) * p.half_height;
         if (!saved_view_visible) { return out; }
-        if (outward) {
+        if (scope == AuthoredScope::near_home_ball_follow) {
+            if (remaining > -(std::max)(50.0, double(eye_margin) + 2.0)) { return out; }
+        } else if (outward) {
             // The ball-follow label alone does not identify the subject. Only a
             // proven crossing permits a change; a low but in-front focus does not.
             if (remaining > -double(eye_margin) - 2.0) { return out; }
@@ -371,7 +393,7 @@ inline Decision bound_authored_window(const Request& r, const trace::NativeSourc
     const double required_z = live_stereo_window_scope(scope) ? double(r.floor) + 2.0 :
         (std::min)((std::max)(double(r.floor), old_z), double(r.floor) + 2.0);
     const double a = (required_z - p.camera_z) / p.up_z, b = -p.forward_z / p.up_z;
-    const auto lift_limit = low_infield || outward ? r.lift : r.max_lift;
+    const auto lift_limit = low_infield || no_added_lift_scope(scope) ? r.lift : r.max_lift;
     const double width = p.half_width * 0.95, height = p.half_height * 0.95;
     struct Endpoint { float dolly{}, lift{}; };
     const auto endpoint = [&](double dolly) {

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include "ProSpiNearHomeBallFollowTests.hpp"
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1546,6 +1547,10 @@ int main(int argc, char** argv) {
         outward_outfield_repairs(read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-outward-outfield-crossing.json"));
         std::cout << "Authored framing: 5000 geometry trials, per-eye margin and shot-identity preservation passed\n";
         baseline_pan_fixtures(read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-20261010-baseline-pan.json"));
+        prospi_near_home_ball_follow_tests::run(
+            read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-20261128-low-home-ball-follow.json"),
+            require, focus_endpoint);
+        std::cout << "Low home-plate ball follow: 12 logged crossings repaired; 30 same-rig controls unchanged\n";
         std::cout << "ProSpi calibrated-framing guards passed\n";
         return 0;
     } catch (const std::exception& e) {

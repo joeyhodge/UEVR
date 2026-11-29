@@ -13145,6 +13145,11 @@ void VR::update_game_fov() {
                     const bool outward_outfield_window = is_ebaseball_pro_spirit && play_mode == ProSpiPlayCameraMode::BallFollow &&
                         safety_zone == ProSpiCameraSafetyZone::OutfieldLow && m_match_game_fov_prospi_camera_safety_outfield_rule->value() &&
                         request.automatic_source && !prospi_calibration_applied && supports_prospi_automatic_window(*this);
+                    const bool low_home_ball_follow_window = is_ebaseball_pro_spirit && field_rule &&
+                        play_mode == ProSpiPlayCameraMode::BallFollow && safety_zone == ProSpiCameraSafetyZone::FieldFloor &&
+                        prospi_preset == ProSpiCameraPreset::None && request.automatic_source && !focus_settings_protected &&
+                        !dugout_celebration_tracking_camera && !pre_celebration_line_camera &&
+                        uevr::prospi::focus_guard::near_home_ball_follow_rig(focus_pose) && supports_prospi_automatic_window(*this);
                     if (is_ebaseball_pro_spirit && (field_rule || outward_outfield_window)) {
                         // A soft Pitch/Batter label can also describe a player
                         // pan. Fixed gameplay presets remain protected; the new
@@ -13204,6 +13209,7 @@ void VR::update_game_fov() {
                                 prospi_preset != ProSpiCameraPreset::TVBroadcast && supports_prospi_automatic_window(*this),
                             .ball_follow = play_mode == ProSpiPlayCameraMode::BallFollow,
                             .allow_outward_outfield = outward_outfield_window,
+                            .allow_near_home_ball_follow = low_home_ball_follow_window,
                         };
                         if (const auto selected = uevr::prospi::repair::select(prospi_framing_repair)) {
                             prospi_native_layout = m_prospi_native_focus_probe.validated_native_layout().value_or(

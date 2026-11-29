@@ -1,0 +1,73 @@
+{
+  "description": "eBaseball 2026-11-28 low home-pan comparison log. Pose, focus and neutral endpoint are rounded log values, not per-eye captures. The test reconstructs the existing lift and uses the logged OpenXR tangent bounds.",
+  "origin": [
+    1450,
+    -1950,
+    50
+  ],
+  "base_offsets": [
+    -13.264161,
+    0,
+    5.568596
+  ],
+  "floor": 170,
+  "max_lift": 400,
+  "stereo_tangents": [
+    [
+      -1.1572031,
+      0.993744,
+      1.0542353,
+      -1.0564262
+    ],
+    [
+      -0.99332553,
+      1.1648751,
+      1.0618129,
+      -1.0478526
+    ]
+  ],
+  "samples": [
+    {"time":"23:38:11.888","native_frame":91832,"expected":"crossed","angles":[1.73,120.07,0.0],"look_at":[318.4,4.4,118.1],"fov":15.937,"aspect":1.778,"focus":2259.4,"dolly":2800.0,"neutral_origin":[57.3,455.2,338.5]},
+    {"time":"23:38:12.418","native_frame":91848,"expected":"crossed","angles":[1.68,120.28,0.0],"look_at":[298.8,22.0,116.9],"fov":14.508,"aspect":1.778,"focus":2284.4,"dolly":2800.0,"neutral_origin":[48.6,450.5,333.9]},
+    {"time":"23:38:12.952","native_frame":91864,"expected":"crossed","angles":[1.59,121.2,0.0],"look_at":[252.5,27.3,114.2],"fov":12.738,"aspect":1.778,"focus":2312.5,"dolly":2800.0,"neutral_origin":[9.8,428.1,325.3]},
+    {"time":"23:38:13.464","native_frame":91879,"expected":"crossed","angles":[1.5,122.27,0.0],"look_at":[196.7,34.9,111.3],"fov":10.997,"aspect":1.778,"focus":2348.3,"dolly":2800.0,"neutral_origin":[-34.6,401.3,316.1]},
+    {"time":"23:38:13.994","native_frame":91895,"expected":"crossed","angles":[1.46,123.39,0.0],"look_at":[143.0,32.9,110.4],"fov":9.187,"aspect":1.778,"focus":2375.7,"dolly":2800.0,"neutral_origin":[-80.5,372.0,311.8]},
+    {"time":"23:38:14.527","native_frame":91911,"expected":"crossed","angles":[1.54,124.41,0.0],"look_at":[87.7,39.2,114.6],"fov":7.511,"aspect":1.778,"focus":2411.9,"dolly":2800.0,"neutral_origin":[-121.1,344.1,319.4]},
+    {"time":"23:38:15.063","native_frame":91927,"expected":"control","angles":[1.59,125.06,0.0],"look_at":[69.4,17.2,116.7],"fov":6.348,"aspect":1.778,"focus":2404.2,"dolly":1180.2,"neutral_origin":[781.4,-997.3,172.1]},
+    {"time":"23:38:15.594","native_frame":91943,"expected":"control","angles":[1.6,125.37,0.0],"look_at":[51.8,19.7,117.6],"fov":5.715,"aspect":1.778,"focus":2416.4,"dolly":1187.3,"neutral_origin":[772.1,-995.0,172.0]},
+    {"time":"23:38:16.096","native_frame":91958,"expected":"control","angles":[1.55,125.55,0.0],"look_at":[58.6,-3.1,114.8],"fov":5.42,"aspect":1.778,"focus":2393.8,"dolly":1190.8,"neutral_origin":[767.0,-994.4,172.0]},
+    {"time":"23:38:16.631","native_frame":91974,"expected":"control","angles":[1.56,125.64,0.0],"look_at":[51.9,0.2,115.4],"fov":5.267,"aspect":1.778,"focus":2400.5,"dolly":1192.5,"neutral_origin":[764.6,-994.0,172.0]},
+    {"time":"23:38:17.130","native_frame":91989,"expected":"control","angles":[1.6,125.55,0.0],"look_at":[40.2,22.4,117.9],"fov":5.149,"aspect":1.778,"focus":2425.4,"dolly":1193.8,"neutral_origin":[765.3,-992.0,172.1]},
+    {"time":"23:38:17.629","native_frame":92004,"expected":"control","angles":[1.72,125.41,0.0],"look_at":[58.1,7.6,122.0],"fov":5.128,"aspect":1.778,"focus":2403.1,"dolly":1194.1,"neutral_origin":[767.5,-990.2,172.2]},
+    {"time":"23:38:18.165","native_frame":92020,"expected":"control","angles":[1.84,125.23,0.0],"look_at":[69.5,4.5,126.8],"fov":5.15,"aspect":1.778,"focus":2394.1,"dolly":1193.9,"neutral_origin":[770.8,-988.4,172.1]},
+    {"time":"23:38:49.893","native_frame":92944,"expected":"control","angles":[1.6,128.45,0.0],"look_at":[-78.9,-24.2,118.9],"fov":15.099,"aspect":1.778,"focus":2459.8,"dolly":1084.3,"neutral_origin":[786.0,-1113.5,172.0]},
+    {"time":"23:38:50.424","native_frame":92960,"expected":"control","angles":[1.58,128.56,-0.0],"look_at":[-77.8,-33.6,117.6],"fov":14.416,"aspect":1.778,"focus":2451.8,"dolly":1091.5,"neutral_origin":[779.7,-1109.2,172.0]},
+    {"time":"23:38:50.958","native_frame":92976,"expected":"control","angles":[1.53,128.59,0.0],"look_at":[-94.9,-14.3,116.3],"fov":13.404,"aspect":1.778,"focus":2477.5,"dolly":1102.5,"neutral_origin":[772.3,-1100.9,171.9]},
+    {"time":"23:38:51.490","native_frame":92992,"expected":"control","angles":[1.46,128.38,0.0],"look_at":[-85.4,-11.6,113.1],"fov":12.37,"aspect":1.778,"focus":2473.7,"dolly":1114.0,"neutral_origin":[768.3,-1089.3,171.9]},
+    {"time":"23:38:51.990","native_frame":93007,"expected":"control","angles":[1.37,128.09,0.0],"look_at":[-70.2,-10.6,108.9],"fov":11.446,"aspect":1.778,"focus":2464.9,"dolly":1124.2,"neutral_origin":[766.3,-1077.7,171.9]},
+    {"time":"23:38:52.490","native_frame":93022,"expected":"control","angles":[1.27,127.81,0.0],"look_at":[-65.1,2.2,104.8],"fov":10.5,"aspect":1.778,"focus":2471.8,"dolly":1134.5,"neutral_origin":[764.0,-1066.1,171.9]},
+    {"time":"23:38:53.023","native_frame":93038,"expected":"control","angles":[1.2,127.48,0.0],"look_at":[-60.2,19.6,101.9],"fov":9.457,"aspect":1.778,"focus":2482.5,"dolly":1146.0,"neutral_origin":[762.2,-1052.9,171.9]},
+    {"time":"23:38:53.523","native_frame":93053,"expected":"control","angles":[1.2,127.38,0.0],"look_at":[-47.9,10.7,101.8],"fov":8.52,"aspect":1.778,"focus":2467.9,"dolly":1156.3,"neutral_origin":[757.5,-1043.5,172.1]},
+    {"time":"23:38:54.024","native_frame":93068,"expected":"control","angles":[1.29,127.46,-0.0],"look_at":[-48.4,5.5,105.4],"fov":7.59,"aspect":1.778,"focus":2464.2,"dolly":1166.5,"neutral_origin":[750.1,-1036.5,172.1]},
+    {"time":"23:38:54.524","native_frame":93083,"expected":"control","angles":[1.4,127.46,0.0],"look_at":[-58.3,18.6,110.8],"fov":6.837,"aspect":1.778,"focus":2480.8,"dolly":1174.9,"neutral_origin":[745.1,-1030.0,172.2]},
+    {"time":"23:38:55.024","native_frame":93098,"expected":"control","angles":[1.54,127.34,0.0],"look_at":[-59.3,28.3,117.1],"fov":6.205,"aspect":1.778,"focus":2489.2,"dolly":1181.9,"neutral_origin":[742.9,-1023.2,172.2]},
+    {"time":"23:38:55.557","native_frame":93114,"expected":"control","angles":[1.71,127.48,0.0],"look_at":[-65.0,26.0,124.3],"fov":5.757,"aspect":1.778,"focus":2491.0,"dolly":1187.0,"neutral_origin":[737.7,-1021.0,172.2]},
+    {"time":"23:38:56.057","native_frame":93129,"expected":"control","angles":[1.81,127.54,0.0],"look_at":[-70.2,28.5,128.9],"fov":5.476,"aspect":1.778,"focus":2496.3,"dolly":1190.1,"neutral_origin":[735.0,-1019.4,172.1]},
+    {"time":"23:38:56.591","native_frame":93145,"expected":"control","angles":[1.88,127.54,-0.0],"look_at":[-69.7,27.2,131.9],"fov":5.279,"aspect":1.778,"focus":2495.1,"dolly":1192.3,"neutral_origin":[733.5,-1017.8,172.1]},
+    {"time":"23:38:57.090","native_frame":93160,"expected":"control","angles":[1.92,127.52,0.0],"look_at":[-66.3,24.8,133.5],"fov":5.17,"aspect":1.778,"focus":2491.2,"dolly":1193.6,"neutral_origin":[733.3,-1016.6,172.0]},
+    {"time":"23:38:57.624","native_frame":93176,"expected":"control","angles":[1.95,127.49,0.0],"look_at":[-66.7,27.6,134.7],"fov":5.092,"aspect":1.778,"focus":2493.7,"dolly":1194.4,"neutral_origin":[733.3,-1015.5,172.0]},
+    {"time":"23:38:58.157","native_frame":93192,"expected":"control","angles":[1.97,127.48,0.0],"look_at":[-62.8,23.2,135.5],"fov":5.034,"aspect":1.778,"focus":2487.9,"dolly":1195.1,"neutral_origin":[733.1,-1014.9,172.1]},
+    {"time":"23:38:58.658","native_frame":93207,"expected":"control","angles":[2.0,127.57,0.0],"look_at":[-67.2,22.1,136.8],"fov":5.006,"aspect":1.778,"focus":2489.7,"dolly":1195.4,"neutral_origin":[731.3,-1015.8,172.0]},
+    {"time":"23:38:59.191","native_frame":93223,"expected":"control","angles":[2.01,127.62,-0.0],"look_at":[-69.2,21.4,137.5],"fov":4.998,"aspect":1.778,"focus":2490.4,"dolly":1195.4,"neutral_origin":[732.3,-1018.7,253.4]},
+    {"time":"23:38:59.691","native_frame":93238,"expected":"control","angles":[2.02,127.63,0.0],"look_at":[-69.6,21.3,137.9],"fov":4.995,"aspect":1.778,"focus":2490.6,"dolly":1195.4,"neutral_origin":[732.2,-1018.8,253.8]},
+    {"time":"23:39:00.224","native_frame":93254,"expected":"control","angles":[2.02,127.63,0.0],"look_at":[-69.9,21.3,138.0],"fov":4.995,"aspect":1.778,"focus":2490.8,"dolly":1195.4,"neutral_origin":[732.1,-1018.9,253.9]},
+    {"time":"23:42:44.077","native_frame":99785,"expected":"crossed","angles":[1.47,124.66,0.0],"look_at":[63.9,54.8,112.5],"fov":15.147,"aspect":1.778,"focus":2438.1,"dolly":2800.0,"neutral_origin":[-131.5,337.4,313.2]},
+    {"time":"23:42:44.610","native_frame":99801,"expected":"crossed","angles":[1.46,124.72,0.0],"look_at":[64.8,48.6,111.8],"fov":14.334,"aspect":1.778,"focus":2432.5,"dolly":2800.0,"neutral_origin":[-134.1,335.7,311.8]},
+    {"time":"23:42:45.112","native_frame":99816,"expected":"crossed","angles":[1.44,124.84,0.0],"look_at":[68.8,34.6,110.8],"fov":13.436,"aspect":1.778,"focus":2418.7,"dolly":2800.0,"neutral_origin":[-138.6,332.7,310.4]},
+    {"time":"23:42:45.644","native_frame":99832,"expected":"crossed","angles":[1.41,124.94,0.0],"look_at":[65.0,32.7,109.4],"fov":12.419,"aspect":1.778,"focus":2419.2,"dolly":2800.0,"neutral_origin":[-142.7,330.1,307.2]},
+    {"time":"23:42:46.144","native_frame":99847,"expected":"crossed","angles":[1.36,124.98,0.0],"look_at":[62.1,33.9,107.4],"fov":11.427,"aspect":1.778,"focus":2421.9,"dolly":2800.0,"neutral_origin":[-144.4,329.2,302.5]},
+    {"time":"23:42:46.644","native_frame":99862,"expected":"crossed","angles":[1.31,125.0,0.0],"look_at":[63.0,30.9,105.1],"fov":10.442,"aspect":1.778,"focus":2418.8,"dolly":2800.0,"neutral_origin":[-145.6,328.8,297.4]},
+    {"time":"23:42:47.144","native_frame":99877,"expected":"control","angles":[1.26,125.03,0.0],"look_at":[61.8,30.1,103.2],"fov":9.455,"aspect":1.778,"focus":2418.8,"dolly":1146.0,"neutral_origin":[801.1,-1024.5,172.0]},
+    {"time":"23:42:47.678","native_frame":99893,"expected":"control","angles":[1.31,125.05,0.0],"look_at":[60.7,30.2,105.4],"fov":8.398,"aspect":1.778,"focus":2419.6,"dolly":1157.6,"neutral_origin":[794.2,-1015.3,172.1]}
+  ]
+}
