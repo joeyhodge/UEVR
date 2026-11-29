@@ -1,6 +1,9 @@
 #pragma once
 
+#include <span>
 #include "mods/vr/ParadoxDriveRHI.hpp"
+#include "fixtures/UE584StockABI.hpp"
+#include "fixtures/UE584DevelopmentABI.hpp"
 
 namespace paradoxdrive_rhi_tests {
 namespace p = uevr::paradoxdrive_rhi;
@@ -58,6 +61,81 @@ template<class Expect> void run(Expect&& expect) {
         return cursor <= builder ? std::optional<uintptr_t>{builder} : std::nullopt;
     };
     expect(discover(unique), "the native RDG overload and unique constructor reference store authorize unwrapping");
+    const auto classify = [&](std::wstring_view path, uint32_t version = 0x50008u) {
+        return p::classify_input(memory.view(), path, version, memory.base, 0x4000, render, unique, size);
+    };
+    for (const auto name : {L"ParadoxDrive-Win64-Shipping.exe", L"UnrealGame-Win64-Shipping.exe",
+            L"D:/Games/Other-Win64-Shipping.exe"}) {
+        expect(classify(name) == p::Input::VerifiedRDG,
+            "the same fully proven Shipping RDG ABI is reusable without a title-name allowlist");
+    }
+    for (const auto version : {0u, 0x4001bu, 0x50007u, 0x50009u, 0x60000u}) {
+        memory.reads = 0;
+        expect(classify(L"UnrealGame-Win64-Shipping.exe", version) == p::Input::LegacyRHI && memory.reads == 0,
+            "other engine intervals retain their original argument path with no new memory reads");
+    }
+    memory.bytes[render - memory.base] ^= 1;
+    expect(classify(L"UnrealGame-Win64-Shipping.exe") == p::Input::LegacyRHI,
+        "an unrecognized callback cannot authorize new stock argument handling");
+    expect(classify(L"ParadoxDrive-Win64-Shipping.exe") == p::Input::UnverifiedRDG,
+        "a changed known RDG title preserves its existing fail-closed protection");
+    memory.bytes[render - memory.base] ^= 1;
+    memory.bytes[builder - memory.base] ^= 1;
+    expect(classify(L"UnrealGame-Win64-Shipping.exe") == p::Input::UnverifiedRDG,
+        "a proven RDG callback with an unproven builder is never reinterpreted as a legacy command list");
+    memory.bytes[builder - memory.base] ^= 1;
+    {
+        const auto saved = memory;
+        memory.put(render, uevr::tests::ue584_stock::render_texture);
+        memory.put(builder, uevr::tests::ue584_stock::builder_prefix);
+        expect(classify(L"UnrealGame-Win64-Shipping.exe") == p::Input::VerifiedRDG,
+            "independent stock UE5.8.4 EXE/PDB bytes satisfy the unchanged callback/constructor proof");
+        memory.bytes[builder - memory.base + p::contract::builder_prefix_code.size() - 4] ^= 1;
+        expect(classify(L"UnrealGame-Win64-Shipping.exe") == p::Input::UnverifiedRDG,
+            "changing the independently captured builder reference store rejects stock unwrapping");
+        memory = saved;
+    }
+    {
+        namespace d = uevr::ue584_development::contract;
+        namespace f = uevr::tests::ue584_development;
+        const auto saved = memory;
+        memory.put(render, f::render_texture); memory.put(builder, f::builder_prefix); memory.put(other, f::builder_prefix);
+        const auto development_size = [&](uintptr_t address) -> size_t {
+            return address == render ? f::render_texture.size() :
+                address == builder || address == other ? p::development_builder_function_size : 0;
+        };
+        const auto classify_development = [&] {
+            return p::classify_input(memory.view(), L"UnrealGame.exe", 0x50008,
+                memory.base, 0x4000, render, unique, development_size);
+        };
+        expect(classify_development() == p::Input::VerifiedRDG,
+            "independent Development callback and constructor bytes authorize the separately proven immediate-list reference");
+        const auto before = memory;
+        for (const auto part : {0, 1}) {
+            const auto address = part ? builder : render;
+            const auto mask = part ? std::span<const uint8_t>{d::builder_prefix_mask} : std::span<const uint8_t>{d::render_texture_mask};
+            for (size_t i = 0; i < mask.size(); ++i) {
+                if (!mask[i]) { continue; }
+                memory = before; memory.bytes[address - memory.base + i] ^= 1;
+                expect(classify_development() != p::Input::VerifiedRDG,
+                    "changed Development argument flow, member offset or control flow cannot authorize RDG unwrapping");
+            }
+        }
+        memory = before; memory.bytes[builder-memory.base] ^= 1;
+        expect(classify_development() == p::Input::UnverifiedRDG,
+            "recognized Development RDG input never falls back to interpreting the graph as a command list");
+        memory = before;
+        expect(!p::discover_development(memory.view(), memory.base, 0x4000, render,
+            [&](uintptr_t cursor, size_t, const char*) -> std::optional<uintptr_t> {
+                return cursor <= builder ? std::optional<uintptr_t>{builder} :
+                    cursor <= other ? std::optional<uintptr_t>{other} : std::nullopt;
+            }, development_size), "ambiguous Development constructor ownership rejects");
+        size_t candidates{};
+        expect(!p::discover_development(memory.view(), memory.base, 0x4000, render,
+            [&](uintptr_t, size_t, const char*) { ++candidates; return std::optional<uintptr_t>{render+candidates}; }, development_size) &&
+            candidates == 4, "Development discovery also has a strict bounded candidate count");
+        memory = saved;
+    }
     const auto mutate = [&](uintptr_t address, const auto& code, const auto& mask, auto&& check) {
         for (size_t i = 0; i < code.size(); ++i) {
             memory.bytes[address - memory.base + i] ^= 1;

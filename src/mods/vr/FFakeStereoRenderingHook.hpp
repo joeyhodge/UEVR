@@ -329,6 +329,11 @@ public:
     void set_dedicated_ui_target(FRHITexture2D* rt, uint32_t width = 0, uint32_t height = 0);
     bool prepare_sw_zero_company_dedicated_ui_target(FRHITexture2D* rt, uint32_t width, uint32_t height);
     bool is_sw_zero_company_dedicated_ui_target_prepared(FRHITexture2D* rt) const;
+    struct MibHudTarget {
+        uintptr_t render_target{};
+        std::shared_ptr<const void> owner;
+    };
+    std::optional<MibHudTarget> try_retain_mib_hud_target(uint32_t width, uint32_t height, const char*& reason);
     bool try_get_pre57_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
     bool try_get_sw_zero_company_pinned_ui_resource(FRHITexture2D* rt, ID3D12Resource*& native) const;
     void inherit_dedicated_ui_state_from(VRRenderTargetManager_Base& source, const char* reason);
@@ -1180,6 +1185,9 @@ public:
     }
     const char* get_native_stereo_fix_status_text() const;
     bool is_native_stereo_fix_operational() const;
+    bool has_rdg_render_texture_input() const noexcept {
+        return m_render_texture_command_input.load(std::memory_order_acquire) != uevr::paradoxdrive_rhi::Input::LegacyRHI;
+    }
     bool is_hook_provenance_diagnostics_enabled() const noexcept {
         return m_hook_provenance_diagnostics.load(std::memory_order_acquire);
     }
@@ -1377,6 +1385,9 @@ private:
 
     // UGameViewportClient
     static void game_viewport_client_draw_hook(sdk::UGameViewportClient*, sdk::FViewport*, sdk::FCanvas*, void*);
+    bool attempt_hook_mib_chase_hud();
+    static void mib_chase_draw_hud_hook(void* hud);
+    static void mib_chase_draw_tile_hook(void* item, sdk::FCanvas* canvas);
 
     // FSceneViewport
     static void update_viewport_rhi_hook(void* viewport, size_t destroyed, size_t new_size_x, size_t new_size_y, size_t new_window_mode, size_t preferred_pixel_format);
@@ -1739,6 +1750,9 @@ private:
     std::unique_ptr<PointerHook> m_update_viewport_rhi_hook{};
     std::unique_ptr<PointerHook> m_viewport_get_render_target_texture_hook{};
     std::unique_ptr<PointerHook> m_viewport_destructor_hook{};
+    std::unique_ptr<PointerHook> m_mib_chase_draw_tile_hook{};
+    std::unique_ptr<PointerHook> m_mib_chase_draw_hud_hook{};
+    bool m_mib_chase_hud_attempted{};
 
     std::unique_ptr<IXRTrackingSystemHook> m_tracking_system_hook{};
 
