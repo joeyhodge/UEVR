@@ -55,7 +55,7 @@ Each block is marked with a `Quad View:` comment. Searching for `quad_view`,
 
 | Function | Change |
 | --- | --- |
-| `initialize_openxr` | Requests `XR_EXT_eye_gaze_interaction` only when Quad View with *Follow gaze* is selected, and records `eye_gaze_supported`. |
+| `initialize_openxr` | Requests `XR_EXT_eye_gaze_interaction` and `XR_FB_eye_tracking_social` only when Quad View with *Follow gaze* is selected, and records which the system supports. |
 | `update_hmd_state` | One call: `update_quad_view_cvars()`. |
 | `on_pre_engine_tick` | One call: `update_quad_view_culling(...)`. |
 | `on_draw_sidebar_entry` | Draws `draw_quad_view_ui()` under the method combo when Quad View is selected. |
