@@ -3069,6 +3069,8 @@ std::optional<std::string> VR::initialize_openxr() {
                 // loaded before this runs; switching to Quad View needs a restart.)
                 if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW && m_quad_view_follow_gaze->value()) {
                     wanted_extensions.insert(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+                    // Fallback for runtimes without EXT (Quest Pro on Meta's runtime).
+                    wanted_extensions.insert(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
                 } else {
                     spdlog::info("[QuadView] Eye gaze extension not requested (Quad View with gaze is off)");
                 }
@@ -3236,12 +3238,22 @@ std::optional<std::string> VR::initialize_openxr() {
 
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
     XrSystemEyeGazeInteractionPropertiesEXT eye_gaze_properties{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+    XrSystemEyeTrackingPropertiesFB fb_eye_tracking_properties{XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB};
     if (m_openxr->enabled_extensions.contains(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
+        eye_gaze_properties.next = system_properties.next;
         system_properties.next = &eye_gaze_properties;
+    }
+    if (m_openxr->enabled_extensions.contains(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME)) {
+        fb_eye_tracking_properties.next = system_properties.next;
+        system_properties.next = &fb_eye_tracking_properties;
     }
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
     m_openxr->eye_gaze_supported = result == XR_SUCCESS && eye_gaze_properties.supportsEyeGazeInteraction == XR_TRUE;
-    spdlog::info("[QuadView] Eye gaze interaction supported: {}", m_openxr->eye_gaze_supported);
+    m_openxr->fb_eye_tracking_supported = result == XR_SUCCESS && fb_eye_tracking_properties.supportsEyeTracking == XR_TRUE;
+    m_openxr->fb_eye_tracker = XR_NULL_HANDLE;
+    m_openxr->fb_eye_tracker_failed = false;
+    spdlog::info("[QuadView] Eye gaze interaction supported: {} (FB eye tracking fallback: {})",
+        m_openxr->eye_gaze_supported, m_openxr->fb_eye_tracking_supported);
 
     if (result != XR_SUCCESS) {
         m_openxr->error = "Could not get system properties: " + m_openxr->get_result_string(result);

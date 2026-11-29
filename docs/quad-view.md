@@ -31,8 +31,10 @@ in [Quad View on UE4 and UE5](quad-view-ue4-ue5.md).
   sharp-area shapes and an optional outline. On D3D12 the compose draws
   straight into the headset's swapchain image.
 - **Eye tracking is optional.** When the runtime exposes
-  `XR_EXT_eye_gaze_interaction` (for example Pimax Crystal), the sharp window
-  follows the gaze. Without it the window stays centred, or where the offset
+  `XR_EXT_eye_gaze_interaction` (Steam Frame, Pimax, Varjo, Virtual Desktop,
+  SteamVR eye-tracking drivers), the sharp window follows the gaze. Where it
+  does not, `XR_FB_eye_tracking_social` is used as a fallback (Quest Pro on
+  Meta's own PC runtime; untested). The panel shows which source is in use. Without it the window stays centred, or where the offset
   sliders put it. Turn *Follow gaze* on and restart the game: the extension is
   requested when the runtime starts.
 

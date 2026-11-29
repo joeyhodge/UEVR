@@ -81,6 +81,7 @@ Each block is marked with a `Quad View:` comment. Searching for `quad_view`,
 | --- | --- |
 | `PipelineState` | `quad` / `quad_set`: the frame's `quadview::FrameSnapshot`. |
 | `initialize_actions` | Creates the eye gaze action and space when the extension is enabled. |
+| `ensure_fb_eye_tracker` (new), `OpenXREyeTrackingFB.hpp` (new) | Fallback gaze source `XR_FB_eye_tracking_social`, used only when EXT is unavailable. The bundled OpenXR 1.0.22 headers predate it, so the declarations are copied from the Khronos header. |
 | `update_poses` | One call: `update_quad_view_gaze(display_time, pipeline_state)`. |
 | `update_quad_view_gaze` (new) | Samples and filters the gaze, places the sharp windows, stores the snapshot with the frame. |
 | `get_game_quad_snapshot`, `get_render_quad_snapshot` (new) | Look a snapshot up by frame number, for the game thread and for the compose. |

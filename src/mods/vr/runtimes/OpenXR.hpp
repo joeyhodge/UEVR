@@ -32,6 +32,7 @@
 
 #include "VRRuntime.hpp"
 #include "../QuadView.hpp"
+#include "OpenXREyeTrackingFB.hpp"
 
 namespace runtimes{
 struct OpenXR final : public VRRuntime {
@@ -260,10 +261,28 @@ public:
     XrSpace view_space{XR_NULL_HANDLE}; // for generating view matrices
     XrSystemId system{XR_NULL_SYSTEM_ID};
 
-    // Quad View eye tracking (XR_EXT_eye_gaze_interaction).
+    // Quad View eye tracking. XR_EXT_eye_gaze_interaction is the main source
+    // (Steam Frame, Pimax, Varjo, Virtual Desktop, SteamVR drivers);
+    // XR_FB_eye_tracking_social is the fallback where EXT is missing (Quest Pro
+    // on Meta's PC runtime). See OpenXREyeTrackingFB.hpp.
     bool eye_gaze_supported{false};
     XrAction eye_gaze_action{XR_NULL_HANDLE};
     XrSpace eye_gaze_space{XR_NULL_HANDLE};
+    bool fb_eye_tracking_supported{false};
+    XrEyeTrackerFB fb_eye_tracker{XR_NULL_HANDLE};
+    XrSession fb_eye_tracker_session{XR_NULL_HANDLE}; // the tracker dies with its session
+    bool fb_eye_tracker_failed{false};
+    PFN_xrGetEyeGazesFB fb_get_eye_gazes{nullptr};
+    const char* quad_gaze_source{"none"}; // what fed the last gaze sample, for the panel
+
+    // Creates the FB eye tracker on first use (needs a session). Returns false
+    // when the fallback is not available.
+    bool ensure_fb_eye_tracker();
+
+    // Any gaze source this session can read from.
+    bool has_gaze_source() const {
+        return (eye_gaze_supported && eye_gaze_space != XR_NULL_HANDLE) || fb_eye_tracking_supported;
+    }
     mutable std::mutex quad_mtx{};
     uevr::quadview::GazeFilter quad_gaze{};
     uevr::quadview::FrameSnapshot quad_current{};

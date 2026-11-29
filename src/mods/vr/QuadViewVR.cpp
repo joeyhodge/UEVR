@@ -311,10 +311,10 @@ void VR::draw_quad_view_ui() {
             m_quad_view_gaze_smoothing_ms->draw("Gaze smoothing (ms, 0 = raw)");
             m_quad_view_gaze_dead_zone->draw("Gaze dead zone");
 
-            if (!m_openxr->eye_gaze_supported) {
+            if (!m_openxr->has_gaze_source()) {
                 ImGui::TextColored(warn, "Eye tracking: not started. Restart the game (or reinitialize the runtime) after turning gaze on.");
             } else if (m_openxr->is_quad_gaze_tracking()) {
-                ImGui::TextColored(good, "Eye tracking: following your gaze");
+                ImGui::TextColored(good, "Eye tracking: following your gaze (%s)", m_openxr->quad_gaze_source);
             } else {
                 ImGui::TextColored(warn, "Eye tracking: no gaze right now (eyes closed, or tracking not started)");
             }
@@ -417,8 +417,7 @@ void VR::draw_quad_view_ui() {
 }
 
 bool VR::is_quad_view_gaze_available() const {
-    return m_quad_view_follow_gaze->value() && has_quad_view_openxr() && m_openxr->eye_gaze_supported &&
-        m_openxr->eye_gaze_space != XR_NULL_HANDLE;
+    return m_quad_view_follow_gaze->value() && has_quad_view_openxr() && m_openxr->has_gaze_source();
 }
 
 bool VR::has_quad_view_openxr() const {

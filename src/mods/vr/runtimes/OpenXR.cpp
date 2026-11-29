@@ -4466,6 +4466,42 @@ void OpenXR::log_frame_timing_stats_if_needed() {
     }
 }
 
+bool OpenXR::ensure_fb_eye_tracker() {
+    if (!this->fb_eye_tracking_supported || this->fb_eye_tracker_failed || this->session == XR_NULL_HANDLE) {
+        return false;
+    }
+
+    // A tracker belongs to the session it was made for and is destroyed with it.
+    if (this->fb_eye_tracker != XR_NULL_HANDLE && this->fb_eye_tracker_session == this->session) {
+        return true;
+    }
+
+    this->fb_eye_tracker = XR_NULL_HANDLE;
+
+    PFN_xrCreateEyeTrackerFB create{nullptr};
+    if (xrGetInstanceProcAddr(this->instance, "xrCreateEyeTrackerFB", (PFN_xrVoidFunction*)&create) != XR_SUCCESS ||
+        xrGetInstanceProcAddr(this->instance, "xrGetEyeGazesFB", (PFN_xrVoidFunction*)&this->fb_get_eye_gazes) != XR_SUCCESS ||
+        create == nullptr || this->fb_get_eye_gazes == nullptr)
+    {
+        spdlog::warn("[QuadView] XR_FB_eye_tracking_social functions not found; FB gaze fallback off");
+        this->fb_eye_tracker_failed = true;
+        return false;
+    }
+
+    XrEyeTrackerCreateInfoFB info{XR_TYPE_EYE_TRACKER_CREATE_INFO_FB};
+    if (const auto r = create(this->session, &info, &this->fb_eye_tracker); r != XR_SUCCESS) {
+        // Usually eye tracking is off or not permitted in the runtime's settings.
+        spdlog::warn("[QuadView] FB eye tracker could not be created: {}", this->get_result_string(r));
+        this->fb_eye_tracker = XR_NULL_HANDLE;
+        this->fb_eye_tracker_failed = true;
+        return false;
+    }
+
+    this->fb_eye_tracker_session = this->session;
+    spdlog::info("[QuadView] Eye gaze from XR_FB_eye_tracking_social (fallback)");
+    return true;
+}
+
 void OpenXR::update_quad_view_gaze(XrTime display_time, PipelineState& state) {
     const auto& vr = VR::get();
 
@@ -4522,6 +4558,43 @@ void OpenXR::update_quad_view_gaze(XrTime display_time, PipelineState& state) {
                 if (q::gaze_to_eye_tangent(g, {eo.x, eo.y, eo.z, eo.w}, gx[eye], gy[eye])) {
                     mask |= 1u << eye;
                 }
+            }
+
+            if (mask != 0) {
+                this->quad_gaze_source = "XR_EXT_eye_gaze_interaction";
+            }
+        }
+    }
+
+    // Fallback: XR_FB_eye_tracking_social, read only when the EXT source gave
+    // nothing. It reports one gaze pose per eye, in the view space here.
+    if (follow && mask == 0 && this->view_space != XR_NULL_HANDLE &&
+        !(this->eye_gaze_supported && this->eye_gaze_space != XR_NULL_HANDLE) && ensure_fb_eye_tracker())
+    {
+        XrEyeGazesInfoFB info{XR_TYPE_EYE_GAZES_INFO_FB};
+        info.baseSpace = this->view_space;
+        info.time = display_time;
+        XrEyeGazesFB gazes{XR_TYPE_EYE_GAZES_FB};
+
+        if (this->fb_get_eye_gazes(this->fb_eye_tracker, &info, &gazes) == XR_SUCCESS) {
+            if (gazes.time != 0 && display_time > gazes.time) {
+                gaze_sample_age_ms = std::clamp((double)(display_time - gazes.time) / 1'000'000.0, 0.0, 1000.0);
+            }
+
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                const auto& g = gazes.gaze[eye];
+                if (g.isValid != XR_TRUE) {
+                    continue;
+                }
+                const auto& o = g.gazePose.orientation;
+                const auto& eo = this->views[eye].pose.orientation;
+                if (q::gaze_to_eye_tangent({o.x, o.y, o.z, o.w}, {eo.x, eo.y, eo.z, eo.w}, gx[eye], gy[eye])) {
+                    mask |= 1u << eye;
+                }
+            }
+
+            if (mask != 0) {
+                this->quad_gaze_source = "XR_FB_eye_tracking_social";
             }
         }
     }
