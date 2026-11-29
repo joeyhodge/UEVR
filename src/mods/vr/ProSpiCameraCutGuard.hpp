@@ -27,6 +27,7 @@ struct Snapshot {
     focus_guard::AuthoredScope scope{};
     repair::Request framing_repair{};
     bool framing_identity_only{};
+    uintptr_t observation_pcm{};
 };
 
 enum class Status : uint8_t { unchanged, unavailable, stale, discontinuity, authored_focus, identity_changed, authored_window, revalidated };

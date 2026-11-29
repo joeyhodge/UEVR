@@ -43,6 +43,7 @@
 #include "vr/ProSpiCelebrationFraming.hpp"
 #include "vr/ProSpiCameraCutGuard.hpp"
 #include "vr/ProSpiCameraMatching.hpp"
+#include "vr/ProSpiBookkeeping.hpp"
 #include "vr/ProSpiCameraReturnSmoothing.hpp"
 #include "vr/ProSpiRoofVisibility.hpp"
 #include "vr/ProSpiPlayerVisibility.hpp"
@@ -465,7 +466,7 @@ public:
         uevr::prospi::repair::Reason repair_reason{};
     };
     bool uses_prospi_camera_cut_guard() const;
-    CameraViewOffsets get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame) const;
+    CameraViewOffsets get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame, bool primary_eye) const;
 
     auto get_world_scale() const {
         return m_world_scale->value();
@@ -1822,6 +1823,10 @@ private:
     const ModSlider::Ptr m_match_game_fov_prospi_camera_safety_outfield_y_max{ ModSlider::create(generate_name("MatchGameFOVProSpiCameraSafetyOutfieldYMax"), -20000.0f, 5000.0f, -6000.0f) };
     const ModToggle::Ptr m_match_game_fov_prospi_auto_camera_sequencer{ ModToggle::create(generate_name("MatchGameFOVProSpiAutoCameraSequencer"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_native_focus_guard{ ModToggle::create(generate_name("MatchGameFOVProSpiNativeFocusGuard"), false) };
+    const ModCombo::Ptr m_prospi_subject_framing_ebaseball{ ModCombo::create(
+        generate_name("ProSpiSubjectFramingEBaseball"), {"Off", "Observe", "Correct"}, 0, true) };
+    const ModCombo::Ptr m_prospi_subject_framing_2025{ ModCombo::create(
+        generate_name("ProSpiSubjectFraming2025"), {"Off", "Observe", "Correct"}, 0, true) };
     const ModToggle::Ptr m_prospi_camera_trace_enabled{ ModToggle::create(generate_name("ProSpiCameraTrace"), false) };
     const ModCombo::Ptr m_prospi_camera_trace_detail{ ModCombo::create(generate_name("ProSpiCameraTraceDetail"), s_prospi_camera_trace_detail_names, 0) };
     const ModKey::Ptr m_prospi_camera_trace_bad_key{ ModKey::create(generate_name("ProSpiCameraTraceBadKey"), VK_F6) };
@@ -2161,6 +2166,7 @@ private:
     void attempt_hook_prospi_max_tick_rate();
     static void prospi_max_tick_rate_hook(safetyhook::Context& ctx);
     void attempt_hook_prospi_spectator_world_cull();
+    void publish_prospi_world_cull_settings();
     static void prospi_spectator_world_cull_hook(safetyhook::Context& ctx);
     float get_game_fov() const;
     float get_game_fov_scale(float base_half_fov) const;
@@ -2313,6 +2319,8 @@ public:
             *m_match_game_fov_prospi_camera_safety_outfield_y_max,
             *m_match_game_fov_prospi_auto_camera_sequencer,
             *m_match_game_fov_prospi_native_focus_guard,
+            *m_prospi_subject_framing_ebaseball,
+            *m_prospi_subject_framing_2025,
             *m_prospi_camera_trace_enabled,
             *m_prospi_camera_trace_detail,
             *m_prospi_camera_trace_bad_key,
@@ -2483,6 +2491,28 @@ private:
     mutable uint64_t m_prospi_last_view_identity_time{};
     mutable std::atomic<int32_t> m_prospi_current_view_status{0};
     mutable std::atomic<int32_t> m_prospi_framing_repair_status{0};
+    struct ProSpiSubjectObservation {
+        uevr::prospi::trace::Pose input{};
+        uevr::prospi::trace::NativeSource authored{};
+        std::array<float, 3> offsets{}, manual{};
+        std::array<std::array<float, 4>, 2> xr_tangents{};
+        uint64_t time_ns{}, frame{}, epoch{};
+        int32_t edition{}, request{}, offset_status{};
+        bool automatic{}, matched{}, optics{};
+    };
+    void identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout);
+    void observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uint64_t frame, uint64_t now,
+        const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const;
+    void flush_prospi_subject_observation();
+    void draw_prospi_subject_framing();
+    std::atomic<int32_t> m_prospi_subject_edition{}; // 0 = pending, -1 = unrecognized.
+    std::atomic_bool m_prospi_subject_validate_requested{};
+    std::array<std::atomic<int32_t>, 2> m_prospi_subject_modes{};
+    uevr::prospi::trace::native::Layout m_prospi_subject_layout{};
+    mutable std::mutex m_prospi_subject_observation_mutex{};
+    mutable std::atomic_bool m_prospi_subject_sample_ready{};
+    mutable ProSpiSubjectObservation m_prospi_subject_sample{};
+    mutable uint64_t m_prospi_subject_last_sample{};
     std::atomic<bool> m_game_fov_valid{false};
     std::atomic<int32_t> m_match_game_fov_prospi_preset{0};
     std::atomic<float> m_match_game_fov_prospi_actual_min_active{0.0f};
@@ -2511,17 +2541,14 @@ private:
         std::string preset_name{};
         glm::vec3 location{};
         glm::vec3 rotation{};
-        float raw_fov{0.0f};
-        float actual_min_fov{0.0f};
-        float projection_multiplier{1.0f};
-        float dolly_distance{0.0f};
-        float effective_fov{0.0f};
-        bool calibration_applied{false};
-        bool wrote_fov{false};
+        uevr::prospi::bookkeeping::CutValues values{};
         uint64_t sequence{0};
-        std::chrono::steady_clock::time_point last_seen{};
     };
     std::mutex m_prospi_camera_history_mtx{};
+    std::atomic<uint64_t> m_prospi_camera_history_revision{};
+    uevr::prospi::bookkeeping::CutValues m_prospi_camera_history_front_values{};
+    std::vector<ProSpiCameraCutHistoryEntry> m_prospi_camera_history_ui_snapshot{};
+    uint64_t m_prospi_camera_history_ui_revision{};
     uevr::prospi::trace::Recorder m_prospi_camera_trace{};
     uevr::prospi::trace::SamplingPolicy m_prospi_camera_trace_sampling{};
     uevr::prospi::trace::CameraProbe m_prospi_camera_trace_probe{};
@@ -2772,6 +2799,7 @@ private:
     std::atomic<uint64_t> m_prospi_frame_pace_reassert_count{0};
     safetyhook::MidHook m_prospi_spectator_world_cull_hook{};
     bool m_prospi_spectator_world_cull_hook_attempted{false};
+    uevr::prospi::bookkeeping::WorldCullChanges m_prospi_world_cull_changes{};
     std::atomic<bool> m_prospi_spectator_world_cull_hooked{false};
     std::atomic<bool> m_prospi_spectator_world_cull_layout_validated{false};
     std::atomic<bool> m_prospi_spectator_world_cull_override_enabled{false};

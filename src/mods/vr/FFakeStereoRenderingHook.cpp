@@ -32312,7 +32312,8 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         vr->set_pre_flattened_rotation(glm::identity<glm::quat>());
     }
 
-    const auto camera_offsets = vr->uses_prospi_camera_cut_guard() ? vr->get_camera_view_offsets(trace_pose(), g_frame_count) :
+    const auto camera_offsets = vr->uses_prospi_camera_cut_guard() ? vr->get_camera_view_offsets(trace_pose(), g_frame_count,
+        true_index == 0 && !is_full_pass && !g_hook->m_inside_manual_view_offset) :
         VR::CameraViewOffsets{vr->get_camera_forward_offset(), vr->get_camera_right_offset(), vr->get_camera_up_offset()};
     const auto camera_forward_offset = camera_offsets.forward;
     const auto camera_right_offset = camera_offsets.right;

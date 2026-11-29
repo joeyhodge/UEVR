@@ -4,6 +4,7 @@
 #include "vr/ProSpiNativeFocusGuard.hpp"
 #include "vr/ProSpiAuthoredTargetGuard.hpp"
 #include "vr/ProSpiNativeCameraLayout.hpp"
+#include "vr/ProSpiSubjectFraming.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
 #include "vr/StockFrameBindingMigration.hpp"
@@ -6188,6 +6189,42 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
     return true;
 }
 
+void VR::publish_prospi_world_cull_settings() {
+    using uevr::prospi::bookkeeping::WorldCullValues;
+    const bool enabled = is_prospi_executable() && m_match_game_fov_prospi_spectator_world_cull_override->value();
+    m_prospi_world_cull_changes.update(enabled, [&] {
+        return WorldCullValues{
+            m_match_game_fov_prospi_spectator_world_cull_horizontal_scale->value(),
+            m_match_game_fov_prospi_spectator_world_cull_vertical_scale->value(),
+            m_match_game_fov_prospi_spectator_world_cull_horizontal_cap->value(),
+            m_match_game_fov_prospi_spectator_world_cull_vertical_cap->value(),
+            m_match_game_fov_prospi_spectator_world_cull_lod_slope_scale->value(),
+            m_match_game_fov_prospi_spectator_world_cull_lod_bias_offset->value(),
+            m_match_game_fov_prospi_spectator_world_cull_horizontal_cap_enabled->value(),
+            m_match_game_fov_prospi_spectator_world_cull_vertical_cap_enabled->value(),
+            m_match_game_fov_prospi_spectator_world_cull_expand_depth->value(),
+            m_match_game_fov_prospi_spectator_world_cull_lod_override->value(),
+        };
+    }, [&](const std::optional<WorldCullValues>& settings) {
+        if (settings) {
+            m_prospi_spectator_world_cull_horizontal_scale.store(settings->horizontal_scale, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_vertical_scale.store(settings->vertical_scale, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_horizontal_cap.store(settings->horizontal_cap, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_vertical_cap.store(settings->vertical_cap, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_horizontal_cap_enabled.store(settings->horizontal_cap_enabled, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_vertical_cap_enabled.store(settings->vertical_cap_enabled, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_expand_depth_enabled.store(settings->expand_depth, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_lod_override_enabled.store(settings->lod_override, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_lod_slope_scale.store(settings->lod_slope_scale, std::memory_order_relaxed);
+            m_prospi_spectator_world_cull_lod_bias_offset.store(settings->lod_bias_offset, std::memory_order_relaxed);
+        }
+        m_prospi_spectator_world_cull_override_enabled.store(settings.has_value(), std::memory_order_release);
+    });
+    if (enabled && !m_prospi_spectator_world_cull_hook_attempted) {
+        attempt_hook_prospi_spectator_world_cull();
+    }
+}
+
 void VR::attempt_hook_prospi_spectator_world_cull() {
     if (m_prospi_spectator_world_cull_hook_attempted || !is_prospi_executable()) {
         return;
@@ -6233,7 +6270,7 @@ void VR::prospi_spectator_world_cull_hook(safetyhook::Context& ctx) {
     }
 
     auto* vr = g_framework->vr().get();
-    if (!vr->m_prospi_spectator_world_cull_override_enabled.load(std::memory_order_relaxed)) {
+    if (!vr->m_prospi_spectator_world_cull_override_enabled.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -7761,6 +7798,7 @@ void VR::update_prospi_frame_pace_override(sdk::UGameEngine* engine) {
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     service_mono_transition_game_thread();
     ZoneScopedN(__FUNCTION__);
+    flush_prospi_subject_observation();
     update_prospi_player_visibility_guard(engine);
 
     // Exact Native selection excludes optional Mono/DIBR modes on every branch.
@@ -7941,43 +7979,7 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     update_statistics_overlay(engine);
     update_prospi_frame_pace_override(engine);
 
-    const auto prospi_world_cull_override =
-        is_prospi_executable() && m_match_game_fov_prospi_spectator_world_cull_override->value();
-    m_prospi_spectator_world_cull_override_enabled.store(prospi_world_cull_override, std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_horizontal_scale.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_horizontal_scale->value(), 0.001f, 128.0f),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_vertical_scale.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_vertical_scale->value(), 0.001f, 128.0f),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_horizontal_cap_enabled.store(
-        prospi_world_cull_override && m_match_game_fov_prospi_spectator_world_cull_horizontal_cap_enabled->value(),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_horizontal_cap.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_horizontal_cap->value(), 0.01f, 64.0f),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_vertical_cap_enabled.store(
-        prospi_world_cull_override && m_match_game_fov_prospi_spectator_world_cull_vertical_cap_enabled->value(),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_vertical_cap.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_vertical_cap->value(), 0.01f, 64.0f),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_expand_depth_enabled.store(
-        prospi_world_cull_override && m_match_game_fov_prospi_spectator_world_cull_expand_depth->value(),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_lod_override_enabled.store(
-        prospi_world_cull_override && m_match_game_fov_prospi_spectator_world_cull_lod_override->value(),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_lod_slope_scale.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_lod_slope_scale->value(), 0.0625f, 4.0f),
-        std::memory_order_relaxed);
-    m_prospi_spectator_world_cull_lod_bias_offset.store(
-        std::clamp(m_match_game_fov_prospi_spectator_world_cull_lod_bias_offset->value(), -8.0f, 8.0f),
-        std::memory_order_relaxed);
-
-    if (prospi_world_cull_override) {
-        attempt_hook_prospi_spectator_world_cull();
-    }
+    publish_prospi_world_cull_settings();
 
     update_prospi_camera_trace_control();
     update_game_fov();
@@ -10772,15 +10774,12 @@ void VR::update_game_fov() {
 
         m_camera_cut_state = {};
 
-        {
-            std::scoped_lock history_lock{m_prospi_camera_history_mtx};
-            m_prospi_last_recorded_camera_id.clear();
-            m_prospi_last_recorded_preset = (int32_t)ProSpiCameraPreset::None;
-            m_prospi_last_recorded_location = {};
-            m_prospi_last_recorded_rotation = {};
-            m_prospi_last_recorded_raw_fov = 0.0f;
-            m_prospi_last_recorded_time = {};
-        }
+        m_prospi_last_recorded_camera_id.clear();
+        m_prospi_last_recorded_preset = (int32_t)ProSpiCameraPreset::None;
+        m_prospi_last_recorded_location = {};
+        m_prospi_last_recorded_rotation = {};
+        m_prospi_last_recorded_raw_fov = 0.0f;
+        m_prospi_last_recorded_time = {};
     };
 
     if (!m_match_game_fov->value()) {
@@ -12583,71 +12582,52 @@ void VR::update_game_fov() {
     }
 
     if (is_prospi && location.has_value() && rotation.has_value() && !prospi_camera_id.empty()) {
+        using namespace uevr::prospi::bookkeeping;
         const auto now = std::chrono::steady_clock::now();
-        std::scoped_lock _{m_prospi_camera_history_mtx};
-
-        const auto location_delta = glm::distance(*location, m_prospi_last_recorded_location);
-        const auto yaw_delta = normalize_angle_delta(rotation->y, m_prospi_last_recorded_rotation.y);
-        const auto pitch_delta = std::abs(rotation->x - m_prospi_last_recorded_rotation.x);
-        const auto fov_delta = std::abs(raw_fov - m_prospi_last_recorded_raw_fov);
-        const auto elapsed_ms = m_prospi_last_recorded_time.time_since_epoch().count() == 0
-            ? 1000
-            : (int)std::chrono::duration_cast<std::chrono::milliseconds>(now - m_prospi_last_recorded_time).count();
-
+        // Cut detection and the published head's values are game-thread owned.
         const auto should_record =
             m_prospi_last_recorded_camera_id.empty() ||
             prospi_camera_id != m_prospi_last_recorded_camera_id ||
             (int32_t)prospi_preset != m_prospi_last_recorded_preset ||
-            (elapsed_ms >= 150 &&
-             (location_delta >= 750.0f ||
-              yaw_delta >= 8.0f ||
-              pitch_delta >= 6.0f ||
-              fov_delta >= 1.0f));
-
-        if (should_record) {
-            ProSpiCameraCutHistoryEntry entry{};
-            entry.camera_id = prospi_camera_id;
-            entry.preset_name = get_prospi_camera_preset_name(prospi_preset);
-            entry.location = *location;
-            entry.rotation = *rotation;
-            entry.raw_fov = raw_fov;
-            entry.actual_min_fov = active_prospi_actual_min_fov;
-            entry.projection_multiplier = active_fov_multiplier;
-            entry.dolly_distance = active_dolly_distance;
-            entry.effective_fov = effective_fov;
-            entry.calibration_applied = prospi_calibration_applied;
-            entry.wrote_fov = wrote_prospi_fov;
-            entry.sequence = ++m_prospi_camera_cut_sequence;
-            entry.last_seen = now;
-
-            if (!m_prospi_camera_cut_history.empty() &&
-                m_prospi_camera_cut_history.front().camera_id == entry.camera_id &&
-                m_prospi_camera_cut_history.front().preset_name == entry.preset_name) {
-                m_prospi_camera_cut_history.front() = entry;
-            } else {
-                m_prospi_camera_cut_history.push_front(std::move(entry));
-                while (m_prospi_camera_cut_history.size() > 64) {
-                    m_prospi_camera_cut_history.pop_back();
+            (now - m_prospi_last_recorded_time >= std::chrono::milliseconds{150} &&
+             (glm::distance(*location, m_prospi_last_recorded_location) >= 750.0f ||
+              normalize_angle_delta(rotation->y, m_prospi_last_recorded_rotation.y) >= 8.0f ||
+              std::abs(rotation->x - m_prospi_last_recorded_rotation.x) >= 6.0f ||
+              std::abs(raw_fov - m_prospi_last_recorded_raw_fov) >= 1.0f));
+        const CutValues values{raw_fov, active_prospi_actual_min_fov, active_fov_multiplier, active_dolly_distance};
+        const auto write = history_write(should_record, m_prospi_camera_history_front_values, values);
+        if (write != HistoryWrite::none) {
+            std::scoped_lock lock{m_prospi_camera_history_mtx};
+            if (write == HistoryWrite::record_cut) {
+                ProSpiCameraCutHistoryEntry entry{
+                    .camera_id = prospi_camera_id, .preset_name = get_prospi_camera_preset_name(prospi_preset),
+                    .location = *location, .rotation = *rotation, .values = values, .sequence = ++m_prospi_camera_cut_sequence,
+                };
+                if (!m_prospi_camera_cut_history.empty() &&
+                    m_prospi_camera_cut_history.front().camera_id == entry.camera_id &&
+                    m_prospi_camera_cut_history.front().preset_name == entry.preset_name) {
+                    m_prospi_camera_cut_history.front() = std::move(entry);
+                } else {
+                    m_prospi_camera_cut_history.push_front(std::move(entry));
+                    while (m_prospi_camera_cut_history.size() > 64) {
+                        m_prospi_camera_cut_history.pop_back();
+                    }
                 }
-            }
 
-            m_prospi_last_recorded_camera_id = prospi_camera_id;
-            m_prospi_last_recorded_preset = (int32_t)prospi_preset;
-            m_prospi_last_recorded_location = *location;
-            m_prospi_last_recorded_rotation = *rotation;
-            m_prospi_last_recorded_raw_fov = raw_fov;
-            m_prospi_last_recorded_time = now;
-        } else if (!m_prospi_camera_cut_history.empty() &&
-                   m_prospi_camera_cut_history.front().camera_id == prospi_camera_id) {
-            auto& entry = m_prospi_camera_cut_history.front();
-            entry.last_seen = now;
-            entry.raw_fov = raw_fov;
-            entry.actual_min_fov = active_prospi_actual_min_fov;
-            entry.projection_multiplier = active_fov_multiplier;
-            entry.dolly_distance = active_dolly_distance;
-            entry.effective_fov = effective_fov;
-            entry.calibration_applied = prospi_calibration_applied;
-            entry.wrote_fov = wrote_prospi_fov;
+                m_prospi_last_recorded_camera_id = prospi_camera_id;
+                m_prospi_last_recorded_preset = (int32_t)prospi_preset;
+                m_prospi_last_recorded_location = *location;
+                m_prospi_last_recorded_rotation = *rotation;
+                m_prospi_last_recorded_raw_fov = raw_fov;
+                m_prospi_last_recorded_time = now;
+                m_prospi_camera_history_front_values = values;
+                m_prospi_camera_history_revision.fetch_add(1, std::memory_order_release);
+            } else if (!m_prospi_camera_cut_history.empty() &&
+                       m_prospi_camera_cut_history.front().camera_id == prospi_camera_id) {
+                m_prospi_camera_cut_history.front().values = values;
+                m_prospi_camera_history_front_values = values;
+                m_prospi_camera_history_revision.fetch_add(1, std::memory_order_release);
+            }
         }
     }
 
@@ -13253,6 +13233,7 @@ void VR::update_game_fov() {
         m_game_fov_dolly_offset.store(dolly_offset, std::memory_order_relaxed);
         if (is_prospi && location && rotation && m_match_game_fov_prospi_native_focus_guard->value() &&
             m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3) {
+            identify_prospi_subject_edition(prospi_native_layout);
             const auto source = (ProSpiAutoCameraSource)m_prospi_auto_camera_sequencer_source.load(std::memory_order_relaxed);
             uevr::prospi::shot::Identity shot_identity{};
             const auto published_at = uevr::prospi::trace::Recorder::clock_ns();
@@ -13286,6 +13267,7 @@ void VR::update_game_fov() {
                 .scope = prospi_authored_scope,
                 .framing_repair = prospi_framing_repair,
                 .framing_identity_only = prospi_framing_identity_only,
+                .observation_pcm = (uintptr_t)pcm,
             }, prospi_cut_epoch);
         }
         if (trace_camera) { trace_camera->dolly_after = dolly_offset; }
@@ -13302,7 +13284,7 @@ bool VR::uses_prospi_camera_cut_guard() const {
         m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3 && is_prospi_executable();
 }
 
-VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame) const {
+VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame, bool primary_eye) const {
     const CameraViewOffsets legacy{get_camera_forward_offset(), get_camera_right_offset(), get_camera_up_offset()};
     if (!uses_prospi_camera_cut_guard()) {
         m_prospi_current_view_status.store(0, std::memory_order_relaxed);
@@ -13311,6 +13293,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
     }
     const auto snapshot = m_prospi_camera_cut_offsets.read();
     const auto now = uevr::prospi::trace::Recorder::clock_ns();
+    const auto observed = [&](CameraViewOffsets result) {
+        if (primary_eye && snapshot) {
+            observe_prospi_subject_view(input, frame, now, *snapshot, result);
+        }
+        return result;
+    };
     auto decision = snapshot ? uevr::prospi::cut_guard::evaluate(*snapshot, input, now) :
         uevr::prospi::cut_guard::Decision{uevr::prospi::cut_guard::Status::unavailable};
     const auto base_forward = m_camera_forward_offset->value(), base_up = m_camera_up_offset->value();
@@ -13328,7 +13316,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
     if (snapshot && !snapshot->automatic && !repair_enabled) {
         m_prospi_current_view_status.store(0, std::memory_order_relaxed);
         m_prospi_framing_repair_status.store(0, std::memory_order_relaxed);
-        return legacy;
+        return observed(legacy);
     }
     if (snapshot && (!snapshot->framing_identity_only || repair_enabled) &&
         snapshot->publisher_thread == GetCurrentThreadId() && snapshot->identity.valid &&
@@ -13408,8 +13396,134 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
     }
     m_prospi_current_view_status.store((int32_t)decision.status, std::memory_order_relaxed);
     m_prospi_framing_repair_status.store((int32_t)decision.repair_reason, std::memory_order_relaxed);
-    return {base_forward + decision.dolly, legacy.right,
-        base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason};
+    return observed({base_forward + decision.dolly, legacy.right,
+        base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason});
+}
+
+void VR::identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout) {
+    using namespace uevr::prospi;
+    if (m_prospi_subject_edition.load(std::memory_order_relaxed) != 0) { return; }
+    auto layout = existing_layout;
+    if (!layout.base) {
+        const bool requested = m_prospi_subject_validate_requested.exchange(false, std::memory_order_relaxed) ||
+            m_prospi_subject_modes[0].load(std::memory_order_acquire) != 0 ||
+            m_prospi_subject_modes[1].load(std::memory_order_acquire) != 0;
+        if (!requested) { return; }
+        // Do not prime the existing assist's discovery cache from observation.
+        trace::CameraProbe probe{};
+        layout = probe.validated_native_layout().value_or(trace::native::Layout{});
+    }
+    const auto* build = trace::native::layout_owner(layout);
+    auto edition = subject::Edition::unknown;
+    if (build && build->ebaseball) { edition = subject::Edition::ebaseball; }
+    else if (build && build->timestamp == 1773341438u) { edition = subject::Edition::prospi2025; }
+    if (edition != subject::Edition::unknown) { m_prospi_subject_layout = layout; }
+    m_prospi_subject_edition.store(edition == subject::Edition::unknown ? -1 : (int32_t)edition, std::memory_order_release);
+}
+
+void VR::observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uint64_t frame, uint64_t now,
+    const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const {
+    using namespace uevr::prospi;
+    const auto edition = m_prospi_subject_edition.load(std::memory_order_acquire);
+    if (edition <= 0) { return; }
+    const auto request = m_prospi_subject_modes[edition-1].load(std::memory_order_acquire);
+    if (request == (int32_t)subject::Mode::off || !input.valid || !snapshot.observation_pcm ||
+        snapshot.publisher_thread != GetCurrentThreadId() || now < snapshot.time_ns || now-snapshot.time_ns > 100'000'000 ||
+        !supports_prospi_automatic_window(*this)) { return; }
+
+    std::unique_lock observation{m_prospi_subject_observation_mutex, std::try_to_lock};
+    if (!observation || now < m_prospi_subject_last_sample || now-m_prospi_subject_last_sample < 500'000'000) { return; }
+    m_prospi_subject_last_sample = now;
+    const auto pcm = snapshot.observation_pcm;
+    auto source = offsets.current_source;
+    const auto matches = [&](const trace::NativeSource& s) {
+        const auto at = trace::Recorder::clock_ns();
+        return trace::source_matches_input(s, input, pcm, at) && at-s.time_ns <= 50'000'000 &&
+            trace::angle_delta(s.pose.rotation[2], input.rotation[2]) < 0.5f;
+    };
+    if (!matches(source)) { source = trace::CameraProbe::capture_native_view(m_prospi_subject_layout, pcm); }
+    ProSpiSubjectObservation sample{
+        .input = input, .authored = source, .offsets = {offsets.forward, offsets.right, offsets.up},
+        .manual = {m_camera_forward_offset->value(), m_camera_right_offset->value(), m_camera_up_offset->value()},
+        .time_ns = now, .frame = frame, .epoch = snapshot.epoch, .edition = edition, .request = request,
+        .offset_status = (int32_t)offsets.status, .automatic = snapshot.automatic, .matched = matches(source),
+    };
+    // Raw runtime optics are diagnostic; they do not prove either rendered view.
+    if (const auto runtime = get_runtime(); runtime && runtime->is_openxr()) {
+        std::shared_lock pose{runtime->pose_mtx, std::try_to_lock};
+        if (pose) {
+            std::shared_lock eyes{runtime->eyes_mtx, std::try_to_lock};
+            if (eyes) {
+                sample.optics = true;
+                for (size_t i = 0; i < sample.xr_tangents.size(); ++i) {
+                    const auto& t = runtime->raw_projections[i];
+                    sample.xr_tangents[i] = {t.x, t.y, t.z, t.w};
+                    sample.optics &= std::all_of(sample.xr_tangents[i].begin(), sample.xr_tangents[i].end(),
+                        [](float v) { return std::isfinite(v) && std::abs(v) <= 20.0f; }) && t.x != t.y && t.z != t.w;
+                }
+            }
+        }
+    }
+    m_prospi_subject_sample = sample;
+    m_prospi_subject_sample_ready.store(true, std::memory_order_release);
+}
+
+void VR::flush_prospi_subject_observation() {
+    if (!m_prospi_subject_sample_ready.load(std::memory_order_acquire)) { return; }
+    ProSpiSubjectObservation sample{};
+    {
+        std::unique_lock lock{m_prospi_subject_observation_mutex, std::try_to_lock};
+        if (!lock) { return; }
+        sample = m_prospi_subject_sample;
+        m_prospi_subject_sample_ready.store(false, std::memory_order_release);
+    }
+    const auto now = uevr::prospi::trace::Recorder::clock_ns();
+    if (now < sample.time_ns || now-sample.time_ns > 1'000'000'000 ||
+        m_prospi_subject_modes[sample.edition-1].load(std::memory_order_acquire) != sample.request) { return; }
+    const auto& p = sample.input.location;
+    const auto& r = sample.input.rotation;
+    const auto& a = sample.authored;
+    SPDLOG_INFO("[ProSpi][SubjectFraming] {} [{}] view={} epoch={} time_ns={} status={} automatic={} "
+        "input_pos=[{:.2f},{:.2f},{:.2f}] input_rot=[{:.2f},{:.2f},{:.2f}] "
+        "offsets_cm=[{:.2f},{:.2f},{:.2f}] manual_cm=[{:.2f},{:.2f},{:.2f}] "
+        "native_status={} matched={} source_ns={} native_frame={} camera=0x{:x} hfov={:.3f} aspect={:.3f} "
+        "look_at=[{:.2f},{:.2f},{:.2f}] xr_optics={} raw_xr_left=[{:.4f},{:.4f},{:.4f},{:.4f}] "
+        "raw_xr_right=[{:.4f},{:.4f},{:.4f},{:.4f}] capture_us={:.1f} (no subject binding or stereo family proof; observation only)",
+        sample.edition == (int32_t)uevr::prospi::subject::Edition::ebaseball ? "eBaseball" : "ProSpi 2025",
+        sample.request == (int32_t)uevr::prospi::subject::Mode::correct ? "Correct locked" : "Observe",
+        sample.frame, sample.epoch, sample.time_ns, sample.offset_status, sample.automatic,
+        p[0], p[1], p[2], r[0], r[1], r[2],
+        sample.offsets[0], sample.offsets[1], sample.offsets[2], sample.manual[0], sample.manual[1], sample.manual[2],
+        (uint32_t)a.status, sample.matched, a.time_ns, a.frame, a.object, a.pose.fov, a.pose.aspect,
+        a.look_at[0], a.look_at[1], a.look_at[2], sample.optics,
+        sample.xr_tangents[0][0], sample.xr_tangents[0][1], sample.xr_tangents[0][2], sample.xr_tangents[0][3],
+        sample.xr_tangents[1][0], sample.xr_tangents[1][1], sample.xr_tangents[1][2], sample.xr_tangents[1][3], a.capture_us);
+}
+
+void VR::draw_prospi_subject_framing() {
+    using uevr::prospi::subject::Mode;
+    if (!g_framework->is_advanced_view_enabled()) { return; }
+    const auto edition = m_prospi_subject_edition.load(std::memory_order_acquire);
+    if (edition <= 0) {
+        if (edition == 0) { m_prospi_subject_validate_requested.store(true, std::memory_order_relaxed); }
+        ImGui::TextWrapped("Subject Framing: %s", edition == 0 ? "waiting for validated camera layout" : "unsupported executable");
+        return;
+    }
+    auto& option = edition == (int32_t)uevr::prospi::subject::Edition::ebaseball ?
+        *m_prospi_subject_framing_ebaseball : *m_prospi_subject_framing_2025;
+    const auto value = (Mode)option.value();
+    if (ImGui::BeginCombo("Subject Framing (Experimental)", value == Mode::off ? "Off" :
+        (value == Mode::observe ? "Observe" : "Correct (locked)"))) {
+        if (ImGui::Selectable("Off", value == Mode::off)) { option.value() = (int32_t)Mode::off; }
+        if (ImGui::Selectable("Observe", value == Mode::observe)) { option.value() = (int32_t)Mode::observe; }
+        ImGui::Selectable("Correct (locked)", value == Mode::correct, ImGuiSelectableFlags_Disabled);
+        ImGui::EndCombo();
+    }
+    if (value != (Mode)option.value()) {
+        m_prospi_subject_modes[edition-1].store(option.value(), std::memory_order_release);
+    }
+    ImGui::TextWrapped("Observe records camera samples in the log (DX12 / OpenXR / Native Stereo). "
+        "It never moves the camera. Correction requires validated walk-up/interview participants and both eye views in both editions.");
 }
 
 float VR::get_game_fov() const {
@@ -14143,6 +14257,13 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     m_native_openxr_wait_only->value() = uevr::openxr_wait::load_setting(
         cfg.get<bool>(m_native_openxr_wait_only->get_config_name()), set_defaults);
     m_prospi_camera_trace_requested.store(is_prospi_executable() && m_prospi_camera_trace_enabled->value(), std::memory_order_release);
+    const std::array subject_options{m_prospi_subject_framing_ebaseball.get(), m_prospi_subject_framing_2025.get()};
+    for (size_t i = 0; i < subject_options.size(); ++i) {
+        auto& option = *subject_options[i];
+        const auto requested = set_defaults ? 0 : cfg.get<int32_t>(option.get_config_name()).value_or(0);
+        option.value() = requested >= 0 && requested <= (int32_t)uevr::prospi::subject::Mode::correct ? requested : 0;
+        m_prospi_subject_modes[i].store(option.value(), std::memory_order_release);
+    }
     m_prospi_camera_trace_keys[0].store(m_prospi_camera_trace_bad_key->value());
     m_prospi_camera_trace_keys[1].store(m_prospi_camera_trace_good_key->value());
     m_prospi_camera_trace_keys[2].store(m_prospi_camera_trace_toggle_key->value());
@@ -16785,6 +16906,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                                     m_prospi_native_focus_dolly_after.load(std::memory_order_relaxed),
                                     m_prospi_native_focus_lift_before.load(std::memory_order_relaxed),
                                     m_prospi_native_focus_lift_after.load(std::memory_order_relaxed));
+                                draw_prospi_subject_framing();
                             }
                         }
                     }
@@ -17085,25 +17207,26 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                         ImGui::Text("Calibration Dolly Distance: %.2f", calibration_dolly_distance);
                     }
 
-                    std::vector<ProSpiCameraCutHistoryEntry> history{};
-                    {
-                        std::scoped_lock _{m_prospi_camera_history_mtx};
-                        history.assign(m_prospi_camera_cut_history.begin(), m_prospi_camera_cut_history.end());
-                    }
-
-                    auto selected_it = std::find_if(history.begin(), history.end(), [&](const auto& entry) {
-                        return entry.camera_id == m_prospi_selected_history_camera_id;
-                    });
-                    if (selected_it == history.end() && !history.empty()) {
-                        selected_it = history.begin();
-                        if (m_prospi_selected_history_camera_id.empty()) {
-                            m_prospi_selected_history_camera_id = selected_it->camera_id;
-                            const auto preset = prospi_preset_from_name(selected_it->preset_name).value_or(ProSpiCameraPreset::None);
-                            m_prospi_selected_history_preset_index = prospi_preset_index(preset);
-                        }
-                    }
-
                     if (ImGui::TreeNode("Recent Camera Cuts")) {
+                        if (m_prospi_camera_history_revision.load(std::memory_order_acquire) != m_prospi_camera_history_ui_revision) {
+                            std::unique_lock lock{m_prospi_camera_history_mtx, std::try_to_lock};
+                            if (lock) {
+                                m_prospi_camera_history_ui_snapshot.assign(m_prospi_camera_cut_history.begin(), m_prospi_camera_cut_history.end());
+                                m_prospi_camera_history_ui_revision = m_prospi_camera_history_revision.load(std::memory_order_relaxed);
+                            }
+                        }
+                        const auto& history = m_prospi_camera_history_ui_snapshot;
+                        auto selected_it = std::find_if(history.begin(), history.end(), [&](const auto& entry) {
+                            return entry.camera_id == m_prospi_selected_history_camera_id;
+                        });
+                        if (selected_it == history.end() && !history.empty()) {
+                            selected_it = history.begin();
+                            if (m_prospi_selected_history_camera_id.empty()) {
+                                m_prospi_selected_history_camera_id = selected_it->camera_id;
+                                const auto preset = prospi_preset_from_name(selected_it->preset_name).value_or(ProSpiCameraPreset::None);
+                                m_prospi_selected_history_preset_index = prospi_preset_index(preset);
+                            }
+                        }
                         ImGui::TextWrapped("Select a fast cut here, tune the sliders, then save calibration against that saved camera ID.");
 
                         if (selected_it != history.end()) {
@@ -17114,7 +17237,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                             ImGui::Text("Loc %.0f %.0f %.0f | Rot %.0f %.0f %.0f | Raw %.2f",
                                 selected.location.x, selected.location.y, selected.location.z,
                                 selected.rotation.x, selected.rotation.y, selected.rotation.z,
-                                selected.raw_fov);
+                                selected.values.raw_fov);
 
                             constexpr auto choices = get_prospi_camera_preset_choices();
                             std::array<const char*, choices.size()> names{};
@@ -17129,11 +17252,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                             ImGui::Combo("Saved Preset Name", &m_prospi_selected_history_preset_index, names.data(), (int)names.size());
 
                             if (ImGui::Button("Load Selected Values Into Sliders")) {
-                                if (selected.actual_min_fov > 0.0f) {
-                                    m_match_game_fov_prospi_actual_min->value() = std::clamp(selected.actual_min_fov, 5.0f, 175.0f);
+                                if (selected.values.actual_min_fov > 0.0f) {
+                                    m_match_game_fov_prospi_actual_min->value() = std::clamp(selected.values.actual_min_fov, 5.0f, 175.0f);
                                 }
-                                m_match_game_fov_multiplier->value() = std::clamp(selected.projection_multiplier, 0.1f, 3.0f);
-                                m_match_game_fov_dolly_distance->value() = std::clamp(selected.dolly_distance, 10.0f, 50000.0f);
+                                m_match_game_fov_multiplier->value() = std::clamp(selected.values.projection_multiplier, 0.1f, 3.0f);
+                                m_match_game_fov_dolly_distance->value() = std::clamp(selected.values.dolly_distance, 10.0f, 50000.0f);
                             }
 
                             ImGui::SameLine();
@@ -17149,7 +17272,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                                 calibration.preset = (int32_t)choices[(size_t)m_prospi_selected_history_preset_index];
                                 calibration.location = selected.location;
                                 calibration.rotation = selected.rotation;
-                                calibration.raw_fov = selected.raw_fov;
+                                calibration.raw_fov = selected.values.raw_fov;
 
                                 {
                                     std::scoped_lock _{m_prospi_camera_calibration_mtx};
@@ -17207,13 +17330,13 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                                 ImGui::TableSetColumnIndex(2);
                                 ImGui::TextUnformatted(entry.camera_id.c_str());
                                 ImGui::TableSetColumnIndex(3);
-                                ImGui::Text("%.2f", entry.raw_fov);
+                                ImGui::Text("%.2f", entry.values.raw_fov);
                                 ImGui::TableSetColumnIndex(4);
-                                ImGui::Text("%.1f", entry.actual_min_fov);
+                                ImGui::Text("%.1f", entry.values.actual_min_fov);
                                 ImGui::TableSetColumnIndex(5);
-                                ImGui::Text("%.3f", entry.projection_multiplier);
+                                ImGui::Text("%.3f", entry.values.projection_multiplier);
                                 ImGui::TableSetColumnIndex(6);
-                                ImGui::Text("%.0f", entry.dolly_distance);
+                                ImGui::Text("%.0f", entry.values.dolly_distance);
                                 ImGui::PopID();
                             }
 
