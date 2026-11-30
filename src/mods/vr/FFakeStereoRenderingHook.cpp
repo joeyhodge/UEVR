@@ -45,6 +45,8 @@
 #include <sdk/GearsEDayDiscovery.hpp>
 #include <sdk/TheSinkingCity2Native.hpp>
 #include "UE58NativeFix.hpp"
+#include "SlateRDGPoseHandoff.hpp"
+#include "SlateRDGContracts.hpp"
 #include "UE59NativeFix.hpp"
 #include "UE584Development.hpp"
 #include "UE59NativeD3D11.hpp"
@@ -9735,214 +9737,114 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
     return true;
 }
 
-// UE5.1+ passes IStereoRendering::RenderTexture_RenderThread an FRDGBuilder&, not the immediate command list, so the
-// Slate worker's legacy Root read lands on the builder and falls back to enqueuing poses straight from the render
-// thread, unordered with the RHI thread's Present (a frame's image can then be submitted with the next frame's poses).
-// The builder holds a reference to the immediate list. Find it once by the list's own structure (no offsets): a
-// builder field pointing into a loaded module whose target has Root followed by CommandLink, CommandLink pointing at
-// Root (empty) or at the 'next' field of the last command reachable from Root. Accept it after the same field gives
-// the same list on 3 calls in a row. Per frame only cheap checks; any failure: the caller keeps today's direct enqueue.
-namespace slate_rdg_list {
-constexpr size_t BUILDER_SCAN = 0x400, LIST_SCAN = 0x80, MAX_CHAIN = 64;
-constexpr uint32_t DISCOVERY_CALLS = 120, MAX_CONSECUTIVE_FAILURES = 600;
+// Ordering of the hand-over between the Slate worker (render thread) and the hooked commands (RHI thread); rules in
+// SlateRDGPoseHandoff.hpp. Lock order: never take vtable_mutex while holding this mutex.
+namespace slate_rdg_handoff_state {
+std::mutex& mutex() {
+    static std::mutex m{};
+    return m;
+}
 
-struct State {
-    size_t field{SIZE_MAX};       // builder field holding the list pointer
-    uintptr_t list{};             // the immediate list
-    size_t root_offset{};         // Root's offset in the list (CommandLink follows)
-    uintptr_t module_begin{}, module_end{};  // image the list lives in (its commands' vtables too)
-    size_t pending_field{SIZE_MAX};
-    uintptr_t pending_list{};
-    size_t pending_root{};
-    uint32_t pending_hits{}, discovery_calls{}, consecutive_failures{};
-    bool pending_seen_command{};
-    bool disabled{};
-    uint64_t fallbacks{};
-    std::chrono::steady_clock::time_point last_fallback_log{};
-};
-
-State& state() {
-    static State s{};
+uevr::slate_rdg_handoff::State& state() {
+    static uevr::slate_rdg_handoff::State s{};
     return s;
 }
 
-// Plain reads that survive a bad address; no syscall on the good path.
-bool read_qword(uintptr_t address, uintptr_t& out) {
-    __try {
-        out = *reinterpret_cast<volatile uintptr_t*>(address);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-// Root/CommandLink invariant at list + offset (discovery only: bounded walk with guarded reads)
-bool list_invariant(uintptr_t list, size_t offset) {
-    uintptr_t root{}, link{};
-    if (!read_qword(list + offset, root) || !read_qword(list + offset + sizeof(void*), link)) {
-        return false;
-    }
-    if (root == 0) {
-        return link == list + offset;
-    }
-    uintptr_t command = root;
-    for (size_t steps = 0; command != 0 && steps < MAX_CHAIN; ++steps) {
-        if ((command & (alignof(void*) - 1)) != 0) {
-            return false;
-        }
-        if (link == command + sizeof(void*)) {
-            return true;
-        }
-        if (!read_qword(command + sizeof(void*), command)) {
-            return false;
-        }
-    }
-    return false;
-}
-
-bool find_in_builder(uintptr_t builder, size_t& field, uintptr_t& list, size_t& root_offset) {
-    for (size_t f = 0; f < BUILDER_SCAN; f += sizeof(void*)) {
-        uintptr_t candidate{};
-        if (!read_qword(builder + f, candidate) || candidate == 0 || candidate == builder ||
-            (candidate & (alignof(void*) - 1)) != 0 || !utility::get_module_within((void*)candidate).has_value()) {
-            continue;
-        }
-        for (size_t o = 0; o < LIST_SCAN; o += sizeof(void*)) {
-            if (list_invariant(candidate, o)) {
-                field = f;
-                list = candidate;
-                root_offset = o;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// The newest queued command of a non-empty list (CommandLink points at its 'next' field, +8, as the invariant checked),
-// if it and its vtable's first entry lie in [module_begin, module_end); else 0. Guarded reads only.
-uintptr_t newest_in(uintptr_t list, size_t root_offset, uintptr_t module_begin, uintptr_t module_end) {
-    uintptr_t root{}, link{}, vtable{}, execute{};
-    if (!read_qword(list + root_offset, root) || !read_qword(list + root_offset + sizeof(void*), link) ||
-        root == 0 || link == list + root_offset ||
-        (root & (alignof(void*) - 1)) != 0 || (link & (alignof(void*) - 1)) != 0) {
-        return 0;
-    }
-    const auto newest = link - sizeof(void*);
-    if (!read_qword(newest, vtable) || vtable < module_begin || vtable >= module_end ||
-        !read_qword(vtable, execute) || execute < module_begin || execute >= module_end) {
-        return 0;
-    }
-    return newest;
-}
-
-// broken = the found list no longer looks like the one validated (counts toward the session switch-off); an empty
-// list is a normal state (nothing queued yet) and does not
-void note_fallback(State& s, const char* reason, bool broken) {
-    ++s.fallbacks;
-    if (broken && ++s.consecutive_failures >= MAX_CONSECUTIVE_FAILURES) {
-        s.disabled = true;
-        SPDLOG_WARN("[RHICommandList][RDG] {} consecutive frames failed validation ({}); render-thread poses for this session",
-            s.consecutive_failures, reason);
+// Render thread: one line every 30 s while the path is active, so a title that drops often is visible.
+void log_summary() {
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(30)) {
         return;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (s.last_fallback_log.time_since_epoch().count() == 0) {
-        SPDLOG_INFO("[RHICommandList][RDG] No command to carry this frame's poses ({}); render-thread poses for such frames", reason);
-        s.last_fallback_log = now;
-    } else if (now - s.last_fallback_log >= std::chrono::seconds(30)) {
-        SPDLOG_INFO("[RHICommandList][RDG] {} frames used render-thread poses so far (last: {})", s.fallbacks, reason);
-        s.last_fallback_log = now;
+    last = now;
+    uevr::slate_rdg_handoff::Counters c{};
+    size_t pending{};
+    {
+        std::scoped_lock _{mutex()};
+        c = state().counters;
+        pending = state().pending + state().old_pending;
     }
+    SPDLOG_INFO("[RHICommandList][RDG] poses: hooked {}, direct {}, dropped {}, lost {}, stale {}, resets {}, pending {}",
+        c.hooked, c.direct, c.dropped, c.lost, c.stale, c.resets, pending);
 }
 
-// The newest command queued on the immediate list the builder refers to, or null (caller enqueues directly).
-// Render thread only.
-sdk::FRHICommandBase_New* newest_command(void* builder_ptr) {
-    auto& s = state();
-    const auto builder = reinterpret_cast<uintptr_t>(builder_ptr);
-    if (s.disabled || builder == 0) {
-        return nullptr;
-    }
+std::atomic<uevr::slate_rdg_contract::Build>& build() {
+    static std::atomic<uevr::slate_rdg_contract::Build> b{uevr::slate_rdg_contract::Build::None};
+    return b;
+}
 
-    if (s.list == 0) {
-        if (s.discovery_calls >= DISCOVERY_CALLS) {
-            return nullptr;
-        }
-        const auto give_up_if_last = [&s]() {
-            if (s.discovery_calls == DISCOVERY_CALLS) {
-                SPDLOG_INFO("[RHICommandList][RDG] No stable module-owned immediate command list found through the render graph "
-                            "builder; render-thread poses for this session");
-            }
-            return (sdk::FRHICommandBase_New*)nullptr;
-        };
-        ++s.discovery_calls;
-        // A real command list (UE5.0 and older hand the list itself) satisfies the invariant at its own start: it is
-        // not a builder, nothing to look for in it.
-        if (list_invariant(builder, 0)) {
-            s.pending_hits = 0;
-            return give_up_if_last();
-        }
-        size_t field{}, root_offset{};
-        uintptr_t list{};
-        if (!find_in_builder(builder, field, list, root_offset)) {
-            s.pending_hits = 0;
-            return give_up_if_last();
-        }
-        const auto module = utility::get_module_within((void*)list);
-        const auto size = module ? utility::get_module_size(*module).value_or(0) : 0;
-        if (!module || size == 0) {
-            s.pending_hits = 0;
-            return give_up_if_last();
-        }
-        const auto module_begin = reinterpret_cast<uintptr_t>(*module);
-        const auto module_end = module_begin + size;
-        if (s.pending_hits > 0 && field == s.pending_field && list == s.pending_list && root_offset == s.pending_root) {
-            ++s.pending_hits;
-        } else {
-            s.pending_field = field;
-            s.pending_list = list;
-            s.pending_root = root_offset;
-            s.pending_hits = 1;
-            s.pending_seen_command = false;
-        }
-        // at least one of the matching calls must show a queued command whose vtable and first entry lie in the
-        // list's own image, as the per-frame check requires
-        if (!s.pending_seen_command && newest_in(list, root_offset, module_begin, module_end) != 0) {
-            s.pending_seen_command = true;
-        }
-        if (s.pending_hits < 3 || !s.pending_seen_command) {
-            return give_up_if_last();
-        }
-        s.field = field;
-        s.list = list;
-        s.root_offset = root_offset;
-        s.module_begin = module_begin;
-        s.module_end = module_end;
-        SPDLOG_INFO("[RHICommandList][RDG] Immediate command list found through the render graph builder (field +0x{:x}, Root "
-                    "+0x{:x}); poses travel with the frame's RHI commands", field, root_offset);
+// Once, where the RenderTexture callback is found, and only with the option on (read at start-up).
+void classify(uintptr_t render_texture) {
+    if (!VR::get()->is_slate_rdg_pose_handoff_enabled()) {
+        return;
     }
+    const auto file_version_ms = sdk::get_file_version_info().dwFileVersionMS;
+    const auto module = utility::get_executable();
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto size = utility::get_module_size(module).value_or(0);
+    const auto function_size = [base](uintptr_t address) -> size_t {
+        DWORD64 unwind_base{};
+        const auto entry = RtlLookupFunctionEntry(address, &unwind_base, nullptr);
+        return entry && unwind_base == base && base + entry->BeginAddress == address &&
+            entry->EndAddress > entry->BeginAddress ? entry->EndAddress - entry->BeginAddress : 0;
+    };
+    const auto result = uevr::slate_rdg_contract::classify(sdk::discovery::process_memory(), file_version_ms, base, size,
+        render_texture, [](uintptr_t cursor, size_t bytes, const char* signature) { return utility::scan(cursor, bytes, signature); },
+        function_size);
+    build().store(result, std::memory_order_release);
+    SPDLOG_INFO("[RHICommandList][RDG] Slate RDG pose hand-over enabled; engine file version {}.{}: {}",
+        file_version_ms >> 16, file_version_ms & 0xffff,
+        result != uevr::slate_rdg_contract::Build::None
+            ? std::string{"verified "} + uevr::slate_rdg_contract::build_name(result) + " RDG contract; poses travel on the immediate list's Root command"
+            : std::string{"no verified RDG contract for this build; direct pose hand-over"});
+}
 
-    uintptr_t list{}, root{}, link{};
-    if (!read_qword(builder + s.field, list) || list != s.list) {
-        note_fallback(s, "builder no longer refers to the list", true);
+// Option on and this build's RDG contract verified at start-up.
+bool enabled() {
+    return build().load(std::memory_order_acquire) != uevr::slate_rdg_contract::Build::None &&
+        VR::get()->is_slate_rdg_pose_handoff_enabled();
+}
+
+// The immediate list's Root command through the verified builder (+0xc0, Root at +0x28), validated as upstream's UE5.8
+// path does; null when the list is empty or anything fails (the policy then decides; nothing is hooked).
+sdk::FRHICommandBase_New* root_command(void* builder) {
+    constexpr size_t root_offset = 0x28;
+    const auto immediate = uevr::paradoxdrive_rhi::command_list(sdk::discovery::process_memory(),
+        uevr::paradoxdrive_rhi::Input::VerifiedRDG, reinterpret_cast<uintptr_t>(builder));
+    if (immediate == 0) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Builder's immediate list unreadable; direct pose hand-over for such frames");
         return nullptr;
     }
-    if (!read_qword(list + s.root_offset, root) || !read_qword(list + s.root_offset + sizeof(void*), link)) {
-        note_fallback(s, "list unreadable", true);
+    // the immediate list is one object for the session
+    static uintptr_t first_immediate = immediate;
+    if (immediate != first_immediate) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Builder refers to another command list ({:x}, first {:x}); not hooking it",
+            immediate, first_immediate);
         return nullptr;
     }
-    if (root == 0 || link == list + s.root_offset) {
-        note_fallback(s, "list empty", false);
+    const auto root_field = immediate + root_offset;
+    if (IsBadReadPtr((void*)root_field, sizeof(void*))) {
         return nullptr;
     }
-    const auto newest = newest_in(list, s.root_offset, s.module_begin, s.module_end);
-    if (newest == 0) {
-        note_fallback(s, "newest command failed validation", true);
+    auto* root = *(sdk::FRHICommandBase_New**)root_field;
+    if (root == nullptr || ((uintptr_t)root & (sizeof(void*) - 1)) != 0 || IsBadReadPtr(root, sizeof(void*) * 2)) {
         return nullptr;
     }
-    s.consecutive_failures = 0;
-    return reinterpret_cast<sdk::FRHICommandBase_New*>(newest);
+    auto** vtable = *(void***)root;
+    const auto first_function = vtable != nullptr && !IsBadReadPtr(vtable, sizeof(void*)) ? vtable[0] : nullptr;
+    if (vtable == nullptr || first_function == nullptr || IsBadReadPtr(first_function, sizeof(void*)) ||
+        !utility::get_module_within(vtable) || !utility::get_module_within(first_function)) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Root vtable failed validation; direct pose hand-over for such frames");
+        return nullptr;
+    }
+    return root;
+}
+
+// RHI thread, from a command this path hooked: whether it publishes its frame.
+bool on_command_executed(uint32_t frame) {
+    std::scoped_lock _{mutex()};
+    return uevr::slate_rdg_handoff::on_command_executed(state(), frame);
 }
 }
 
@@ -18360,6 +18262,9 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
                         SPDLOG_INFO("[UE5.8][RHICommandList] RenderTexture RDG/constructor contract {}; legacy argument reinterpretation disabled",
                             input == p::Input::VerifiedRDG ? "verified" : "unverified; preserving direct frame assignment");
                     }
+                } else if (file_version_ms == ((5u << 16) | 6u) || file_version_ms == ((5u << 16) | 7u)) {
+                    // opt-in Slate RDG pose hand-over: verify this build's contract (no-op with the option off)
+                    slate_rdg_handoff_state::classify(*render_texture_render_thread_func);
                 }
                 m_render_texture_render_thread_hook = safetyhook::create_inline((void*)*render_texture_render_thread_func, render_texture_render_thread);
             }
@@ -22912,6 +22817,7 @@ struct SceneViewExtensionAnalyzer {
     static inline std::recursive_mutex vtable_mutex{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, void**> original_vtables{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, uint32_t> cmd_frame_counts{};
+    static inline std::unordered_set<sdk::FRHICommandBase_New*> slate_rdg_commands{}; // hooked by the Slate RDG path
 
     // Meant to be called after analysis has been completed
     static void setup_view_extension_hook() {
@@ -23025,12 +22931,15 @@ struct SceneViewExtensionAnalyzer {
 
         auto& vr = VR::get();
         auto runtime = vr->get_runtime();
+        const bool slate_rdg = slate_rdg_commands.contains(cmd);
 
         auto call_orig = [=]() {
             const auto result = func(cmd, cmd_list, debug_context, r9, stack_1, stack_2, stack_3, stack_4, stack_5, stack_6, stack_7, stack_8);
 
             if (N == correct_execute_index) {
-                runtime->enqueue_render_poses(frame_count);
+                if (!slate_rdg || slate_rdg_handoff_state::on_command_executed(frame_count)) {
+                    runtime->enqueue_render_poses(frame_count);
+                }
                 if (g_hook != nullptr) { g_hook->note_nascar25_render_pose_handoff(frame_count); }
                 if (g_hook != nullptr) { g_hook->note_stalker2_rhi_handoff(frame_count); }
             }
@@ -23046,6 +22955,7 @@ struct SceneViewExtensionAnalyzer {
         *(void**)cmd = original_vtable;
         original_vtables.erase(cmd);
         cmd_frame_counts.erase(cmd);
+        slate_rdg_commands.erase(cmd);
 
         RHIThreadWorker::get().execute();
 
@@ -23068,6 +22978,52 @@ struct SceneViewExtensionAnalyzer {
         }
 
         return call_orig();
+    }
+
+    // Whichever one gets called first is the winner winner chicken dinner
+    static std::array<uintptr_t, 7>& new_command_vtable() {
+        static std::array<uintptr_t, 7> new_vtable{
+            (uintptr_t)&hooked_command_fn<0>,
+            (uintptr_t)&hooked_command_fn<1>,
+            (uintptr_t)&hooked_command_fn<2>,
+            (uintptr_t)&hooked_command_fn<3>,
+            (uintptr_t)&hooked_command_fn<4>,
+            (uintptr_t)&hooked_command_fn<5>,
+            (uintptr_t)&hooked_command_fn<6>
+        };
+        return new_vtable;
+    }
+
+    static bool is_hooked_command(sdk::FRHICommandBase_New* command) {
+        std::scoped_lock __{vtable_mutex};
+        return original_vtables.contains(command) || *(void**)command == new_command_vtable().data();
+    }
+
+    enum class SlateRDGHook { Hooked, AlreadyHooked, Rejected };
+
+    // Slate RDG pose hand-over (opt-in): like hook_new_rhi_command, but never relabels a hooked command and never
+    // enqueues poses itself; the caller's hand-over policy decides what happens when this does not hook.
+    static SlateRDGHook hook_slate_rdg_command(sdk::FRHICommandBase_New* command, uint32_t frame_count) {
+        std::scoped_lock __{vtable_mutex};
+        VR::get()->get_runtime()->on_pre_render_render_thread(frame_count);
+
+        auto& new_vtable = new_command_vtable();
+        if (original_vtables.contains(command) || *(void**)command == new_vtable.data()) {
+            return SlateRDGHook::AlreadyHooked;
+        }
+
+        const char* rejection_reason = nullptr;
+        if (!is_probable_new_rhi_command(command, rejection_reason)) {
+            SPDLOG_WARN_ONCE("[RHICommandList][RDG] Rejected command candidate before hijack ({})",
+                rejection_reason != nullptr ? rejection_reason : "unknown");
+            return SlateRDGHook::Rejected;
+        }
+
+        cmd_frame_counts[command] = frame_count;
+        slate_rdg_commands.insert(command);
+        original_vtables[command] = *(void***)command;
+        *(void***)command = (void**)new_vtable.data();
+        return SlateRDGHook::Hooked;
     }
 
     static void hook_new_rhi_command(sdk::FRHICommandBase_New* last_command, uint32_t frame_count) {
@@ -23094,16 +23050,7 @@ struct SceneViewExtensionAnalyzer {
             return;
         }
 
-        // Whichever one gets called first is the winner winner chicken dinner
-        static std::array<uintptr_t, 7> new_vtable{
-            (uintptr_t)&hooked_command_fn<0>,
-            (uintptr_t)&hooked_command_fn<1>,
-            (uintptr_t)&hooked_command_fn<2>,
-            (uintptr_t)&hooked_command_fn<3>,
-            (uintptr_t)&hooked_command_fn<4>,
-            (uintptr_t)&hooked_command_fn<5>,
-            (uintptr_t)&hooked_command_fn<6>
-        };
+        static auto& new_vtable = new_command_vtable();
 
         if (preserve_pending_identity &&
             (original_vtables.contains(last_command) || *(void**)last_command == new_vtable.data())) {
@@ -29230,6 +29177,50 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
                 return;
             }
 
+            // Opt-in (VR_Compatibility_SlateRDGPoseHandoff) on a build with a verified RDG contract
+            // (SlateRDGContracts.hpp): the worker got the frame's FRDGBuilder. Hand the frame's poses over on the
+            // immediate list's Root command, so the RHI thread publishes them between the previous Present and this
+            // frame's (rules in SlateRDGPoseHandoff.hpp). Option off or no contract: as always.
+            if (slate_rdg_handoff_state::enabled()) {
+                namespace h = uevr::slate_rdg_handoff;
+                using A = SceneViewExtensionAnalyzer;
+                const auto frame = frame_count + compensation;
+                {
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    if (h::is_carried(slate_rdg_handoff_state::state(), frame)) {
+                        return;
+                    }
+                }
+                auto* root = slate_rdg_handoff_state::root_command(command_list);
+                const auto candidate = root == nullptr ? h::Candidate::None
+                    : A::is_hooked_command(root) ? h::Candidate::AlreadyHooked : h::Candidate::Available;
+                h::Action action{};
+                bool reset{};
+                uint32_t reset_from{};
+                {
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    auto& st = slate_rdg_handoff_state::state();
+                    const auto resets = st.counters.resets;
+                    action = h::decide(st, frame, candidate);
+                    reset = st.counters.resets != resets;
+                    reset_from = st.reset_from;
+                }
+                if (reset) {
+                    // a level load restarts the engine's frame number; rare, so every one is logged
+                    SPDLOG_INFO("[RHICommandList][RDG] Frame number went back from {} to {}: new sequence", reset_from, frame);
+                }
+                if (action == h::Action::HookCommand) {
+                    const auto hooked = A::hook_slate_rdg_command(root, frame) == A::SlateRDGHook::Hooked;
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    action = h::note_hook_result(slate_rdg_handoff_state::state(), frame, hooked);
+                }
+                slate_rdg_handoff_state::log_summary();
+                if (action == h::Action::EnqueueDirect) {
+                    vr->get_runtime()->enqueue_render_poses(frame);
+                }
+                return;
+            }
+
             static size_t actual_offset = 0;
 
             if (swgr_ue574_dx12_runtime()) {
@@ -29373,23 +29364,6 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
                     SceneViewExtensionAnalyzer::hook_old_rhi_command((sdk::FRHICommandBase_Old*)l->root, frame_count + compensation);
                 }
             } else {
-                // UE5.1+: the worker got the frame's FRDGBuilder. Carry the poses on the newest command of the immediate
-                // list it refers to, so the RHI thread hands them over between the previous Present and this frame's.
-                if (is_ue5) {
-                    // Once per frame: a second RenderTexture call of the same frame (some titles render twice)
-                    // leaves the frame's poses where the first call put them, on a command or enqueued directly.
-                    static uint32_t last_carried_frame = UINT32_MAX;
-                    const auto carried = frame_count + compensation;
-                    if (carried == last_carried_frame) {
-                        return;
-                    }
-                    last_carried_frame = carried;
-                    if (auto* newest = slate_rdg_list::newest_command(command_list); newest != nullptr) {
-                        SceneViewExtensionAnalyzer::hook_new_rhi_command(newest, carried);
-                        return;
-                    }
-                }
-
                 // welp
                 vr->get_runtime()->enqueue_render_poses(frame_count + compensation);
             }
