@@ -2441,6 +2441,32 @@ bool subnautica2_beta_dx12_runtime() {
     return target;
 }
 
+bool subnautica2_finalize_output_dx12_runtime() {
+    if (g_framework == nullptr || !g_framework->is_dx12()) { return false; }
+    if (subnautica2_beta_dx12_runtime()) { return true; }
+    static const bool shipping = [] {
+        namespace proof = uevr::subnautica2_beta;
+        const auto executable = utility::get_executable();
+        const auto image_size = utility::get_module_size(executable).value_or(0);
+        if (image_size != proof::shipping_image_size) { return false; }
+        const auto path = utility::get_module_pathw(executable);
+        if (!path) { return false; }
+        const auto base = reinterpret_cast<uintptr_t>(executable);
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!sdk::discovery::read_process(nullptr, base, &dos, sizeof(dos)) ||
+            dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
+            static_cast<size_t>(dos.e_lfanew) > image_size - sizeof(nt) ||
+            !sdk::discovery::read_process(nullptr, base + dos.e_lfanew, &nt, sizeof(nt)) ||
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt.OptionalHeader.SizeOfImage != image_size) { return false; }
+        const auto version = sdk::get_file_version_info();
+        return proof::shipping_finalize_target(*path, version.dwFileVersionMS, version.dwFileVersionLS,
+            nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp);
+    }();
+    return shipping;
+}
+
 bool subnautica2_is_current_game() {
     static const bool result = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
@@ -41998,10 +42024,11 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
         }
     }
 
-    if (subnautica2_beta_dx12_runtime() && rtm->subnautica2_beta_finalize_output) {
+    if (subnautica2_finalize_output_dx12_runtime() && rtm->subnautica2_beta_finalize_output) {
         const auto address = rtm->subnautica2_beta_finalize_output->address(ctx.rsp, ctx.rbp);
         const auto candidate = address ? recover_texture_from_ref(*address, "validated Finalize output") : nullptr;
-        const auto device = g_framework->get_d3d12_hook()->get_device();
+        const auto& hook = g_framework->get_d3d12_hook();
+        const auto device = hook != nullptr ? hook->get_device() : nullptr;
         const auto vr = VR::get();
         std::array<uint8_t, 0x54> rhi_desc{};
         if (candidate && device && vr && candidate != rtm->get_dedicated_ui_target() &&
@@ -42023,7 +42050,8 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     texture = candidate;
                     texture_source = "validated Finalize output";
                     if (changed) {
-                        SPDLOG_INFO("[Subnautica2Beta][SceneTarget] Adopted engine-owned scene {:x} [{}x{} fmt={}] from the Finalize output; no RAX guess",
+                        SPDLOG_INFO("[{}][SceneTarget] Adopted engine-owned scene {:x} [{}x{} fmt={}] from the Finalize output; no RAX guess",
+                            subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
                             reinterpret_cast<uintptr_t>(texture), desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));
                     }
                 }
@@ -46107,14 +46135,13 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                     has_ue57_finalize_setup(finalize_setup_start, calls[i + 1].callsite))
                 {
                     std::optional<uevr::subnautica2_beta::FinalizeOutput> output;
-                    if (subnautica2_beta_dx12_runtime()) {
+                    if (subnautica2_finalize_output_dx12_runtime()) {
                         const auto bytes = calls[i + 1].callsite - finalize_setup_start;
                         std::array<uint8_t, 0x30> setup{};
-                        if (bytes > setup.size() || !sdk::discovery::read_process(nullptr, finalize_setup_start, setup.data(), bytes)) {
-                            return std::nullopt;
+                        if (bytes <= setup.size() && sdk::discovery::read_process(nullptr, finalize_setup_start, setup.data(), bytes)) {
+                            output = uevr::subnautica2_beta::finalize_output(std::span{setup}.first(bytes));
                         }
-                        output = uevr::subnautica2_beta::finalize_output(std::span{setup}.first(bytes));
-                        if (!output) { return std::nullopt; }
+                        if (!output && subnautica2_beta_dx12_runtime()) { return std::nullopt; }
                     }
                     return UE57TextureCreateSequence{
                         .create_initializer = calls[i],
@@ -46312,7 +46339,8 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                                 this->subnautica2_beta_finalize_output = texture_sequence->beta_output;
                                 if (this->subnautica2_beta_finalize_output) {
                                     this->texture_finalize_callsite = texture_sequence->finalize.callsite;
-                                    SPDLOG_INFO("[Subnautica2Beta][SceneTarget] Validated the engine Finalize output stack contract");
+                                    SPDLOG_INFO("[{}][SceneTarget] Validated the engine Finalize output stack contract",
+                                        subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping");
                                 }
 
                                 SPDLOG_INFO("Resolved UE 5.7 texture-desc helper {:x}, wrapper {:x}, and finalize helper {:x}",
