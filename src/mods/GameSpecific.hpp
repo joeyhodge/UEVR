@@ -422,6 +422,25 @@ inline bool should_use_hellraiser_ue561_native_fix_capture_layout(
     return file_version_ms == 0x00050006 && file_version_ls == 0x00010000;
 }
 
+inline constexpr uint32_t womansim_ue561_image_size = 0xa3cd000;
+inline constexpr uint32_t womansim_ue561_image_stamp = 0x337404c4;
+inline constexpr uintptr_t womansim_ue561_capture_rhi_vtable = 0x7ac7be0;
+
+inline bool is_womansim_ue561_owned_capture_image(std::wstring_view path, uint32_t file_version_ms,
+    uint32_t file_version_ls, uint32_t image_size, uint32_t image_stamp) {
+    if (file_version_ms != 0x00050006 || file_version_ls != 0x00010000 ||
+        image_size != womansim_ue561_image_size || image_stamp != womansim_ue561_image_stamp) {
+        return false;
+    }
+    const auto leaf = path.find_last_of(L"\\/");
+    return lowercase_path(leaf == std::wstring_view::npos ? path : path.substr(leaf + 1)) ==
+        L"womansimulator-win64-shipping.exe";
+}
+
+inline constexpr bool womansim_native_fix_passes_supported(bool same_pass, bool preserve_secondary) noexcept {
+    return same_pass && !preserve_secondary;
+}
+
 inline bool is_controller_camera_guard_candidate_path(std::wstring_view path) {
     return is_stalker2_executable_path(path) || is_mechwarrior_clans_executable_path(path);
 }

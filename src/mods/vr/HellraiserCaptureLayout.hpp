@@ -8,8 +8,8 @@
 
 namespace uevr::hellraiser_capture {
 
-// Confirmed in this game's UE5.6.1 accessors and resource constructor. A
-// matching version alone never authorizes these offsets or a native call.
+// Confirmed in both guarded UE5.6.1 builds' accessors and owned resources.
+// A matching engine version alone never authorizes these offsets or a native call.
 inline constexpr uintptr_t private_resource_offset = 0x120;
 inline constexpr uintptr_t render_thread_resource_offset = 0x128;
 inline constexpr uintptr_t texture_rhi_offset = 0x10;
@@ -117,6 +117,38 @@ std::optional<Resource> find_resource(uintptr_t owner, uint32_t width, uint32_t 
     }
     reason = "ready";
     return result;
+}
+
+template <typename Read>
+bool resource_matches(uintptr_t owner, const Resource& expected, uint32_t width, uint32_t height, const Read& read) {
+    if (width == 0 || height == 0 || width > 65536 || height > 65536 ||
+        !object_range(owner, render_thread_resource_offset + sizeof(uintptr_t)) ||
+        !object_range(expected.resource, resource_size) ||
+        !object_range(expected.rhi_texture, d3d_resource_offset + sizeof(uintptr_t)) ||
+        !object_range(expected.d3d_resource, native_resource_offset + sizeof(uintptr_t)) ||
+        !object_range(expected.native_resource, sizeof(uintptr_t)) ||
+        expected.resource_vtable == 0 || expected.render_target_vtable == 0 || expected.rhi_vtable == 0)
+    {
+        return false;
+    }
+
+    // Recheck only the published chain; a replacement pointer never becomes a new candidate here.
+    const auto same = [&](uintptr_t address, auto value) {
+        decltype(value) live{};
+        return read(address, live) && live == value;
+    };
+    return same(owner + private_resource_offset, expected.resource) &&
+        same(owner + render_thread_resource_offset, expected.resource) &&
+        same(expected.resource, expected.resource_vtable) &&
+        same(expected.resource + owner_offset, owner) &&
+        same(expected.resource + width_offset, width) &&
+        same(expected.resource + height_offset, height) &&
+        same(expected.resource + render_target_offset, expected.render_target_vtable) &&
+        same(expected.resource + texture_rhi_offset, expected.rhi_texture) &&
+        same(expected.resource + render_target_texture_offset, expected.rhi_texture) &&
+        same(expected.rhi_texture, expected.rhi_vtable) &&
+        same(expected.rhi_texture + d3d_resource_offset, expected.d3d_resource) &&
+        same(expected.d3d_resource + native_resource_offset, expected.native_resource);
 }
 
 struct NativeDescriptor {
