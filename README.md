@@ -30,6 +30,7 @@ Universal Unreal Engine VR Mod (4/5)
 - Optional depth buffer integration for improved latency on some headsets
 - Per-game configurations
 - [C++ Plugin system](https://praydog.github.io/uevr-docs/plugins/getting_started.html) and [Blueprint support](https://praydog.github.io/uevr-docs/plugins/blueprint.html) for modders to add additional features like motion controls
+- Spectator/Streamer Improvements to Capture Session
 
 ## Getting Started
 
