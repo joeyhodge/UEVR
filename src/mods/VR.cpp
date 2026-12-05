@@ -8790,6 +8790,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
         if (m_desktop_fix->value()) {
             m_desktop_mirror_mode->draw("Desktop Spectator View Mode");
+            m_desktop_spectator_eye->draw("Desktop Spectator Eye");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", "Auto keeps the usual mirror. Left/Right select a verified Native Stereo eye on the desktop only. "
+                    "The mirror uses Auto if the requested eye is not ready, or in Synced/AFR and 2D Screen Mode.");
+            }
         }
 
         m_2d_screen_mode->draw("2D Screen Mode");

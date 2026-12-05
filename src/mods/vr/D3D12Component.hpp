@@ -22,6 +22,7 @@
 #include "d3d12/CommandContext.hpp"
 #include "d3d12/TextureContext.hpp"
 #include "DispatchMovieOpenXR.hpp"
+#include "DesktopSpectator.hpp"
 #include "Stalker2NativeD3D12.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
 
@@ -106,14 +107,14 @@ private:
         std::optional<DirectX::SpriteBatchPipelineStateDescription> pd = std::nullopt
     );
 
-    void draw_spectator_view(
-        ID3D12GraphicsCommandList* command_list,
+    bool draw_spectator_view(
+        d3d12::CommandContext& commands,
         bool is_right_eye_frame,
-        d3d12::TextureContext* game_tex_override = nullptr,
-        std::optional<D3D12_RESOURCE_STATES> game_tex_state = std::nullopt,
-        bool prefer_left_eye = false,
-        bool source_is_single_eye = false,
+        d3d12::TextureContext& game_tex,
+        uevr::desktop_spectator::Source scene,
         d3d12::TextureContext* ui_tex_override = nullptr);
+    void release_retired_spectator_capture_reads();
+    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
     bool carry_forward_spectator_backbuffer();
     bool ensure_ue58_spectator_texture(ID3D12Device* device, ID3D12Resource* source);
     void reset_ue58_converted_ui_textures(bool reset_sources = true);
@@ -183,6 +184,14 @@ private:
     void log_frame_timing_stats_if_needed(VR* vr);
     void log_openxr_swapchain_recreate(VR* vr, uint32_t reasons, uint32_t new_depth_width = 0, uint32_t new_depth_height = 0);
 
+    struct SpectatorCaptureRead {
+        ComPtr<ID3D12Fence> fence{};
+        ComPtr<ID3D12Resource> source{};
+        ComPtr<ID3D12DescriptorHeap> srv{};
+        uint64_t completion{};
+    };
+    // Keep pending reads alive until after the command contexts are destroyed.
+    std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
     std::chrono::steady_clock::time_point m_last_on_frame{};
