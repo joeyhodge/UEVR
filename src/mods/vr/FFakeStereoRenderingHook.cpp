@@ -8051,17 +8051,71 @@ try {
     return std::nullopt;
 }
 
-struct HellraiserOwnedCapture {
+enum class UE561OwnedCaptureTitle { none, hellraiser, womansim };
+
+bool womansim_ue561_owned_capture_image() {
+    static const bool matched = []() {
+        const auto game = utility::get_executable();
+        const auto path = utility::get_module_pathw(game);
+        const auto image_size = utility::get_module_size(game).value_or(0);
+        if (!path || image_size != uevr::games::womansim_ue561_image_size) { return false; }
+        const auto base = reinterpret_cast<uintptr_t>(game);
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!safe_read_value(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+            dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
+            static_cast<size_t>(dos.e_lfanew) > image_size - sizeof(nt) ||
+            !safe_read_value(base + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt.OptionalHeader.SizeOfImage != image_size) { return false; }
+        const auto version = sdk::get_file_version_info();
+        return uevr::games::is_womansim_ue561_owned_capture_image(*path, version.dwFileVersionMS,
+            version.dwFileVersionLS, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp);
+    }();
+    return matched;
+}
+
+bool womansim_ue561_right_singleton_is_primary(const sdk::FSceneView* view) {
+    constexpr uintptr_t stereo_pass_offset = 0xdd0;
+    static const bool layout_validated = [] {
+        // This constructor copies InitOptions.StereoPass into FSceneView+0xDD0.
+        constexpr std::array<uint8_t, 12> expected{
+            0x8b, 0x86, 0xc0, 0x01, 0x00, 0x00, 0x89, 0x83, 0xd0, 0x0d, 0x00, 0x00};
+        const auto address = reinterpret_cast<uintptr_t>(utility::get_executable()) + 0x41e2ade;
+        std::array<uint8_t, expected.size()> bytes{};
+        return womansim_ue561_owned_capture_image() && is_executable_process_range(address, bytes.size()) &&
+            safe_read_value(address, bytes) && bytes == expected;
+    }();
+
+    uint32_t pass{};
+    return layout_validated && view != nullptr &&
+        safe_read_value(reinterpret_cast<uintptr_t>(view) + stereo_pass_offset, pass) &&
+        pass == static_cast<uint32_t>(EStereoscopicPass::eSSP_PRIMARY);
+}
+
+UE561OwnedCaptureTitle ue561_owned_capture_title() {
+    if (hellraiser_uses_validated_ue561_native_fix_capture_layout()) { return UE561OwnedCaptureTitle::hellraiser; }
+    const auto vr = VR::get();
+    return womansim_ue561_owned_capture_image() && g_framework != nullptr && g_framework->is_dx12() &&
+        vr != nullptr && vr->is_using_native_stereo() && vr->is_native_stereo_fix_enabled()
+        ? UE561OwnedCaptureTitle::womansim : UE561OwnedCaptureTitle::none;
+}
+
+const char* ue561_owned_capture_label(UE561OwnedCaptureTitle title) {
+    return title == UE561OwnedCaptureTitle::womansim ? "WomanSimulator" : "Hellraiser";
+}
+
+struct UE561OwnedCapture {
     uevr::hellraiser_capture::Resource identity{};
     ValidatedNativeFixTextureChain chain{};
 };
 
-std::optional<HellraiserOwnedCapture> hellraiser_validate_owned_capture(
-    sdk::UTexture* texture, uint32_t width, uint32_t height, const char*& reason)
+std::optional<UE561OwnedCapture> ue561_validate_owned_capture(
+    UE561OwnedCaptureTitle title, sdk::UTexture* texture, uint32_t width, uint32_t height, const char*& reason)
 try {
     namespace layout = uevr::hellraiser_capture;
     reason = "unsupported runtime or missing owner";
-    if (!hellraiser_uses_validated_ue561_native_fix_capture_layout() || texture == nullptr) {
+    if (title == UE561OwnedCaptureTitle::none || title != ue561_owned_capture_title() || texture == nullptr) {
         return std::nullopt;
     }
     const auto owner = reinterpret_cast<uintptr_t>(texture);
@@ -8069,9 +8123,11 @@ try {
     const auto module_owned = [](uintptr_t address) {
         return address != 0 && utility::get_module_within(address).value_or(nullptr) == utility::get_executable();
     };
+    const auto expected_vtable = title == UE561OwnedCaptureTitle::womansim
+        ? reinterpret_cast<uintptr_t>(utility::get_executable()) + uevr::games::womansim_ue561_capture_rhi_vtable
+        : reinterpret_cast<uintptr_t>(FRHITexture2D::get_vtable());
     const auto find = [&]() {
-        return layout::find_resource(owner, width, height,
-            reinterpret_cast<uintptr_t>(FRHITexture2D::get_vtable()), read, module_owned,
+        return layout::find_resource(owner, width, height, expected_vtable, read, module_owned,
             [](uintptr_t address, size_t size) { return is_executable_process_range(address, size); }, reason);
     };
     const auto identity = find();
@@ -8116,7 +8172,7 @@ try {
         return std::nullopt;
     }
     reason = "ready";
-    return HellraiserOwnedCapture{*identity, {
+    return UE561OwnedCapture{*identity, {
         reinterpret_cast<sdk::FTextureRenderTargetResource*>(identity->resource),
         reinterpret_cast<sdk::FRenderTarget*>(identity->resource + layout::render_target_offset),
         reinterpret_cast<FRHITexture2D*>(identity->rhi_texture), std::move(native)}};
@@ -26332,6 +26388,17 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     const auto call_original = [&]() {
         g_hook->m_render_module_begin_render_viewfamily_hook.unsafe_call<void>(render_module, canvas, view_family_candidate);
     };
+    const bool womansim_capture = native_stereo_fix_enabled && g_framework->is_dx12() &&
+        womansim_ue561_owned_capture_image();
+    if (womansim_capture && !uevr::games::womansim_native_fix_passes_supported(
+            vr->is_native_stereo_fix_same_pass_enabled(), vr->is_native_stereo_fix_preserve_secondary_pass_enabled()))
+    {
+        g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::RequiresPrimarySingleton,
+            "[WomanSimulator] Hair prepass cannot render a secondary view without its paired view");
+        call_original();
+        return;
+    }
+
     const auto reject_candidate = [&](const char* reason) {
         SPDLOG_WARNING_EVERY_N_SEC(
             2,
@@ -27297,6 +27364,15 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     auto& views = *views_ptr;
     const auto prev_count = views.count;
 
+    // The options can change after construction. Check the actual view before
+    // removing its sibling: the hair prepass indexes Views[1] for SECONDARY.
+    if (womansim_capture && !womansim_ue561_right_singleton_is_primary(native_right_view)) {
+        g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed,
+            "[WomanSimulator] Refusing to split a view that did not validate as PRIMARY");
+        call_original();
+        return;
+    }
+
     if (auto view_family_target = view_family->get_render_target(); view_family_target != nullptr) {
         g_hook->try_adopt_scene_viewport_render_target(
             reinterpret_cast<sdk::FViewport*>(view_family_target),
@@ -27488,7 +27564,22 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     sdk::FTextureRenderTargetResource* rtrsrc{};
     sdk::FRenderTarget* rtfrt{};
     FRHITexture2D* scene_capture_rhi{};
-    if (swgr_ue574_dx12_runtime()) {
+    if (womansim_capture) {
+        // The owned publisher deliberately does not seed global texture offsets.
+        if (native_capture_snapshot != nullptr && native_capture_snapshot->womansim_owned_resource &&
+            rt != nullptr && reinterpret_cast<uintptr_t>(rt) == native_capture_snapshot->owner_texture &&
+            native_capture_snapshot->generation == rtm->get_scene_capture_generation() &&
+            uevr::hellraiser_capture::resource_matches(native_capture_snapshot->owner_texture,
+                *native_capture_snapshot->womansim_owned_resource, native_capture_snapshot->width,
+                native_capture_snapshot->height,
+                [](uintptr_t address, auto& out) { return safe_read_value(address, out); }))
+        {
+            const auto& identity = *native_capture_snapshot->womansim_owned_resource;
+            rtrsrc = reinterpret_cast<sdk::FTextureRenderTargetResource*>(identity.resource);
+            rtfrt = reinterpret_cast<sdk::FRenderTarget*>(identity.resource + uevr::hellraiser_capture::render_target_offset);
+            scene_capture_rhi = reinterpret_cast<FRHITexture2D*>(identity.rhi_texture);
+        }
+    } else if (swgr_ue574_dx12_runtime()) {
         // UI initialization must not redirect this capture through process-wide
         // discovery offsets. Revalidate only its generation-owned resource.
         if (native_capture_snapshot != nullptr && native_capture_snapshot->swgr_owned_resource &&
@@ -27545,10 +27636,15 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     if (!capture_transaction_valid) {
         g_hook->invalidate_native_stereo_frame_packet(
             NativeStereoFixState::WaitingForTarget,
-            "capture UObject/FRenderTarget/RHI generation did not match");
+            womansim_capture ? "owned Woman Simulator capture does not match the current frame" :
+                "capture UObject/FRenderTarget/RHI generation did not match");
         rtm->create_scene_capture();
         call_original();
         return;
+    }
+
+    if (womansim_capture) {
+        SPDLOG_INFO_ONCE("[WomanSimulator][NativeStereoFix] Revalidated published capture for the right-eye renderer");
     }
 
     auto view_family_target = view_family->get_render_target();
@@ -29692,6 +29788,8 @@ const char* FFakeStereoRenderingHook::get_native_stereo_fix_status_text() const 
         return "active";
     case NativeStereoFixState::FailedClosed:
         return "failed closed; preserving the original eye pair";
+    case NativeStereoFixState::RequiresPrimarySingleton:
+        return "requires Same Pass ON and Preserve Secondary Pass OFF; preserving the original eye pair";
     case NativeStereoFixState::Off:
     default:
         return "disabled";
@@ -42167,7 +42265,8 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
     FRHITexture2D* rhi_texture,
     uint64_t generation,
     const uevr::ue58_owned_ui::Resource* ue58_owned_resource,
-    IUnknown* validated_native)
+    IUnknown* validated_native,
+    const uevr::hellraiser_capture::Resource* womansim_owned_resource)
 {
     if (owner_texture == nullptr || rhi_texture == nullptr ||
         generation == 0 || generation != scene_capture_generation.load(std::memory_order_acquire))
@@ -42177,6 +42276,13 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
 
     if (ue58_owned_resource != nullptr &&
         (validated_native == nullptr || ue58_owned_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture)))
+    {
+        return false;
+    }
+    if (womansim_ue561_owned_capture_image() != (womansim_owned_resource != nullptr) ||
+        (womansim_owned_resource != nullptr &&
+            (ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim || validated_native == nullptr ||
+                womansim_owned_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture))))
     {
         return false;
     }
@@ -42290,6 +42396,15 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             return false;
         }
         snapshot->ue58_owned_resource = *ue58_owned_resource;
+    }
+    if (womansim_owned_resource != nullptr) {
+        if (!uevr::hellraiser_capture::resource_matches(snapshot->owner_texture, *womansim_owned_resource,
+                expected_width, expected_height,
+                [](uintptr_t address, auto& out) { return safe_read_value(address, out); }))
+        {
+            return false;
+        }
+        snapshot->womansim_owned_resource = *womansim_owned_resource;
     }
 
     if (generation != scene_capture_generation.load(std::memory_order_acquire)) {
@@ -44329,7 +44444,7 @@ FRHITexture2D* VRRenderTargetManager_Base::get_scene_capture_render_target() {
 
     // Retired/pending owned targets must not re-enter cached global discovery.
     if (swgr_ue574_dx12_runtime() || hellraiser_uses_validated_ue561_native_fix_capture_layout() ||
-        abzu_native_fix_requested()) { return nullptr; }
+        womansim_ue561_owned_capture_image() || abzu_native_fix_requested()) { return nullptr; }
 
     if (this->in_flight_target != nullptr) {
         return nullptr;
@@ -44512,6 +44627,9 @@ void VRRenderTargetManager_Base::prepare_nascar_native_target(uintptr_t instance
 
 bool VRRenderTargetManager_Base::create_scene_capture() try {
     if (uevr::nascar::is_target()) { return false; }
+    if (womansim_ue561_owned_capture_image() && ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim) {
+        return false;
+    }
     if (steady_clock_milliseconds() <
         scene_capture_retry_after_ms.load(std::memory_order_acquire))
     {
@@ -44899,8 +45017,8 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             abzu_owned_generation = use_abzu_legacy_target, abzu_holder = this->scene_capture_component,
             abzu_stability = sdk::abzu::StableCapture{},
             stability = uevr::ue58_owned_ui::StableResource{},
-            hellraiser_owned_generation = hellraiser_uses_validated_ue561_native_fix_capture_layout(),
-            hellraiser_stability = uevr::hellraiser_capture::StableResource{}]() mutable -> bool {
+            ue561_owned_generation = ue561_owned_capture_title(),
+            ue561_stability = uevr::hellraiser_capture::StableResource{}]() mutable -> bool {
         if (generation != scene_capture_generation.load(std::memory_order_acquire)) {
             return true;
         }
@@ -44908,7 +45026,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         try {
             // A mode/toggle change cancels this owned job; it must never turn
             // a pending validated capture into a speculative generic scan.
-            if (hellraiser_owned_generation && !hellraiser_uses_validated_ue561_native_fix_capture_layout()) {
+            if ((ue561_owned_generation != UE561OwnedCaptureTitle::none &&
+                    ue561_owned_generation != ue561_owned_capture_title()) ||
+                (womansim_ue561_owned_capture_image() && ue561_owned_generation != UE561OwnedCaptureTitle::womansim)) {
                 fail_generation();
                 return true;
             }
@@ -44924,7 +45044,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             FRHITexture2D* rhi_texture{};
             std::optional<UE58OwnedTextureResource> ue58_owned{};
             std::optional<SwgrOwnedTexture> swgr_owned{};
-            std::optional<HellraiserOwnedCapture> hellraiser_owned{};
+            std::optional<UE561OwnedCapture> ue561_owned{};
             std::optional<ValidatedNativeFixTextureChain> avowed_owned{};
             std::optional<sdk::abzu::Chain> abzu_owned{};
             if (swgr_ue574_dx12_runtime()) {
@@ -44979,8 +45099,6 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 bodycam_uses_validated_ue554_native_fix_capture_layout();
             const bool use_storm_escape_capture_layout =
                 storm_escape_uses_validated_ue561_native_fix_capture_layout();
-            const bool use_hellraiser_capture_layout =
-                hellraiser_owned_generation;
 
             if (abzu_owned_generation) {
                 namespace a = sdk::abzu;
@@ -45043,42 +45161,45 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                          rsrc, layout::render_target))) { return false; }
                 if (sdk::FRenderTarget::get_render_target_texture_index() != layout::texture_slot ||
                     sdk::FRenderTarget::get_display_gamma_index() != layout::gamma_slot) { return false; }
-            } else if (use_hellraiser_capture_layout) {
+            } else if (ue561_owned_generation != UE561OwnedCaptureTitle::none) {
                 namespace layout = uevr::hellraiser_capture;
                 const char* reason{};
-                hellraiser_owned = hellraiser_validate_owned_capture(tgt.get(),
+                ue561_owned = ue561_validate_owned_capture(ue561_owned_generation, tgt.get(),
                     static_cast<uint32_t>(VR::get()->get_hmd_width()),
                     static_cast<uint32_t>(VR::get()->get_hmd_height()), reason);
-                if (!hellraiser_owned) {
-                    hellraiser_stability.observe(std::nullopt);
+                if (!ue561_owned) {
+                    ue561_stability.observe(std::nullopt);
                     SPDLOG_INFO_EVERY_N_SEC(2,
-                        "[Hellraiser][UE5.6.1][NativeStereoFix] Waiting for owned capture resource: {}; no speculative offset scan", reason);
+                        "[{}][UE5.6.1][NativeStereoFix] Waiting for owned capture resource: {}; no speculative offset scan",
+                        ue561_owned_capture_label(ue561_owned_generation), reason);
                     return false;
                 }
-                if (!hellraiser_stability.observe(layout::Observation{generation, hellraiser_owned->identity})) {
+                if (!ue561_stability.observe(layout::Observation{generation, ue561_owned->identity})) {
                     return false;
                 }
                 if (generation != scene_capture_generation.load(std::memory_order_acquire)) { return true; }
-                rsrc = hellraiser_owned->chain.texture_resource;
-                frt = hellraiser_owned->chain.render_target;
-                rhi_texture = hellraiser_owned->chain.rhi_texture;
-                if (!already_updated) {
-                    if (!sdk::UTexture::commit_validated_render_resource_offsets_texture2d(
-                            tgt.get(), layout::private_resource_offset, layout::texture_rhi_offset) ||
-                        !sdk::FTextureRenderTargetResource::commit_validated_render_target_vtable_offset(
-                            rsrc, layout::render_target_offset))
+                rsrc = ue561_owned->chain.texture_resource;
+                frt = ue561_owned->chain.render_target;
+                rhi_texture = ue561_owned->chain.rhi_texture;
+                if (ue561_owned_generation == UE561OwnedCaptureTitle::hellraiser) {
+                    if (!already_updated) {
+                        if (!sdk::UTexture::commit_validated_render_resource_offsets_texture2d(
+                                tgt.get(), layout::private_resource_offset, layout::texture_rhi_offset) ||
+                            !sdk::FTextureRenderTargetResource::commit_validated_render_target_vtable_offset(
+                                rsrc, layout::render_target_offset))
+                        {
+                            ue561_stability.observe(std::nullopt);
+                            return false;
+                        }
+                        sdk::FRenderTarget::update_offsets(frt);
+                    }
+                    if (sdk::FRenderTarget::get_render_target_texture_index() != 2 ||
+                        sdk::FRenderTarget::get_display_gamma_index() != 6)
                     {
-                        hellraiser_stability.observe(std::nullopt);
+                        SPDLOG_WARNING_EVERY_N_SEC(2,
+                            "[Hellraiser][NativeStereoFix] Refusing mismatched render-target/gamma virtual indices");
                         return false;
                     }
-                    sdk::FRenderTarget::update_offsets(frt);
-                }
-                if (sdk::FRenderTarget::get_render_target_texture_index() != 2 ||
-                    sdk::FRenderTarget::get_display_gamma_index() != 6)
-                {
-                    SPDLOG_WARNING_EVERY_N_SEC(2,
-                        "[Hellraiser][NativeStereoFix] Refusing mismatched render-target/gamma virtual indices");
-                    return false;
                 }
             } else if (swgr_owned) {
                 rsrc = reinterpret_cast<sdk::FTextureRenderTargetResource*>(swgr_owned->identity.resource);
@@ -45215,7 +45336,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             // If publication is deferred, restore the stock table so the next
             // observation can prove its code again. Successful captures retain
             // the established viewport-matching gamma hook.
-            const bool restore_pending_table = ue58_owned.has_value() || hellraiser_owned.has_value() || avowed_owned.has_value() || abzu_owned.has_value();
+            const bool restore_pending_table = ue58_owned.has_value() ||
+                (ue561_owned.has_value() && ue561_owned_generation == UE561OwnedCaptureTitle::hellraiser) ||
+                avowed_owned.has_value() || abzu_owned.has_value();
             uintptr_t original_owned_table{};
             if (restore_pending_table && !safe_read_value(reinterpret_cast<uintptr_t>(frt), original_owned_table)) {
                 return false;
@@ -45228,7 +45351,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             }};
             if (abzu_owned) {
                 if (!hook_abzu_frt(frt)) { return false; }
-            } else { hook_frt(frt); }
+            } else if (ue561_owned_generation != UE561OwnedCaptureTitle::womansim) {
+                hook_frt(frt);
+            }
 
             // The RHI worker can be starved on newer parallel-RHI paths. Publish
             // from the render thread, where the FRenderTarget has just proven the
@@ -45239,9 +45364,11 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                     generation,
                     ue58_owned ? &ue58_owned->identity : nullptr,
                     ue58_owned ? ue58_owned->native.Get() :
-                        hellraiser_owned ? hellraiser_owned->chain.native_resource.Get() :
+                        ue561_owned ? ue561_owned->chain.native_resource.Get() :
                             avowed_owned ? avowed_owned->native_resource.Get() :
-                                abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) : nullptr))
+                                abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) : nullptr,
+                    ue561_owned_generation == UE561OwnedCaptureTitle::womansim && ue561_owned
+                        ? &ue561_owned->identity : nullptr))
             {
                 SPDLOG_INFO_EVERY_N_SEC(
                     2,
@@ -45257,7 +45384,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 SPDLOG_INFO("[Avowed][NativeStereoFix] Published validated capture generation {}: PrivateResource=0x110, "
                     "TextureRHI=0x10, FRenderTarget=0x50; texture slot 2 / gamma slot 5", generation);
             }
-            if (hellraiser_owned) {
+            if (ue561_owned_generation == UE561OwnedCaptureTitle::womansim) {
+                SPDLOG_INFO("[WomanSimulator][UE5.6.1][NativeStereoFix] Published verified owned capture generation {}; no offset scan or gamma hook", generation);
+            } else if (ue561_owned) {
                 SPDLOG_INFO(
                     "[Hellraiser][UE5.6.1][NativeStereoFix] Validated capture generation {}: "
                     "PrivateResource=0x120 RTMirror=0x128 TextureRHI=0x10 FRenderTarget=0x50; gamma slot 6 retained", generation);
