@@ -42,6 +42,7 @@ struct Binding;
 #include "UE58OwnedUITexture.hpp"
 #include "Pre57SlateSafety.hpp"
 #include "GalacticRacerOwnedTexture.hpp"
+#include "HellraiserCaptureLayout.hpp"
 #include "utility/BufferedRTTextureCall.hpp"
 #include "Subnautica2BetaRenderTarget.hpp"
 #include "StupidNeverDiesUI.hpp"
@@ -90,6 +91,7 @@ public:
         uint32_t height{};
         std::optional<uevr::ue58_owned_ui::Resource> ue58_owned_resource{};
         std::optional<uevr::swgr_owned::Resource> swgr_owned_resource{};
+        std::optional<uevr::hellraiser_capture::Resource> womansim_owned_resource{};
     };
 
     struct Everspace2D3D12SceneTargetSnapshot {
@@ -411,7 +413,8 @@ protected:
         FRHITexture2D* rhi_texture,
         uint64_t generation,
         const uevr::ue58_owned_ui::Resource* ue58_owned_resource = nullptr,
-        IUnknown* validated_native = nullptr);
+        IUnknown* validated_native = nullptr,
+        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr);
     std::shared_ptr<const SceneCaptureTargetSnapshot> get_preservable_scene_capture_for_same_size_reallocation(
         uint32_t width,
         uint32_t height) const;
@@ -1412,6 +1415,7 @@ private:
         PairReady,
         Active,
         FailedClosed,
+        RequiresPrimarySingleton,
     };
 
     struct NativeStereoViewMetadata {
