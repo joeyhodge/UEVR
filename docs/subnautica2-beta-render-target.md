@@ -1,8 +1,8 @@
 # Subnautica 2 beta viewport texture handoff
 
-This adapter applies only to `Subnautica2-Win64-Test.exe`, UE5.7, D3D12.
-The Shipping and WinGDK Shipping identities and their existing Subnautica
-compatibility paths are unchanged.
+The original adapter applies to `Subnautica2-Win64-Test.exe`, UE5.7, D3D12.
+The Win64 Shipping update below shares only the viewport Finalize adapter.
+WinGDK and other Shipping images retain their existing paths.
 
 The matching developer PDB identifies `FSceneViewport::InitRHI`,
 `FRHICommandListBase::CreateTextureInitializer`, and
@@ -70,3 +70,16 @@ in RCX, as that guarded bootstrap expects. Existing entry discovery, callable
 PostInit validation, one-time completion and fail-closed handling are preserved.
 There is no timer, settings change, exception-retry bypass or shared SafetyHook
 protection change. The corrected scene and Slate paths are unchanged.
+
+## CL-137997 Win64 Shipping (UE5.7.4)
+
+The shipped `BufferedRT` allocation also uses a separate stack output for
+`Finalize`, then transfers that reference into the viewport's owning slot.
+UEVR enables the existing two-LEA decoder and device, format, extent and
+ownership checks for this verified D3D12 image. An unproven sequence leaves
+the ordinary Shipping discovery path unchanged.
+
+The Shipping `FSlateRenderTargetRHI` constructor retains the texture at `+8`,
+and its width/height getters read `+0x20/+0x24`. It does not use the beta's
+`+0x10` texture cell. Shipping already selects the safe projection-entry
+bootstrap, so neither its Slate path nor its startup path is changed.

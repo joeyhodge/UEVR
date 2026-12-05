@@ -9,17 +9,29 @@
 #include <bddisasm.h>
 
 namespace uevr::subnautica2_beta {
-inline bool target(std::wstring_view path, uint32_t version_ms) noexcept {
-    if (version_ms != 0x50007) { return false; }
+inline bool executable_name(std::wstring_view path, std::wstring_view expected) noexcept {
     const auto slash = path.find_last_of(L"\\/");
     path = path.substr(slash == path.npos ? 0 : slash + 1);
-    constexpr std::wstring_view expected = L"subnautica2-win64-test.exe";
     if (path.size() != expected.size()) { return false; }
     for (size_t i = 0; i != path.size(); ++i) {
         const auto ch = path[i] >= L'A' && path[i] <= L'Z' ? path[i] + (L'a' - L'A') : path[i];
         if (ch != expected[i]) { return false; }
     }
     return true;
+}
+
+inline bool target(std::wstring_view path, uint32_t version_ms) noexcept {
+    return version_ms == 0x50007 && executable_name(path, L"subnautica2-win64-test.exe");
+}
+
+// CL-137997 shares the Finalize output ABI, not the Test Slate layout.
+inline constexpr uint32_t shipping_image_size = 0xd52c000;
+inline constexpr uint32_t shipping_image_stamp = 0xf7339778;
+inline bool shipping_finalize_target(std::wstring_view path, uint32_t version_ms, uint32_t version_ls,
+    uint32_t image_size, uint32_t image_stamp) noexcept
+{
+    return version_ms == 0x50007 && version_ls == 0x40000 && image_size == shipping_image_size &&
+        image_stamp == shipping_image_stamp && executable_name(path, L"subnautica2-win64-shipping.exe");
 }
 
 struct StackCell {
