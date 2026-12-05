@@ -2895,6 +2895,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         }
 
         m_scene_capture_tex.reset();
+        release_retired_spectator_capture_reads();
         m_scene_capture_generation = 0;
         m_scene_capture_width = 0;
         m_scene_capture_height = 0;
@@ -3615,9 +3616,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     // nullptr means "use m_game_ui_tex" to the spectator helper. Use an empty
     // override on rejection so neither it nor alpha/clear passes reuse a stale
     // source that may now alias the scene. Keep old GPU references, do not reset.
-    static d3d12::TextureContext rejected_pre57_ui;
+    static d3d12::TextureContext unavailable_ui;
     const bool pre57_ui_rejected = pre57_ui_handled && native_ui_resource() == nullptr;
-    auto* active_ui_tex = pre57_ui_rejected ? &rejected_pre57_ui
+    auto* active_ui_tex = pre57_ui_rejected ? &unavailable_ui
         : ue58_ui_uses_shader_conversion ? ue58_ui_submit_context : &m_game_ui_tex;
 
     const auto halo_electra_renderer_2d_screen =
@@ -3638,6 +3639,33 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         m_game_tex.srv_heap != nullptr;
     const auto use_2d_screen =
         is_2d_screen || shf_auto_2d_screen || mixtape_auto_2d_screen || halo_electra_renderer_2d_screen;
+    namespace spectator = uevr::desktop_spectator;
+    const auto requested_spectator_eye = vr->get_desktop_spectator_eye();
+    const auto spectator_native_fix = vr->is_native_stereo_fix_enabled();
+    const bool allow_spectator_eye_override = requested_spectator_eye != spectator::Eye::automatic &&
+        vr->m_desktop_fix->value() && vr->is_using_native_stereo() && !is_actually_afr && !use_2d_screen &&
+        !vr->is_extreme_compatibility_mode_enabled() && !shf_using_mono_expansion &&
+        !dune_using_hmd_mono_expansion && !stalker_exact;
+    const bool spectator_capture_current = allow_spectator_eye_override &&
+        requested_spectator_eye == spectator::Eye::right && spectator_native_fix &&
+        scene_capture_packet_ready && native_stereo_packet != nullptr && m_scene_capture_tex.texture != nullptr &&
+        m_scene_capture_tex.texture.Get() != m_game_tex.texture.Get();
+    const auto choose_spectator_source = [&](const d3d12::TextureContext& tex, bool prefer_left, bool allow_capture) {
+        bool packed_native = false;
+        if (allow_spectator_eye_override && tex.texture != nullptr) {
+            const auto desc = tex.texture->GetDesc();
+            packed_native = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
+                desc.SampleDesc.Count == 1 && spectator::matches_packed_extent(
+                    desc.Width, desc.Height, vr->get_hmd_width(), vr->get_hmd_height());
+        }
+        return spectator::select({
+            .requested = requested_spectator_eye,
+            .auto_left = prefer_left || is_actually_afr,
+            .packed_native = packed_native,
+            .native_fix = spectator_native_fix,
+            .current_right_capture = allow_capture && spectator_capture_current,
+        });
+    };
     const auto carry_ue58_dedicated_ui_spectator =
         is_ue58_runtime_cached() &&
         is_actually_afr &&
@@ -3692,10 +3720,18 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 invert_alpha_tint);
         }
 
-        draw_spectator_view(commands.cmd_list.Get(), is_right_eye_frame, &view_game_tex, std::nullopt, false, false, active_ui_tex);
-        spectator_mirror_drawn = true;
+        const auto source = choose_spectator_source(view_game_tex, false, true);
+        bool mirrored = false;
+        if (source == spectator::Source::native_fix_right) {
+            mirrored = draw_spectator_view(commands, is_right_eye_frame, m_scene_capture_tex, source, active_ui_tex);
+        }
+        if (!mirrored) {
+            const auto packed_source = source == spectator::Source::native_fix_right ? spectator::Source::left_half : source;
+            mirrored = draw_spectator_view(commands, is_right_eye_frame, view_game_tex, packed_source, active_ui_tex);
+        }
+        spectator_mirror_drawn |= mirrored;
 
-        if (carry_ue58_dedicated_ui_spectator && is_right_eye_frame) {
+        if (carry_ue58_dedicated_ui_spectator && is_right_eye_frame && mirrored) {
             // The command list is queued by the caller before the next
             // desktop Present, so the following AFR frame can safely copy it.
             m_ue58_dedicated_ui_spectator_valid = true;
@@ -4149,11 +4185,22 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         }
     }
 
-    /*else if (m_game_tex.texture.Get() != nullptr) {
-        m_game_tex.commands.wait(INFINITE);
-        draw_spectator_view(m_game_tex.commands.cmd_list.Get(), is_right_eye_frame);
-        m_game_tex.commands.execute();
-    }*/
+    // A valid separate eye can exist even when no Slate texture was published.
+    // Use an already-created command context and leave the normal mirror alone if busy.
+    if (!spectator_mirror_drawn && spectator_capture_current &&
+        (ui_target == nullptr || vr->get_desktop_mirror_mode() == VR::DESKTOP_MIRROR_SCENE_ONLY) &&
+        effective_game_tex != nullptr &&
+        choose_spectator_source(*effective_game_tex, false, true) == spectator::Source::native_fix_right) {
+        for (auto& commands : m_generic_commands) {
+            if (!commands.ready() || !commands.try_wait() || commands.has_commands) { continue; }
+            if (draw_spectator_view(commands, is_right_eye_frame, m_scene_capture_tex,
+                spectator::Source::native_fix_right, &unavailable_ui)) {
+                commands.execute();
+                spectator_mirror_drawn = true;
+            }
+            break;
+        }
+    }
 
     // UE5.8 can render Slate directly into the scene without publishing a
     // dedicated UI target. In that case draw_2d_view is never invoked and the
@@ -4165,6 +4212,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         !spectator_mirror_drawn &&
         !use_2d_screen &&
         ui_target == nullptr &&
+        !m_skip_spectator_view_for_volatile_external_rt &&
         vr->m_desktop_fix->value() &&
         effective_game_tex != nullptr &&
         effective_game_tex->texture.Get() != nullptr &&
@@ -4172,38 +4220,21 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         ensure_ue58_spectator_texture(device, effective_game_tex->texture.Get()))
     {
         auto& spectator_commands = m_ue58_spectator_tex.commands;
-        spectator_commands.wait(INFINITE);
         const auto spectator_desc = effective_game_tex->texture->GetDesc();
+        const auto source = choose_spectator_source(*effective_game_tex, true, false);
+        const auto eye = spectator::source_rect(spectator_desc.Width, spectator_desc.Height, source);
+        if (eye && spectator_commands.wait(INFINITE)) {
+            D3D12_BOX box{eye->left, eye->top, 0, eye->right, eye->bottom, 1};
+            spectator_commands.copy_region(effective_game_tex->texture.Get(), m_ue58_spectator_tex.texture.Get(),
+                &box, scene_source_state, ENGINE_SRC_COLOR);
+            spectator_mirror_drawn = draw_spectator_view(spectator_commands, is_right_eye_frame,
+                m_ue58_spectator_tex, spectator::Source::whole);
+            spectator_commands.execute();
 
-        D3D12_BOX left_eye_box{};
-        left_eye_box.left = 0;
-        left_eye_box.top = 0;
-        left_eye_box.front = 0;
-        left_eye_box.right = static_cast<UINT>(spectator_desc.Width / 2);
-        left_eye_box.bottom = spectator_desc.Height;
-        left_eye_box.back = 1;
-        spectator_commands.copy_region(
-            effective_game_tex->texture.Get(),
-            m_ue58_spectator_tex.texture.Get(),
-            &left_eye_box,
-            scene_source_state,
-            ENGINE_SRC_COLOR);
-        draw_spectator_view(
-            spectator_commands.cmd_list.Get(),
-            is_right_eye_frame,
-            &m_ue58_spectator_tex,
-            ENGINE_SRC_COLOR,
-            true,
-            true);
-        spectator_commands.execute();
-        spectator_mirror_drawn = true;
-
-        SPDLOG_INFO_ONCE(
-            "[UE5.8][spectator] Mirroring owned left-eye copy from validated scene source={} [{}x{} fmt={}] because the borrowed engine SRV is not spectator-safe",
-            (uintptr_t)effective_game_tex->texture.Get(),
-            spectator_desc.Width,
-            spectator_desc.Height,
-            (uint32_t)spectator_desc.Format);
+            SPDLOG_INFO_ONCE(
+                "[UE5.8][spectator] Mirroring owned eye copy from validated scene source={} [{}x{} fmt={}] because the borrowed engine SRV is not spectator-safe",
+                (uintptr_t)effective_game_tex->texture.Get(), spectator_desc.Width, spectator_desc.Height, (uint32_t)spectator_desc.Format);
+        }
     }
 
     ComPtr<ID3D12Resource> scene_depth_tex{};
@@ -5032,25 +5063,51 @@ std::unique_ptr<DirectX::DX12::SpriteBatch> D3D12Component::setup_sprite_batch_p
     return batch;
 }
 
-void D3D12Component::draw_spectator_view(
-    ID3D12GraphicsCommandList* command_list,
+void D3D12Component::release_retired_spectator_capture_reads() {
+    for (auto& read : m_spectator_capture_reads) {
+        if (read.fence != nullptr &&
+            uevr::desktop_spectator::capture_read_retired(read.fence->GetCompletedValue(), read.completion)) {
+            read = {};
+        }
+    }
+}
+
+bool D3D12Component::retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source) {
+    if (!commands.ready() || commands.waiting_for_fence || commands.fence_value >= UINT64_MAX - 1 ||
+        commands.fence->GetCompletedValue() == UINT64_MAX) { return false; }
+    release_retired_spectator_capture_reads();
+    for (auto& read : m_spectator_capture_reads) {
+        if (read.fence == nullptr) {
+            // The desktop draw may have a different fence from the HMD copy.
+            // Keep its SRV and resource alive across capture target replacement.
+            read.fence = commands.fence;
+            read.source = source.texture;
+            read.srv = source.srv_heap->Heap();
+            read.completion = commands.fence_value + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool D3D12Component::draw_spectator_view(
+    d3d12::CommandContext& commands,
     bool is_right_eye_frame,
-    d3d12::TextureContext* game_tex_override,
-    std::optional<D3D12_RESOURCE_STATES> game_tex_state,
-    bool prefer_left_eye,
-    bool source_is_single_eye,
+    d3d12::TextureContext& game_tex,
+    uevr::desktop_spectator::Source scene,
     d3d12::TextureContext* ui_tex_override)
 {
-    if (command_list == nullptr) {
-        SPDLOG_INFO_EVERY_N_SEC(5, "[D3D12][spectator] disabled: command list is null");
-        return;
+    if (!commands.ready() || commands.waiting_for_fence) {
+        SPDLOG_INFO_EVERY_N_SEC(5, "[D3D12][spectator] disabled: command context not ready");
+        return false;
     }
+    auto* const command_list = commands.cmd_list.Get();
 
     if (m_skip_spectator_view_for_volatile_external_rt) {
         if (!is_shf_current_game() || shf_texture_diagnostics_enabled()) {
             SPDLOG_INFO_EVERY_N_SEC(2, "[SHf][D3D12] Skipping desktop mirror for volatile external RT");
         }
-        return;
+        return false;
     }
 
     const auto& vr = VR::get();
@@ -5065,7 +5122,7 @@ void D3D12Component::draw_spectator_view(
             (int)mirror_mode,
             vr->m_desktop_fix->value(),
             has_ui_tex);
-        return;
+        return false;
     }
 
     if (!vr->m_desktop_fix->value()) {
@@ -5075,10 +5132,9 @@ void D3D12Component::draw_spectator_view(
             (int)mirror_mode,
             has_ui_tex,
             is_right_eye_frame);
-        return;
+        return false;
     }
 
-    auto& game_tex = game_tex_override != nullptr ? *game_tex_override : m_game_tex;
     const auto has_game_tex = game_tex.texture != nullptr && game_tex.srv_heap != nullptr && game_tex.srv_heap->Heap() != nullptr;
 
     if (!has_game_tex) {
@@ -5090,7 +5146,7 @@ void D3D12Component::draw_spectator_view(
             game_tex.srv_heap != nullptr && game_tex.srv_heap->Heap() != nullptr,
             (int)mirror_mode,
             vr->m_desktop_fix->value());
-        return;
+        return false;
     }
 
     const auto game_desc = game_tex.texture->GetDesc();
@@ -5108,14 +5164,29 @@ void D3D12Component::draw_spectator_view(
     auto& hook = g_framework->get_d3d12_hook();
 
     auto device = hook->get_device();
-    auto command_queue = hook->get_command_queue();
     auto swapchain = hook->get_swap_chain();
+    if (device == nullptr || swapchain == nullptr) { return false; }
 
     ComPtr<ID3D12Resource> backbuffer{};
     const auto index = swapchain->GetCurrentBackBufferIndex();
 
-    if (FAILED(swapchain->GetBuffer(index, IID_PPV_ARGS(&backbuffer)))) {
-        return;
+    if (FAILED(swapchain->GetBuffer(index, IID_PPV_ARGS(&backbuffer))) || backbuffer == nullptr) {
+        return false;
+    }
+
+    namespace spectator = uevr::desktop_spectator;
+    const auto desc = backbuffer->GetDesc();
+    const auto eye = spectator::source_rect(game_desc.Width, game_desc.Height, scene);
+    const auto crop = eye ? spectator::center_crop(*eye, desc.Width, desc.Height) : std::nullopt;
+    if (!crop) { return false; }
+
+    const bool sample_native_capture = scene == spectator::Source::native_fix_right;
+    if (sample_native_capture &&
+        (game_tex.texture.Get() == backbuffer.Get() || game_tex.texture.Get() == ui_tex.texture.Get() ||
+         (game_desc.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS && game_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) ||
+         (game_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 ||
+         (game_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)) {
+        return false;
     }
 
     if (index >= m_backbuffer_textures.size()) {
@@ -5142,12 +5213,10 @@ void D3D12Component::draw_spectator_view(
 
     auto& backbuffer_ctx = *backbuffer_ctx_ptr;
 
-    const auto desc = backbuffer->GetDesc();
-
     if (backbuffer_ctx.texture.Get() != backbuffer.Get()) {
         if (!backbuffer_ctx.setup(device, backbuffer.Get(), std::nullopt, std::nullopt, L"Backbuffer")) {
             spdlog::error("[VR] Failed to setup backbuffer RTV (D3D12)");
-            return;
+            return false;
         }
 
         spdlog::info("[VR] Created backbuffer RTV (D3D12)");
@@ -5155,12 +5224,13 @@ void D3D12Component::draw_spectator_view(
 
     if (backbuffer_ctx.rtv_heap == nullptr || backbuffer_ctx.rtv_heap->Heap() == nullptr) {
         spdlog::error("[VR] Backbuffer RTV heap is null (D3D12)");
-        return;
+        return false;
     }
 
     // Copy the previous right eye frame to the left eye frame
     const auto prev_index = (index + m_backbuffer_textures.size() - 1) % m_backbuffer_textures.size();
-    if (vr->is_using_afr() && !is_right_eye_frame && m_backbuffer_textures[prev_index]->texture != nullptr) {
+    if (vr->is_using_afr() && !is_right_eye_frame && m_backbuffer_textures[prev_index] != nullptr &&
+        m_backbuffer_textures[prev_index]->texture != nullptr) {
         const auto& last_right_eye_buffer = m_backbuffer_textures[prev_index]->texture;
 
         if (backbuffer.Get() != last_right_eye_buffer.Get()) {
@@ -5168,11 +5238,14 @@ void D3D12Component::draw_spectator_view(
             m_generic_commands[index % 3].copy(last_right_eye_buffer.Get(), backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT);
             m_generic_commands[index % 3].execute();
 
-            return;
+            return true;
         }
     }
 
     auto& batch = m_backbuffer_batch;
+    if (batch == nullptr || (sample_native_capture && !retain_spectator_capture_read(commands, game_tex))) {
+        return false;
+    }
 
     D3D12_VIEWPORT viewport{};
     viewport.Width = (float)desc.Width;
@@ -5213,51 +5286,16 @@ void D3D12Component::draw_spectator_view(
     batch->Begin(command_list, DirectX::DX12::SpriteSortMode::SpriteSortMode_Immediate);
 
     RECT dest_rect{ 0, 0, (LONG)desc.Width, (LONG)desc.Height };
+    const RECT source_rect{(LONG)crop->left, (LONG)crop->top, (LONG)crop->right, (LONG)crop->bottom};
 
-    const auto aspect_ratio = (float)desc.Width / (float)desc.Height;
-
-    const auto eye_width = static_cast<float>(source_is_single_eye ? game_desc.Width : game_desc.Width / 2);
-    const auto eye_height = static_cast<float>(game_desc.Height);
-    const auto eye_aspect_ratio = eye_width / eye_height;
-
-    const auto original_centerw = (float)eye_width / 2.0f;
-    const auto original_centerh = (float)eye_height / 2.0f;
-
-    ///////////////
-    // Eye (game) texture
-    ///////////////
-    // only show one half of the double wide texture (right side)
-    RECT source_rect{};
-
-    if (source_is_single_eye) {
-        source_rect.left = 0;
-        source_rect.top = 0;
-        source_rect.right = static_cast<LONG>(game_desc.Width);
-        source_rect.bottom = static_cast<LONG>(game_desc.Height);
-        // Show left side when using AFR or native stereo fix
-    } else if (prefer_left_eye || vr->is_using_afr() || vr->is_native_stereo_fix_enabled()) {
-        source_rect.left = 0;
-        source_rect.top = 0;
-        source_rect.right = static_cast<LONG>(game_desc.Width / 2);
-        source_rect.bottom = static_cast<LONG>(game_desc.Height);
-    } else {
-        source_rect.left = static_cast<LONG>(game_desc.Width / 2);
-        source_rect.top = 0;
-        source_rect.right = static_cast<LONG>(game_desc.Width);
-        source_rect.bottom = static_cast<LONG>(game_desc.Height);
-    }
-
-    // Correct left/top/right/bottom to match the aspect ratio of the game
-    if (eye_aspect_ratio > aspect_ratio) {
-        const auto new_width = eye_height * aspect_ratio;
-        const auto new_centerw = new_width / 2.0f;
-        source_rect.left = (LONG)(original_centerw - new_centerw);
-        source_rect.right = (LONG)(original_centerw + new_centerw);
-    } else {
-        const auto new_height = eye_width / aspect_ratio;
-        const auto new_centerh = new_height / 2.0f;
-        source_rect.top = (LONG)(original_centerh - new_centerh);
-        source_rect.bottom = (LONG)(original_centerh + new_centerh);
+    D3D12_RESOURCE_BARRIER capture_barrier{};
+    if (sample_native_capture) {
+        // The validated capture is still an RT, as expected by the HMD copy.
+        capture_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        capture_barrier.Transition = {game_tex.texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        render::D3D12Diagnostics::get().record_resource_barriers("Spectator/NSFRightToSRV", 1, &capture_barrier);
+        command_list->ResourceBarrier(1, &capture_barrier);
     }
 
     // Set descriptor heaps
@@ -5313,11 +5351,20 @@ void D3D12Component::draw_spectator_view(
 
     batch->End();
 
+    if (sample_native_capture) {
+        std::swap(capture_barrier.Transition.StateBefore, capture_barrier.Transition.StateAfter);
+        render::D3D12Diagnostics::get().record_resource_barriers("Spectator/NSFRightToRT", 1, &capture_barrier);
+        command_list->ResourceBarrier(1, &capture_barrier);
+        SPDLOG_INFO_ONCE("[D3D12][spectator] Mirroring the validated Native Fix right-eye capture");
+    }
+
     // Transition backbuffer to D3D12_RESOURCE_STATE_PRESENT
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     render::D3D12Diagnostics::get().record_resource_barriers("VR::D3D12Component::draw_spectator_view/BackbufferToPresent", 1, &barrier);
     command_list->ResourceBarrier(1, &barrier);
+    commands.has_commands = true;
+    return true;
 }
 
 bool D3D12Component::carry_forward_spectator_backbuffer() {
@@ -5547,6 +5594,7 @@ void D3D12Component::on_reset(VR* vr) {
     m_ue58_spectator_tex.reset();
     m_ue58_dedicated_ui_spectator_valid = false;
     m_scene_capture_tex.reset();
+    release_retired_spectator_capture_reads();
     m_scene_capture_generation = 0;
     m_scene_capture_width = 0;
     m_scene_capture_height = 0;
