@@ -14,6 +14,19 @@ template<class Expect> void test_subnautica2_beta_render_target(const Expect& ex
     }
     expect(!b::target(L"Subnautica2-Win64-Test.exe", 0x50006) && !b::target(L"Subnautica2-Win64-Test.exe", 0x50008),
         "another engine family must establish its own contract");
+    constexpr auto shipping = L"Subnautica2-Win64-Shipping.exe";
+    expect(b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp) &&
+        !b::target(shipping, 0x50007), "CL-137997 Shipping uses Finalize without entering the Test-only Slate/bootstrap paths");
+    expect(!b::shipping_finalize_target(shipping, 0x50007, 0x30000, b::shipping_image_size, b::shipping_image_stamp) &&
+        !b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size + 4096, b::shipping_image_stamp) &&
+        !b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp + 1),
+        "other Shipping images cannot inherit the verified ownership layout");
+    for (const auto name : {L"Subnautica2-WinGDK-Shipping.exe", L"Subnautica2-Win64-Test.exe", L"Subnautica2.exe"}) {
+        expect(!b::shipping_finalize_target(name, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp),
+            "the Shipping Finalize proof does not authorize GDK, Test or launchers");
+    }
+
+    // Both the developer Test build and CL-137997 Win64 Shipping use these two LEAs.
     constexpr std::array<uint8_t, 9> captured{0x48,0x8d,0x54,0x24,0x70,0x48,0x8d,0x4d,0xc0};
     const auto found = b::finalize_output(captured);
     expect(found && found->output == b::StackCell{NDR_RSP, 0x70} &&
