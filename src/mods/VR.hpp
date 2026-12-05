@@ -33,6 +33,7 @@
 
 #include "Mod.hpp"
 #include "vr/RenderingMethodSetting.hpp"
+#include "vr/DesktopSpectator.hpp"
 #include "vr/SteamFrameInput.hpp"
 #include "vr/GamepadRecovery.hpp"
 #include "vr/NativeOpenXRAsyncWorker.hpp"
@@ -1629,6 +1630,7 @@ private:
     const ModToggle::Ptr m_disable_instance_culling{ ModToggle::create(generate_name("DisableInstanceCulling"), true, true) };
     const ModToggle::Ptr m_desktop_fix{ ModToggle::create(generate_name("DesktopRecordingFix_V2"), true) };
     const ModCombo::Ptr m_desktop_mirror_mode{ ModCombo::create(generate_name("DesktopSpectatorViewMode"), s_desktop_mirror_mode_names, DESKTOP_MIRROR_FULL) };
+    const ModCombo::Ptr m_desktop_spectator_eye{ ModCombo::create(generate_name("DesktopSpectatorEye"), {"Auto", "Left", "Right"}) };
     const ModToggle::Ptr m_enable_gui{ ModToggle::create(generate_name("EnableGUI"), true) };
     const ModToggle::Ptr m_enable_depth{ ModToggle::create(generate_name("PassDepthToRuntime"), false, true) };
     std::string m_health_snapshot_text{}, m_health_export_status{};
@@ -1989,6 +1991,7 @@ private:
     float get_game_fov_scale(float base_half_fov) const;
     float get_game_fov_dolly_offset() const;
     auto get_desktop_mirror_mode() const { return static_cast<DesktopMirrorMode>(m_desktop_mirror_mode->value()); }
+    auto get_desktop_spectator_eye() const { return uevr::desktop_spectator::eye_from_config(m_desktop_spectator_eye->value()); }
 
 public:
     VR() {
@@ -2002,6 +2005,7 @@ public:
             *m_disable_instance_culling,
             *m_desktop_fix,
             *m_desktop_mirror_mode,
+            *m_desktop_spectator_eye,
             *m_enable_gui,
             *m_enable_depth,
             *m_enable_hitch_diagnostics,
