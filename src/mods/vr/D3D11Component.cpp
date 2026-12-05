@@ -1809,70 +1809,61 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         dest_rect.bottom = m_real_backbuffer_size[1];
 
         // Game tex
-        if (m_engine_tex_ref.has_srv()) {
-            RECT source_rect{};
-
-            const auto aspect_ratio = (float)m_real_backbuffer_size[0] / (float)m_real_backbuffer_size[1];
-            const auto full_source_width = (float)m_backbuffer_size[0];
-            const auto full_source_height = (float)m_backbuffer_size[1];
-
-            const auto eye_width = ((float)m_backbuffer_size[0] / 2.0f);
-            const auto eye_height = full_source_height;
-            const auto eye_aspect_ratio = eye_width / eye_height;
-            const auto full_source_aspect_ratio = full_source_width / full_source_height;
-            auto aspect_matches = [](float a, float b) {
-                const auto diff = a > b ? a - b : b - a;
-                return diff <= (b * 0.12f);
+        if (backbuffer != nullptr && m_engine_tex_ref.tex.Get() == backbuffer.Get() && m_engine_tex_ref.has_srv() &&
+            m_real_backbuffer_size[0] != 0 && m_real_backbuffer_size[1] != 0) {
+            namespace spectator = uevr::desktop_spectator;
+            D3D11_TEXTURE2D_DESC game_desc{};
+            backbuffer->GetDesc(&game_desc);
+            const auto requested = vr->get_desktop_spectator_eye();
+            const auto native_fix = vr->is_native_stereo_fix_enabled();
+            const auto packed_native = !vr->is_using_mono() && !vr->is_dibr_preview_active() &&
+                !vr->is_dibr_single_view_projection_configured() && vr->is_using_native_stereo() && !is_2d_screen && !is_actually_afr &&
+                !vr->is_extreme_compatibility_mode_enabled() && game_desc.ArraySize == 1 &&
+                game_desc.SampleDesc.Count == 1 && spectator::matches_packed_extent(
+                    game_desc.Width, game_desc.Height, vr->get_hmd_width(), vr->get_hmd_height());
+            const auto aspect = static_cast<float>(m_real_backbuffer_size[0]) / m_real_backbuffer_size[1];
+            const auto full_aspect = game_desc.Height != 0 ? static_cast<float>(game_desc.Width) / game_desc.Height : 0.0f;
+            const auto aspect_matches = [aspect](float source_aspect) {
+                return std::abs(source_aspect - aspect) <= aspect * 0.12f;
             };
-
             const bool source_looks_mono =
-                !vr->is_using_afr() &&
-                !vr->is_native_stereo_fix_enabled() &&
-                full_source_width > 0.0f &&
-                full_source_height > 0.0f &&
-                aspect_matches(full_source_aspect_ratio, aspect_ratio) &&
-                !aspect_matches(eye_aspect_ratio, aspect_ratio);
-
-            const auto source_width_for_aspect = source_looks_mono ? full_source_width : eye_width;
-            const auto source_height_for_aspect = full_source_height;
-            const auto source_aspect_ratio = source_looks_mono ? full_source_aspect_ratio : eye_aspect_ratio;
-
-            const auto original_centerw = source_width_for_aspect / 2.0f;
-            const auto original_centerh = source_height_for_aspect / 2.0f;
+                !is_actually_afr && !native_fix && aspect_matches(full_aspect) && !aspect_matches(full_aspect * 0.5f);
+            bool current_right_capture = false;
+            if (requested == spectator::Eye::right && packed_native && native_fix &&
+                scene_capture_packet_ready && native_stereo_packet != nullptr &&
+                m_scene_capture_tex_ref.has_texture() && m_scene_capture_tex_ref.has_srv() &&
+                m_scene_capture_tex_ref.tex.Get() != real_backbuffer.Get() &&
+                m_scene_capture_tex_ref.tex.Get() != m_engine_tex_ref.tex.Get()) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+                m_scene_capture_tex_ref.srv->GetDesc(&srv_desc);
+                // Match the packed desktop source's byte-preserving UNORM view.
+                current_right_capture = srv_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
+            }
+            const auto source = spectator::select({
+                .requested = requested,
+                .single_view = source_looks_mono,
+                .auto_left = is_actually_afr || vr->is_using_mono(),
+                .packed_native = packed_native,
+                .native_fix = native_fix,
+                .current_right_capture = current_right_capture,
+            });
 
             if (source_looks_mono) {
                 SPDLOG_INFO_ONCE("[VR] D3D11 spectator using full scene source rect [{}x{}] because it does not look double-wide", m_backbuffer_size[0], m_backbuffer_size[1]);
-                source_rect.left = 0;
-                source_rect.top = 0;
-                source_rect.right = (LONG)full_source_width;
-                source_rect.bottom = (LONG)full_source_height;
-            } else if (vr->is_using_mono() || vr->is_using_afr() || vr->is_native_stereo_fix_enabled()) {
-                // left side of double wide tex only on AFR/synced
-                source_rect.left = 0;
-                source_rect.top = 0;
-                source_rect.right = (LONG)eye_width;
-                source_rect.bottom = (LONG)eye_height;
-            } else {
-                source_rect.left = (LONG)eye_width;
-                source_rect.top = 0;
-                source_rect.right = (LONG)(eye_width * 2);
-                source_rect.bottom = (LONG)eye_height;
             }
 
-            // Correct left/top/right/bottom to match the aspect ratio of the game
-            if (source_aspect_ratio > aspect_ratio) {
-                const auto new_width = source_height_for_aspect * aspect_ratio;
-                const auto new_centerw = new_width / 2.0f;
-                source_rect.left += (LONG)(original_centerw - new_centerw);
-                source_rect.right = source_rect.left + (LONG)new_width;
-            } else {
-                const auto new_height = source_width_for_aspect / aspect_ratio;
-                const auto new_centerh = new_height / 2.0f;
-                source_rect.top = (LONG)(original_centerh - new_centerh);
-                source_rect.bottom = (LONG)(original_centerh + new_centerh);
+            const auto separate_right = source == spectator::Source::native_fix_right;
+            const auto eye = spectator::source_rect(
+                separate_right ? m_scene_capture_width : game_desc.Width,
+                separate_right ? m_scene_capture_height : game_desc.Height, source);
+            if (const auto cropped = eye ? spectator::center_crop(*eye, m_real_backbuffer_size[0], m_real_backbuffer_size[1]) : std::nullopt) {
+                const RECT source_rect{(LONG)cropped->left, (LONG)cropped->top, (LONG)cropped->right, (LONG)cropped->bottom};
+                m_backbuffer_batch->Draw(separate_right ? m_scene_capture_tex_ref : m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
+                if (separate_right) {
+                    SPDLOG_INFO_ONCE("[D3D11][spectator] Mirroring the validated Native Fix right-eye capture");
+                }
             }
-
-            m_backbuffer_batch->Draw(m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
         }
 
         // UI tex

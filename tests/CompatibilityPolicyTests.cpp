@@ -43,6 +43,7 @@
 #include "UE521ViewExtensionTests.hpp"
 #include "UE59RenderTests.hpp"
 #include "MibChaseHudTests.hpp"
+#include "DesktopSpectatorTests.hpp"
 
 namespace {
 
@@ -2594,6 +2595,7 @@ void test_ktjl_hook_contracts() {
 
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
+    desktop_spectator_tests::run(expect);
     abzu_tests::run(expect);
     if (argc == 3 && std::string_view{argv[1]} == "--abzu-image") { abzu_tests::shipping_image(argv[2],expect); }
     ue59_render_tests::run(expect);

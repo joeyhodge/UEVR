@@ -28,6 +28,7 @@
 #include "UIAlpha.hpp"
 #include "UIComposition.hpp"
 #include "DispatchMovieOpenXR.hpp"
+#include "DesktopSpectator.hpp"
 #include "Stalker2NativeD3D12.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "DuneMonoMenu.hpp"
@@ -141,6 +142,15 @@ private:
         std::optional<DirectX::SpriteBatchPipelineStateDescription> pd = std::nullopt
     );
 
+    bool draw_spectator_view(
+        d3d12::CommandContext& commands,
+        bool is_right_eye_frame,
+        d3d12::TextureContext& game_tex,
+        uevr::desktop_spectator::Source scene,
+        d3d12::TextureContext* ui_tex_override = nullptr);
+    void release_retired_spectator_capture_reads();
+    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
+
     void draw_spectator_view(
         ID3D12GraphicsCommandList* command_list,
         bool is_right_eye_frame,
@@ -244,6 +254,14 @@ private:
     void clear_depth_target_stability_candidates(bool clear_stable);
     DepthCandidateDecision evaluate_depth_candidate(VR* vr, const D3D12_RESOURCE_DESC& desc);
 
+    struct SpectatorCaptureRead {
+        ComPtr<ID3D12Fence> fence{};
+        ComPtr<ID3D12Resource> source{};
+        ComPtr<ID3D12DescriptorHeap> srv{};
+        uint64_t completion{};
+    };
+    // Keep pending reads alive until after the command contexts are destroyed.
+    std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
     std::chrono::steady_clock::time_point m_last_on_frame{};
