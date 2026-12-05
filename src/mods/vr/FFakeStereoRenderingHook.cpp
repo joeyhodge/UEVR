@@ -46,6 +46,8 @@
 #include <sdk/GearsEDayDiscovery.hpp>
 #include <sdk/TheSinkingCity2Native.hpp>
 #include "UE58NativeFix.hpp"
+#include "SlateRDGPoseHandoff.hpp"
+#include "SlateRDGContracts.hpp"
 #include "UE59NativeFix.hpp"
 #include "UE584Development.hpp"
 #include "UE59NativeD3D11.hpp"
@@ -9819,6 +9821,117 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
     return true;
 }
 
+// Ordering of the hand-over between the Slate worker (render thread) and the hooked commands (RHI thread); rules in
+// SlateRDGPoseHandoff.hpp. Lock order: never take vtable_mutex while holding this mutex.
+namespace slate_rdg_handoff_state {
+std::mutex& mutex() {
+    static std::mutex m{};
+    return m;
+}
+
+uevr::slate_rdg_handoff::State& state() {
+    static uevr::slate_rdg_handoff::State s{};
+    return s;
+}
+
+// Render thread: one line every 30 s while the path is active, so a title that drops often is visible.
+void log_summary() {
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::seconds(30)) {
+        return;
+    }
+    last = now;
+    uevr::slate_rdg_handoff::Counters c{};
+    size_t pending{};
+    {
+        std::scoped_lock _{mutex()};
+        c = state().counters;
+        pending = state().pending + state().old_pending;
+    }
+    SPDLOG_INFO("[RHICommandList][RDG] poses: hooked {}, direct {}, dropped {}, lost {}, stale {}, resets {}, pending {}",
+        c.hooked, c.direct, c.dropped, c.lost, c.stale, c.resets, pending);
+}
+
+std::atomic<uevr::slate_rdg_contract::Build>& build() {
+    static std::atomic<uevr::slate_rdg_contract::Build> b{uevr::slate_rdg_contract::Build::None};
+    return b;
+}
+
+// Once, where the RenderTexture callback is found, and only with the option on (read at start-up).
+void classify(uintptr_t render_texture) {
+    if (!VR::get()->is_slate_rdg_pose_handoff_enabled()) {
+        return;
+    }
+    const auto file_version_ms = sdk::get_file_version_info().dwFileVersionMS;
+    const auto module = utility::get_executable();
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto size = utility::get_module_size(module).value_or(0);
+    const auto function_size = [base](uintptr_t address) -> size_t {
+        DWORD64 unwind_base{};
+        const auto entry = RtlLookupFunctionEntry(address, &unwind_base, nullptr);
+        return entry && unwind_base == base && base + entry->BeginAddress == address &&
+            entry->EndAddress > entry->BeginAddress ? entry->EndAddress - entry->BeginAddress : 0;
+    };
+    const auto result = uevr::slate_rdg_contract::classify(sdk::discovery::process_memory(), file_version_ms, base, size,
+        render_texture, [](uintptr_t cursor, size_t bytes, const char* signature) { return utility::scan(cursor, bytes, signature); },
+        function_size);
+    build().store(result, std::memory_order_release);
+    SPDLOG_INFO("[RHICommandList][RDG] Slate RDG pose hand-over enabled; engine file version {}.{}: {}",
+        file_version_ms >> 16, file_version_ms & 0xffff,
+        result != uevr::slate_rdg_contract::Build::None
+            ? std::string{"verified "} + uevr::slate_rdg_contract::build_name(result) + " RDG contract; poses travel on the immediate list's Root command"
+            : std::string{"no verified RDG contract for this build; direct pose hand-over"});
+}
+
+// Option on and this build's RDG contract verified at start-up.
+bool enabled() {
+    return build().load(std::memory_order_acquire) != uevr::slate_rdg_contract::Build::None &&
+        VR::get()->is_slate_rdg_pose_handoff_enabled();
+}
+
+// The immediate list's Root command through the verified builder (+0xc0, Root at +0x28), validated as upstream's UE5.8
+// path does; null when the list is empty or anything fails (the policy then decides; nothing is hooked).
+sdk::FRHICommandBase_New* root_command(void* builder) {
+    constexpr size_t root_offset = 0x28;
+    const auto immediate = uevr::paradoxdrive_rhi::command_list(sdk::discovery::process_memory(),
+        uevr::paradoxdrive_rhi::Input::VerifiedRDG, reinterpret_cast<uintptr_t>(builder));
+    if (immediate == 0) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Builder's immediate list unreadable; direct pose hand-over for such frames");
+        return nullptr;
+    }
+    // the immediate list is one object for the session
+    static uintptr_t first_immediate = immediate;
+    if (immediate != first_immediate) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Builder refers to another command list ({:x}, first {:x}); not hooking it",
+            immediate, first_immediate);
+        return nullptr;
+    }
+    const auto root_field = immediate + root_offset;
+    if (IsBadReadPtr((void*)root_field, sizeof(void*))) {
+        return nullptr;
+    }
+    auto* root = *(sdk::FRHICommandBase_New**)root_field;
+    if (root == nullptr || ((uintptr_t)root & (sizeof(void*) - 1)) != 0 || IsBadReadPtr(root, sizeof(void*) * 2)) {
+        return nullptr;
+    }
+    auto** vtable = *(void***)root;
+    const auto first_function = vtable != nullptr && !IsBadReadPtr(vtable, sizeof(void*)) ? vtable[0] : nullptr;
+    if (vtable == nullptr || first_function == nullptr || IsBadReadPtr(first_function, sizeof(void*)) ||
+        !utility::get_module_within(vtable) || !utility::get_module_within(first_function)) {
+        SPDLOG_WARN_ONCE("[RHICommandList][RDG] Root vtable failed validation; direct pose hand-over for such frames");
+        return nullptr;
+    }
+    return root;
+}
+
+// RHI thread, from a command this path hooked: whether it publishes its frame.
+bool on_command_executed(uint32_t frame) {
+    std::scoped_lock _{mutex()};
+    return uevr::slate_rdg_handoff::on_command_executed(state(), frame);
+}
+}
+
 bool swgr_rhi_command_layout_validated() {
     if (!swgr_ue574_dx12_runtime()) { return false; }
     static const bool validated = [] {
@@ -18233,6 +18346,9 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
                         SPDLOG_INFO("[UE5.8][RHICommandList] RenderTexture RDG/constructor contract {}; legacy argument reinterpretation disabled",
                             input == p::Input::VerifiedRDG ? "verified" : "unverified; preserving direct frame assignment");
                     }
+                } else if (file_version_ms == ((5u << 16) | 6u) || file_version_ms == ((5u << 16) | 7u)) {
+                    // opt-in Slate RDG pose hand-over: verify this build's contract (no-op with the option off)
+                    slate_rdg_handoff_state::classify(*render_texture_render_thread_func);
                 }
                 m_render_texture_render_thread_hook = safetyhook::create_inline((void*)*render_texture_render_thread_func, render_texture_render_thread);
             }
@@ -23074,6 +23190,7 @@ struct SceneViewExtensionAnalyzer {
     static inline std::recursive_mutex vtable_mutex{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, void**> original_vtables{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, uint32_t> cmd_frame_counts{};
+    static inline std::unordered_set<sdk::FRHICommandBase_New*> slate_rdg_commands{}; // hooked by the Slate RDG path
 
     // Meant to be called after analysis has been completed
     static void setup_view_extension_hook() {
@@ -23187,12 +23304,15 @@ struct SceneViewExtensionAnalyzer {
 
         auto& vr = VR::get();
         auto runtime = vr->get_runtime();
+        const bool slate_rdg = slate_rdg_commands.contains(cmd);
 
         auto call_orig = [=]() {
             const auto result = func(cmd, cmd_list, debug_context, r9, stack_1, stack_2, stack_3, stack_4, stack_5, stack_6, stack_7, stack_8);
 
             if (N == correct_execute_index) {
-                runtime->enqueue_render_poses(frame_count);
+                if (!slate_rdg || slate_rdg_handoff_state::on_command_executed(frame_count)) {
+                    runtime->enqueue_render_poses(frame_count);
+                }
                 if (g_hook != nullptr) { g_hook->note_nascar25_render_pose_handoff(frame_count); }
                 if (g_hook != nullptr) { g_hook->note_stalker2_rhi_handoff(frame_count); }
             }
@@ -23208,6 +23328,7 @@ struct SceneViewExtensionAnalyzer {
         *(void**)cmd = original_vtable;
         original_vtables.erase(cmd);
         cmd_frame_counts.erase(cmd);
+        slate_rdg_commands.erase(cmd);
 
         RHIThreadWorker::get().execute();
 
@@ -23230,6 +23351,52 @@ struct SceneViewExtensionAnalyzer {
         }
 
         return call_orig();
+    }
+
+    // Whichever one gets called first is the winner winner chicken dinner
+    static std::array<uintptr_t, 7>& new_command_vtable() {
+        static std::array<uintptr_t, 7> new_vtable{
+            (uintptr_t)&hooked_command_fn<0>,
+            (uintptr_t)&hooked_command_fn<1>,
+            (uintptr_t)&hooked_command_fn<2>,
+            (uintptr_t)&hooked_command_fn<3>,
+            (uintptr_t)&hooked_command_fn<4>,
+            (uintptr_t)&hooked_command_fn<5>,
+            (uintptr_t)&hooked_command_fn<6>
+        };
+        return new_vtable;
+    }
+
+    static bool is_hooked_command(sdk::FRHICommandBase_New* command) {
+        std::scoped_lock __{vtable_mutex};
+        return original_vtables.contains(command) || *(void**)command == new_command_vtable().data();
+    }
+
+    enum class SlateRDGHook { Hooked, AlreadyHooked, Rejected };
+
+    // Slate RDG pose hand-over (opt-in): like hook_new_rhi_command, but never relabels a hooked command and never
+    // enqueues poses itself; the caller's hand-over policy decides what happens when this does not hook.
+    static SlateRDGHook hook_slate_rdg_command(sdk::FRHICommandBase_New* command, uint32_t frame_count) {
+        std::scoped_lock __{vtable_mutex};
+        VR::get()->get_runtime()->on_pre_render_render_thread(frame_count);
+
+        auto& new_vtable = new_command_vtable();
+        if (original_vtables.contains(command) || *(void**)command == new_vtable.data()) {
+            return SlateRDGHook::AlreadyHooked;
+        }
+
+        const char* rejection_reason = nullptr;
+        if (!is_probable_new_rhi_command(command, rejection_reason)) {
+            SPDLOG_WARN_ONCE("[RHICommandList][RDG] Rejected command candidate before hijack ({})",
+                rejection_reason != nullptr ? rejection_reason : "unknown");
+            return SlateRDGHook::Rejected;
+        }
+
+        cmd_frame_counts[command] = frame_count;
+        slate_rdg_commands.insert(command);
+        original_vtables[command] = *(void***)command;
+        *(void***)command = (void**)new_vtable.data();
+        return SlateRDGHook::Hooked;
     }
 
     static void hook_new_rhi_command(sdk::FRHICommandBase_New* last_command, uint32_t frame_count) {
@@ -23256,16 +23423,7 @@ struct SceneViewExtensionAnalyzer {
             return;
         }
 
-        // Whichever one gets called first is the winner winner chicken dinner
-        static std::array<uintptr_t, 7> new_vtable{
-            (uintptr_t)&hooked_command_fn<0>,
-            (uintptr_t)&hooked_command_fn<1>,
-            (uintptr_t)&hooked_command_fn<2>,
-            (uintptr_t)&hooked_command_fn<3>,
-            (uintptr_t)&hooked_command_fn<4>,
-            (uintptr_t)&hooked_command_fn<5>,
-            (uintptr_t)&hooked_command_fn<6>
-        };
+        static auto& new_vtable = new_command_vtable();
 
         if (preserve_pending_identity &&
             (original_vtables.contains(last_command) || *(void**)last_command == new_vtable.data())) {
@@ -29431,6 +29589,50 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
 
             if (command_list == nullptr) {
                 vr->get_runtime()->enqueue_render_poses(frame_count + compensation);
+                return;
+            }
+
+            // Opt-in (VR_Compatibility_SlateRDGPoseHandoff) on a build with a verified RDG contract
+            // (SlateRDGContracts.hpp): the worker got the frame's FRDGBuilder. Hand the frame's poses over on the
+            // immediate list's Root command, so the RHI thread publishes them between the previous Present and this
+            // frame's (rules in SlateRDGPoseHandoff.hpp). Option off or no contract: as always.
+            if (slate_rdg_handoff_state::enabled()) {
+                namespace h = uevr::slate_rdg_handoff;
+                using A = SceneViewExtensionAnalyzer;
+                const auto frame = frame_count + compensation;
+                {
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    if (h::is_carried(slate_rdg_handoff_state::state(), frame)) {
+                        return;
+                    }
+                }
+                auto* root = slate_rdg_handoff_state::root_command(command_list);
+                const auto candidate = root == nullptr ? h::Candidate::None
+                    : A::is_hooked_command(root) ? h::Candidate::AlreadyHooked : h::Candidate::Available;
+                h::Action action{};
+                bool reset{};
+                uint32_t reset_from{};
+                {
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    auto& st = slate_rdg_handoff_state::state();
+                    const auto resets = st.counters.resets;
+                    action = h::decide(st, frame, candidate);
+                    reset = st.counters.resets != resets;
+                    reset_from = st.reset_from;
+                }
+                if (reset) {
+                    // a level load restarts the engine's frame number; rare, so every one is logged
+                    SPDLOG_INFO("[RHICommandList][RDG] Frame number went back from {} to {}: new sequence", reset_from, frame);
+                }
+                if (action == h::Action::HookCommand) {
+                    const auto hooked = A::hook_slate_rdg_command(root, frame) == A::SlateRDGHook::Hooked;
+                    std::scoped_lock _{slate_rdg_handoff_state::mutex()};
+                    action = h::note_hook_result(slate_rdg_handoff_state::state(), frame, hooked);
+                }
+                slate_rdg_handoff_state::log_summary();
+                if (action == h::Action::EnqueueDirect) {
+                    vr->get_runtime()->enqueue_render_poses(frame);
+                }
                 return;
             }
 
