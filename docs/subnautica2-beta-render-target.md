@@ -71,7 +71,7 @@ PostInit validation, one-time completion and fail-closed handling are preserved.
 There is no timer, settings change, exception-retry bypass or shared SafetyHook
 protection change. The corrected scene and Slate paths are unchanged.
 
-## CL-137997 Win64 Shipping (UE5.7.4)
+## Verified Win64 Shipping builds (UE5.7.4)
 
 The shipped `BufferedRT` allocation also uses a separate stack output for
 `Finalize`, then transfers that reference into the viewport's owning slot.
@@ -90,10 +90,17 @@ renderer rejected that already-modified view, then fell back to the pair
 with overlapping rectangles. The successful Finalize scene-source adoption
 is not involved in this rejection.
 
-CL-137997 now preserves the original PRIMARY/SECONDARY pair and packed eye
+Both CL-137997 and CL-141370 preserve the original PRIMARY/SECONDARY pair and packed eye
 rectangles during construction and fallback. The validated linked renderer
 copies the family, then rebases only the right rectangle and treats that
 singleton as PRIMARY for one renderer call. The original rectangles,
 metadata and family are restored before publishing. A changed constructor,
 unproven layout, or invalid eye pair stays on the original packed render
 path. This does not apply the ordinary-Native water CVar preset to Native Fix.
+
+CL-141370 has a different PE image size and stamp. Its viewport Finalize
+call uses the same output ABI, and its live-discovered view constructor
+has the same rectangle/pass/index code at the same function-relative
+offsets. Each build has its own constructor and secondary predicate RVAs;
+matching only the executable name or reported UE version does not authorize
+the Shipping route.
