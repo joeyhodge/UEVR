@@ -2396,15 +2396,15 @@ bool subnautica2_beta_dx12_runtime() {
     return target;
 }
 
-bool subnautica2_cl137997_dx12_runtime() {
-    if (g_framework == nullptr || !g_framework->is_dx12()) { return false; }
-    static const bool shipping = [] {
-        namespace proof = uevr::subnautica2_beta;
+const uevr::subnautica2_beta::ShippingRendererLayout* subnautica2_shipping_dx12_runtime() {
+    namespace proof = uevr::subnautica2_beta;
+    if (g_framework == nullptr || !g_framework->is_dx12()) { return nullptr; }
+    static const auto* shipping = []() -> const proof::ShippingRendererLayout* {
         const auto executable = utility::get_executable();
         const auto image_size = utility::get_module_size(executable).value_or(0);
-        if (image_size != proof::shipping_image_size) { return false; }
+        if (!proof::shipping_image_size_candidate(image_size)) { return nullptr; }
         const auto path = utility::get_module_pathw(executable);
-        if (!path) { return false; }
+        if (!path) { return nullptr; }
         const auto base = reinterpret_cast<uintptr_t>(executable);
         IMAGE_DOS_HEADER dos{};
         IMAGE_NT_HEADERS64 nt{};
@@ -2412,17 +2412,17 @@ bool subnautica2_cl137997_dx12_runtime() {
             dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
             static_cast<size_t>(dos.e_lfanew) > image_size - sizeof(nt) ||
             !sdk::discovery::read_process(nullptr, base + dos.e_lfanew, &nt, sizeof(nt)) ||
-            nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-            nt.OptionalHeader.SizeOfImage != image_size) { return false; }
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != image_size) { return nullptr; }
         const auto version = sdk::get_file_version_info();
-        return proof::shipping_finalize_target(*path, version.dwFileVersionMS, version.dwFileVersionLS,
+        return proof::shipping_layout_for(*path, version.dwFileVersionMS, version.dwFileVersionLS,
             nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp);
     }();
     return shipping;
 }
 
 bool subnautica2_finalize_output_dx12_runtime() {
-    return subnautica2_beta_dx12_runtime() || subnautica2_cl137997_dx12_runtime();
+    return subnautica2_beta_dx12_runtime() || subnautica2_shipping_dx12_runtime() != nullptr;
 }
 
 bool subnautica2_is_current_game() {
@@ -24587,7 +24587,7 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
         // frame where both final eyes can originate from the primary view.
         if (capture_generation_ready) {
             const bool is_ue55_or_newer = is_ue_5_5_runtime() || is_ue_5_6_or_newer();
-            const bool subnautica2_shipping_pair = subnautica2_cl137997_dx12_runtime();
+            const bool subnautica2_shipping_pair = subnautica2_shipping_dx12_runtime() != nullptr;
             const bool force_primary_constructor_pass = subnautica2_is_current_game() && !subnautica2_shipping_pair;
             const bool hellblade_preserve_secondary_pass =
                 hellblade_is_current_game() &&
@@ -27631,7 +27631,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     }
 
     const bool goweday_linked = goweday_ue561_dx12_runtime();
-    const bool subnautica2_shipping_linked = subnautica2_cl137997_dx12_runtime();
+    const auto* subnautica2_shipping_layout = subnautica2_shipping_dx12_runtime();
+    const bool subnautica2_shipping_linked = subnautica2_shipping_layout != nullptr;
     const bool use_ue57_linked_family_transaction =
         (is_ue_5_7_or_newer() && !is_ue_5_8_or_newer()) || goweday_linked || subnautica2_shipping_linked;
 
@@ -27668,6 +27669,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             static_assert(proof::shipping_constrained_rect == uevr::gears_native::constrained_rect_offset &&
                 proof::shipping_unconstrained_rect == uevr::gears_native::unconstrained_rect_offset);
             static const bool layout_proven = proof::shipping_linked_view_layout(
+                *subnautica2_shipping_layout,
                 reinterpret_cast<uintptr_t>(utility::get_executable()),
                 g_hook->m_sceneview_data.constructor_hook.target_address(),
                 [](uintptr_t address, auto& out) { return safe_read_value(address, out); });
@@ -27677,7 +27679,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                 fail_closed("Subnautica 2 Shipping did not prove the view rectangle and stereo layout");
                 return;
             }
-            SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified packed rectangles and secondary singleton metadata");
+            SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified CL-{} packed rectangles and secondary singleton metadata",
+                subnautica2_shipping_layout->changelist);
         }
 
         bool pbz_layout_proven{};
@@ -31476,7 +31479,7 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     }
 
     if (!VR::get()->is_native_stereo_fix_enabled() || swgr_ue574_dx12_runtime() || goweday_ue561_dx12_runtime() || sinking_city_2_native_runtime() || ue58_native_linked_runtime() || finch_native_fix_runtime() || abzu_native_fix_requested() ||
-        (VR::get()->is_using_native_stereo() && subnautica2_cl137997_dx12_runtime())) {
+        (VR::get()->is_using_native_stereo() && subnautica2_shipping_dx12_runtime() != nullptr)) {
         *x += *w * true_index;
     }
 }
