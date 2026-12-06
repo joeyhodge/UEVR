@@ -1,7 +1,7 @@
 # Subnautica 2 beta viewport texture handoff
 
 The original adapter applies to `Subnautica2-Win64-Test.exe`, UE5.7, D3D12.
-The Win64 Shipping update below shares only the viewport Finalize adapter.
+The Win64 Shipping update below shares the viewport Finalize adapter.
 WinGDK and other Shipping images retain their existing paths.
 
 The matching developer PDB identifies `FSceneViewport::InitRHI`,
@@ -83,3 +83,17 @@ The Shipping `FSlateRenderTargetRHI` constructor retains the texture at `+8`,
 and its width/height getters read `+0x20/+0x24`. It does not use the beta's
 `+0x10` texture cell. Shipping already selects the safe projection-entry
 bootstrap, so neither its Slate path nor its startup path is changed.
+
+With Native Fix selected, the older Shipping constructor override labeled
+the right eye PRIMARY and placed both eyes at x=0 up front. The newer linked
+renderer rejected that already-modified view, then fell back to the pair
+with overlapping rectangles. The successful Finalize scene-source adoption
+is not involved in this rejection.
+
+CL-137997 now preserves the original PRIMARY/SECONDARY pair and packed eye
+rectangles during construction and fallback. The validated linked renderer
+copies the family, then rebases only the right rectangle and treats that
+singleton as PRIMARY for one renderer call. The original rectangles,
+metadata and family are restored before publishing. A changed constructor,
+unproven layout, or invalid eye pair stays on the original packed render
+path. This does not apply the ordinary-Native water CVar preset to Native Fix.

@@ -2442,9 +2442,8 @@ bool subnautica2_beta_dx12_runtime() {
     return target;
 }
 
-bool subnautica2_finalize_output_dx12_runtime() {
+bool subnautica2_cl137997_dx12_runtime() {
     if (g_framework == nullptr || !g_framework->is_dx12()) { return false; }
-    if (subnautica2_beta_dx12_runtime()) { return true; }
     static const bool shipping = [] {
         namespace proof = uevr::subnautica2_beta;
         const auto executable = utility::get_executable();
@@ -2466,6 +2465,10 @@ bool subnautica2_finalize_output_dx12_runtime() {
             nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp);
     }();
     return shipping;
+}
+
+bool subnautica2_finalize_output_dx12_runtime() {
+    return subnautica2_beta_dx12_runtime() || subnautica2_cl137997_dx12_runtime();
 }
 
 bool subnautica2_is_current_game() {
@@ -24887,7 +24890,8 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
         // frame where both final eyes can originate from the primary view.
         if (capture_generation_ready) {
             const bool is_ue55_or_newer = is_ue_5_5_runtime() || is_ue_5_6_or_newer();
-            const bool force_primary_constructor_pass = subnautica2_is_current_game();
+            const bool subnautica2_shipping_pair = subnautica2_cl137997_dx12_runtime();
+            const bool force_primary_constructor_pass = subnautica2_is_current_game() && !subnautica2_shipping_pair;
             const bool hellblade_preserve_secondary_pass =
                 hellblade_is_current_game() &&
                 is_ue_4_25_runtime() &&
@@ -24909,6 +24913,7 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
                 goweday_preserve_secondary_pass ||
                 sinking_preserve_secondary_pass ||
                 ue58_linked_preserve_secondary_pass ||
+                subnautica2_shipping_pair ||
                 (is_ue55_or_newer &&
                  vr->is_native_stereo_fix_preserve_secondary_pass_enabled() &&
                  !vr->should_force_native_stereo_fix_same_pass() &&
@@ -24934,6 +24939,8 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
                     SPDLOG_INFO_ONCE(
                         "[NativeStereoFix] Relabeling the secondary eye as PRIMARY using the legacy same-pass path");
                 }
+            } else if (subnautica2_shipping_pair) {
+                SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Preserving the original constructor stereo pair for the linked renderer");
             } else if (hellblade_preserve_secondary_pass) {
                 SPDLOG_INFO_ONCE(
                     "[Hellblade][NativeStereoFix] Preserving SECONDARY constructor pass for the engine's paired renderer");
@@ -28148,14 +28155,16 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     }
 
     const bool goweday_linked = goweday_ue561_dx12_runtime();
+    const bool subnautica2_shipping_linked = subnautica2_cl137997_dx12_runtime();
     const bool use_ue57_linked_family_transaction =
-        (is_ue_5_7_or_newer() && !is_ue_5_8_or_newer()) || goweday_linked;
+        (is_ue_5_7_or_newer() && !is_ue_5_8_or_newer()) || goweday_linked || subnautica2_shipping_linked;
 
     if (use_ue57_linked_family_transaction) {
         const bool swgr_linked = swgr_ue574_dx12_runtime();
         const bool pbz_linked = pbz_ue574_dx12_runtime();
         uevr::swgr_native::RectOverride swgr_right_rects{};
-        uevr::gears_native::RectOverride goweday_right_rects{};
+        uevr::gears_native::RectOverride packed_right_rects{};
+        const auto* packed_rect_title = subnautica2_shipping_linked ? "Subnautica2Shipping" : "GoWEDay";
         const auto fail_closed = [&](const char* reason) {
             g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed, reason);
             SPDLOG_WARNING_EVERY_N_SEC(
@@ -28166,8 +28175,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                 SPDLOG_ERROR("[SWGR][NativeStereoFix] Refusing fallback after right-eye rectangle restoration failed");
                 return;
             }
-            if (!goweday_right_rects.restore()) {
-                SPDLOG_ERROR("[GoWEDay][NativeStereoFix] Refusing fallback after right-eye rectangle restoration failed");
+            if (!packed_right_rects.restore()) {
+                SPDLOG_ERROR("[{}][NativeStereoFix] Refusing fallback after right-eye rectangle restoration failed", packed_rect_title);
                 return;
             }
             call_original();
@@ -28176,6 +28185,23 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         if (!uses_tarrayview) {
             fail_closed("BeginRenderingViewFamilies did not expose the UE5.7 TArrayView ABI");
             return;
+        }
+
+        if (subnautica2_shipping_linked) {
+            namespace proof = uevr::subnautica2_beta;
+            static_assert(proof::shipping_constrained_rect == uevr::gears_native::constrained_rect_offset &&
+                proof::shipping_unconstrained_rect == uevr::gears_native::unconstrained_rect_offset);
+            static const bool layout_proven = proof::shipping_linked_view_layout(
+                reinterpret_cast<uintptr_t>(utility::get_executable()),
+                g_hook->m_sceneview_data.constructor_hook.target_address(),
+                [](uintptr_t address, auto& out) { return safe_read_value(address, out); });
+            if (!layout_proven) {
+                g_hook->m_native_stereo_ue57_capability_failure_generation.store(
+                    native_capture_snapshot->generation, std::memory_order_release);
+                fail_closed("Subnautica 2 Shipping did not prove the view rectangle and stereo layout");
+                return;
+            }
+            SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified packed rectangles and secondary singleton metadata");
         }
 
         bool pbz_layout_proven{};
@@ -28346,7 +28372,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             }
         }
 
-        if (goweday_linked) {
+        if (goweday_linked || subnautica2_shipping_linked) {
             const auto as_rects = [](const NativeStereoViewMetadata& metadata) {
                 uevr::gears_native::ViewRects rects{};
                 std::copy_n(metadata.constrained_view_rect.bounds, 4, rects.constrained.begin());
@@ -28363,11 +28389,13 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                 std::memcpy(reinterpret_cast<void*>(unconstrained), rects.unconstrained.data(), sizeof(rects.unconstrained));
                 return true;
             };
-            if (!goweday_right_rects.initialize(sdk::discovery::process_memory(),
+            if (!packed_right_rects.initialize(sdk::discovery::process_memory(),
                     reinterpret_cast<uintptr_t>(native_left_view), reinterpret_cast<uintptr_t>(native_right_view),
                     as_rects(native_left_metadata), as_rects(native_right_metadata),
                     native_capture_snapshot->width, native_capture_snapshot->height, nullptr, write_rects)) {
-                fail_closed("Gears packed rectangles did not match the exact capture transaction");
+                fail_closed(subnautica2_shipping_linked
+                    ? "Subnautica 2 Shipping packed rectangles did not match the exact capture transaction"
+                    : "Gears packed rectangles did not match the exact capture transaction");
                 return;
             }
         }
@@ -28439,8 +28467,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         const bool unique_goweday_interfaces = !goweday_linked || right_family_clone.finish_goweday(view_family);
         const bool right_singleton_restored = right_singleton_primary.restore();
         const bool swgr_rects_restored = swgr_right_rects.restore();
-        const bool goweday_rects_restored = goweday_right_rects.restore();
-        const bool right_rects_restored = swgr_rects_restored && goweday_rects_restored;
+        const bool packed_rects_restored = packed_right_rects.restore();
+        const bool right_rects_restored = swgr_rects_restored && packed_rects_restored;
         const auto right_family_after_render = native_right_view->get_view_family();
         const bool right_family_restored =
             right_family_after_render == view_family ||
@@ -32160,7 +32188,8 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
         *y = 0;
     } else if (!VR::get()->is_native_stereo_fix_enabled() || swgr_ue574_dx12_runtime() ||
                goweday_ue561_dx12_runtime() || sinking_city_2_native_runtime() || ue58_native_linked_runtime() ||
-               finch_native_fix_runtime() || abzu_native_fix_requested()) {
+               finch_native_fix_runtime() || abzu_native_fix_requested() ||
+               (VR::get()->is_using_native_stereo() && subnautica2_cl137997_dx12_runtime())) {
         *x += *w * true_index;
     }
 }
