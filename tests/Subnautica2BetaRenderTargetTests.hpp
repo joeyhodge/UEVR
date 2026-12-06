@@ -1,11 +1,127 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include "mods/vr/Subnautica2BetaRenderTarget.hpp"
 
+template<class Expect> void test_subnautica2_shipping_fallback(const Expect& expect) {
+    namespace b = uevr::subnautica2_beta;
+    constexpr b::ShippingCodeImage relocated{0x180000000, 0x100000};
+    constexpr auto shipping = L"D:\\Steam\\subnautica2-WIN64-SHIPPING.EXE";
+    expect(b::shipping_target(shipping, 0x50007, 0x40000) &&
+        !b::shipping_layout_for(shipping, 0x50007, 0x40000, 0x100000, 0xf7531010),
+        "an unlisted UE5.7.4 Shipping image must prove its relocated code");
+    expect(!b::shipping_target(shipping, 0x50007, 0x50000) && !b::shipping_target(shipping, 0x50008, 0x40000) &&
+        !b::shipping_target(L"Subnautica2-Win64-Test.exe", 0x50007, 0x40000) &&
+        !b::shipping_target(L"Subnautica2-WinGDK-Shipping.exe", 0x50007, 0x40000),
+        "only Win64 UE5.7.4 Shipping may attempt the fallback");
+
+    struct Segment { uintptr_t address; std::vector<uint8_t> bytes; bool code; };
+    struct Fixture {
+        std::vector<Segment> segments;
+        const Segment* find(uintptr_t address, size_t length) const {
+            for (const auto& segment : segments) {
+                if (address >= segment.address && address - segment.address <= segment.bytes.size() &&
+                    length <= segment.bytes.size() - (address - segment.address)) { return &segment; }
+            }
+            return nullptr;
+        }
+    } fixture;
+    const sdk::discovery::Memory memory{&fixture,
+        [](void* context, uintptr_t address, void* out, size_t size) {
+            const auto* segment = static_cast<Fixture*>(context)->find(address, size);
+            if (!segment) { return false; }
+            std::memcpy(out, segment->bytes.data() + (address - segment->address), size);
+            return true;
+        }, [](void* context, uintptr_t address, size_t size) {
+            const auto* segment = static_cast<Fixture*>(context)->find(address, size);
+            return segment && segment->code;
+        }};
+    const auto add = [&](uintptr_t address, std::span<const uint8_t> bytes, bool code = true) {
+        fixture.segments.push_back({address, {bytes.begin(), bytes.end()}, code});
+        return fixture.segments.size() - 1;
+    };
+    const auto call_bytes = [](uintptr_t call, uintptr_t target) {
+        std::array<uint8_t, 5> bytes{0xe8};
+        const auto rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(call + 5));
+        std::memcpy(bytes.data() + 1, &rel, sizeof(rel));
+        return bytes;
+    };
+    const auto pointer = [&](uintptr_t address, uintptr_t value) {
+        std::array<uint8_t, sizeof(value)> bytes{};
+        std::memcpy(bytes.data(), &value, sizeof(value));
+        return add(address, bytes, false);
+    };
+
+    constexpr auto ctor = relocated.base + 0x80000, renderer = relocated.base + 0x22000;
+    constexpr auto predicate = relocated.base + 0x40000, predicate_call = ctor + 0x1531;
+    add(ctor + 0x3b0, b::shipping_rect_store);
+    add(ctor + 0x539, b::shipping_pass_store);
+    add(ctor + 0x1525, b::shipping_primary_store);
+    const auto call_site = add(predicate_call, call_bytes(predicate_call, predicate));
+    add(predicate_call + 5, b::shipping_primary_index_use);
+    const auto predicate_body = add(predicate, b::shipping_secondary_predicate);
+    add(renderer + 0x2a, b::shipping_renderer_array_access);
+    const auto linked = [&] { return b::shipping_relocated_linked_view_layout(relocated, memory, ctor, renderer, 14); };
+    expect(linked(), "matching constructor and array renderer prove relocated eye ownership");
+    expect(!b::shipping_relocated_linked_view_layout(relocated, memory, ctor, renderer, 0) &&
+        !b::shipping_relocated_linked_view_layout(relocated, memory, ctor, renderer, 0x2b) &&
+        !b::shipping_relocated_linked_view_layout(relocated, memory, ctor + 1, renderer, 14),
+        "a missing or overlapping renderer hook or another constructor does not authorize a split");
+    for (auto& segment : fixture.segments) {
+        segment.bytes.back() ^= 1;
+        expect(!linked(), "changed eye code or direct-call target refuses the relocated split");
+        segment.bytes.back() ^= 1;
+    }
+    fixture.segments[predicate_body].code = false;
+    expect(!linked(), "predicate must be in an executable image region");
+    fixture.segments[predicate_body].code = true;
+    const auto outside = call_bytes(predicate_call, relocated.base - 0x1000);
+    auto& bad_call = fixture.segments[call_site].bytes;
+    const auto saved_call = bad_call;
+    bad_call.assign(outside.begin(), outside.end());
+    expect(!linked(), "a direct call outside the main image does not prove a predicate");
+    bad_call = saved_call;
+
+    constexpr auto finalize_call = relocated.base + 0x60000, finalize = relocated.base + 0x50000;
+    add(finalize_call, call_bytes(finalize_call, finalize));
+    add(finalize, b::shipping_finalize_entry);
+    add(finalize + 0x8d, b::shipping_finalize_store);
+    const auto transfer = add(finalize_call + 0x54, b::shipping_finalize_transfer);
+    const b::FinalizeOutput output{{NDR_RBP, -0x40}, {NDR_RSP, 0x70}};
+    expect(b::shipping_relocated_finalize_layout(relocated, memory, finalize_call, finalize, output),
+        "matching output write and caller ownership transfer prove relocated Finalize");
+    auto different_output = output;
+    different_output.output.displacement += 8;
+    expect(!b::shipping_relocated_finalize_layout(relocated, memory, finalize_call, finalize, different_output) &&
+        !b::shipping_relocated_finalize_layout(relocated, memory, finalize_call, finalize + 1, output),
+        "another output slot or callee cannot adopt the scene");
+    fixture.segments[transfer].bytes.back() ^= 1;
+    expect(!b::shipping_relocated_finalize_layout(relocated, memory, finalize_call, finalize, output),
+        "a changed owner transfer is not a scene source");
+
+    constexpr auto table = relocated.base + 0x10000, getter = relocated.base + 0x70000;
+    constexpr uintptr_t texture = 0x200000000, wrapper = texture + 0x1000, native = texture + 0x2000;
+    pointer(texture, table);
+    pointer(table + 5 * sizeof(uintptr_t), getter);
+    pointer(texture + 0xd0, wrapper);
+    const auto native_pointer = pointer(wrapper + 0x20, native);
+    const auto getter_code = add(getter, b::shipping_native_getter_direct);
+    add(getter + 0x3e, b::shipping_native_getter_return);
+    expect(b::shipping_relocated_native_resource(relocated, memory, texture) == native,
+        "portable DX12 scene uses the proven initialized pointer path without calling a virtual");
+    fixture.segments[getter_code].bytes.back() ^= 1;
+    expect(!b::shipping_relocated_native_resource(relocated, memory, texture), "changed native getter rejects");
+    fixture.segments[getter_code].bytes.back() ^= 1;
+    std::fill(fixture.segments[native_pointer].bytes.begin(), fixture.segments[native_pointer].bytes.end(), 0);
+    expect(!b::shipping_relocated_native_resource(relocated, memory, texture),
+        "an uninitialized native pointer never triggers the getter's virtual fallback");
+}
+
 template<class Expect> void test_subnautica2_beta_render_target(const Expect& expect) {
     namespace b = uevr::subnautica2_beta;
+    test_subnautica2_shipping_fallback(expect);
     expect(b::target(L"D:\\Games\\Subnautica2\\Subnautica2-Win64-Test.exe", 0x50007) &&
         b::target(L"subnautica2-WIN64-TEST.EXE", 0x50007), "Subnautica beta is an exact, case-insensitive UE5.7 Test target");
     for (auto name : {L"Subnautica2-Win64-Shipping.exe", L"Subnautica2-WinGDK-Shipping.exe", L"Subnautica2.exe",
@@ -29,11 +145,9 @@ template<class Expect> void test_subnautica2_beta_render_target(const Expect& ex
         {141370, 0xd559000, 0xf73574dc, 0x421cea0, 0x421d250, 0x421d3d9, 0x421e3c5, 0x436e8b0},
     };
     expect(!b::target(shipping, 0x50007), "verified Shipping still avoids the Test-only Slate/bootstrap path");
-    expect(!b::shipping_image_size_candidate(0) && !b::shipping_image_size_candidate(0xd55a000),
-        "unknown image sizes do not require probing the executable headers");
     for (const auto& f : fixtures) {
         const auto* layout = b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size, f.stamp);
-        expect(b::shipping_image_size_candidate(f.size) && layout && layout->changelist == f.changelist,
+        expect(layout && layout->changelist == f.changelist,
             "both verified Shipping builds select their individual contracts");
         expect(!b::shipping_layout_for(shipping, 0x50007, 0x30000, f.size, f.stamp) &&
             !b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size + 4096, f.stamp) &&
