@@ -25,26 +25,46 @@ inline bool target(std::wstring_view path, uint32_t version_ms) noexcept {
     return version_ms == 0x50007 && executable_name(path, L"subnautica2-win64-test.exe");
 }
 
-// CL-137997 shares the Finalize output ABI, not the Test Slate layout.
-inline constexpr uint32_t shipping_image_size = 0xd52c000;
-inline constexpr uint32_t shipping_image_stamp = 0xf7339778;
-inline bool shipping_finalize_target(std::wstring_view path, uint32_t version_ms, uint32_t version_ls,
-    uint32_t image_size, uint32_t image_stamp) noexcept
-{
-    return version_ms == 0x50007 && version_ls == 0x40000 && image_size == shipping_image_size &&
-        image_stamp == shipping_image_stamp && executable_name(path, L"subnautica2-win64-shipping.exe");
+struct ShippingRendererLayout {
+    uint32_t changelist;
+    uint32_t image_size;
+    uint32_t image_stamp;
+    uintptr_t view_constructor_rva;
+    uintptr_t secondary_predicate_rva;
+};
+
+// Both images share the Finalize output and linked-view ABI, not the Test Slate layout.
+inline constexpr std::array shipping_layouts{
+    ShippingRendererLayout{137997, 0xd52c000, 0xf7339778, 0x4211bd0, 0x4363230},
+    ShippingRendererLayout{141370, 0xd559000, 0xf73574dc, 0x421cea0, 0x436e8b0},
+};
+
+constexpr bool shipping_image_size_candidate(size_t image_size) noexcept {
+    for (const auto& layout : shipping_layouts) {
+        if (layout.image_size == image_size) { return true; }
+    }
+    return false;
 }
 
-// CL-137997's ctor transfers the two InitOptions rectangles and stereo pass,
-// and derives the primary index from the original family. Check internal blocks
-// because the constructor entry may already carry an inline hook.
-inline constexpr uintptr_t shipping_view_constructor = 0x4211bd0;
+inline const ShippingRendererLayout* shipping_layout_for(std::wstring_view path, uint32_t version_ms, uint32_t version_ls,
+    uint32_t image_size, uint32_t image_stamp) noexcept
+{
+    if (version_ms != 0x50007 || version_ls != 0x40000 || !executable_name(path, L"subnautica2-win64-shipping.exe")) {
+        return nullptr;
+    }
+    for (const auto& layout : shipping_layouts) {
+        if (layout.image_size == image_size && layout.image_stamp == image_stamp) { return &layout; }
+    }
+    return nullptr;
+}
+
+// The constructor moved between builds, but these internal offsets and stores did not.
+// Check the body because the entry may already carry an inline hook.
 inline constexpr uintptr_t shipping_constrained_rect = 0x380;
 inline constexpr uintptr_t shipping_unconstrained_rect = 0x390;
-inline constexpr uintptr_t shipping_rect_store_rva = 0x4211f80;
-inline constexpr uintptr_t shipping_pass_store_rva = 0x4212109;
-inline constexpr uintptr_t shipping_primary_store_rva = 0x42130f5;
-inline constexpr uintptr_t shipping_secondary_predicate_rva = 0x4363230;
+inline constexpr uintptr_t shipping_rect_store_offset = 0x3b0;
+inline constexpr uintptr_t shipping_pass_store_offset = 0x539;
+inline constexpr uintptr_t shipping_primary_store_offset = 0x1525;
 inline constexpr std::array<uint8_t, 56> shipping_rect_store{
     0x49,0x8b,0x86,0x48,0x01,0x00,0x00, 0x48,0x89,0x83,0x80,0x03,0x00,0x00,
     0x49,0x8b,0x86,0x50,0x01,0x00,0x00, 0x48,0x89,0x83,0x88,0x03,0x00,0x00,
@@ -62,17 +82,19 @@ inline constexpr std::array<uint8_t, 11> shipping_secondary_predicate{
 };
 
 template <typename Read>
-bool shipping_linked_view_layout(uintptr_t base, uintptr_t constructor, const Read& read) {
-    if (!base || base > (std::numeric_limits<uintptr_t>::max)() - shipping_image_size ||
-        constructor != base + shipping_view_constructor) { return false; }
+bool shipping_linked_view_layout(const ShippingRendererLayout& layout, uintptr_t base, uintptr_t constructor, const Read& read) {
+    const auto ctor_rva = layout.view_constructor_rva;
+    if (!base || base > (std::numeric_limits<uintptr_t>::max)() - layout.image_size ||
+        ctor_rva >= layout.image_size || constructor != base + ctor_rva) { return false; }
     const auto matches = [&](uintptr_t rva, const auto& expected) {
+        if (rva >= layout.image_size || expected.size() > layout.image_size - rva) { return false; }
         auto actual = expected;
         return read(base + rva, actual) && actual == expected;
     };
-    return matches(shipping_rect_store_rva, shipping_rect_store) &&
-        matches(shipping_pass_store_rva, shipping_pass_store) &&
-        matches(shipping_primary_store_rva, shipping_primary_store) &&
-        matches(shipping_secondary_predicate_rva, shipping_secondary_predicate);
+    return matches(ctor_rva + shipping_rect_store_offset, shipping_rect_store) &&
+        matches(ctor_rva + shipping_pass_store_offset, shipping_pass_store) &&
+        matches(ctor_rva + shipping_primary_store_offset, shipping_primary_store) &&
+        matches(layout.secondary_predicate_rva, shipping_secondary_predicate);
 }
 
 struct StackCell {
