@@ -295,6 +295,9 @@ public:
     uint64_t get_scene_capture_generation() const {
         return scene_capture_generation.load(std::memory_order_acquire);
     }
+    uintptr_t get_subnautica2_portable_scene_rhi() const {
+        return subnautica2_portable_scene_rhi.load(std::memory_order_acquire);
+    }
     void set_render_target(FRHITexture2D* rt) { render_target = rt; }
     void reset_ue58_scene_target_observation() {
         ue58_pending_scene_target = nullptr;
@@ -522,6 +525,7 @@ protected:
     uintptr_t texture_extract_func{0};
     uintptr_t texture_finalize_callsite{0};
     std::optional<uevr::subnautica2_beta::FinalizeOutput> subnautica2_beta_finalize_output;
+    std::atomic_uintptr_t subnautica2_portable_scene_rhi{};
     uintptr_t texture_extract_callsite{0};
 
     std::vector<uint8_t> texture_create_insn_bytes{};

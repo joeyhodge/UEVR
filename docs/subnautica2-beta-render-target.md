@@ -103,4 +103,22 @@ call uses the same output ABI, and its live-discovered view constructor
 has the same rectangle/pass/index code at the same function-relative
 offsets. Each build has its own constructor and secondary predicate RVAs;
 matching only the executable name or reported UE version does not authorize
-the Shipping route.
+the exact-build route.
+
+## Fallback for relocated Shipping code
+
+An unlisted Win64 Shipping UE5.7.4 D3D12 image can use the same Native Fix
+transaction when the discovered functions prove the same contracts. The
+fallback checks the constructor's actual secondary predicate call target,
+the plural renderer's `TArrayView` access, and the viewport Finalize result
+write and ownership transfer. Checks are bounded to the main executable and
+do not introduce an additional signature scan. The existing family copy,
+eye-pair, capture-generation and resource validations still apply.
+
+For a relocated Finalize result, the proven initialized texture getter is
+read without calling an engine virtual. Resource type, device and packed eye
+extent must match before publishing the scene identity. A new allocation
+invalidates that identity. Until the checks succeed, the constructor keeps
+both original eye identities and packed rectangles, and the renderer leaves
+the pair intact. Different engine patches, GDK and Test do not take this
+fallback. The two exact builds still use their original verified routes.
