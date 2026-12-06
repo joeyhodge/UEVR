@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "../src/mods/pluginloader/ModCapabilities.hpp"
 #include "ScriptContext.hpp"
 
 namespace {
@@ -133,6 +134,47 @@ void script(sol::state& lua, const std::string& source) {
     const auto result = lua.safe_script(source, sol::script_pass_on_error);
     if (!result.valid()) { const sol::error error = result; throw std::runtime_error{error.what()}; }
 }
+
+void test_mod_capability(sol::state& lua, UEVR_VRData& vr) {
+    namespace capabilities = uevr::mod_capabilities;
+    constexpr auto key = "VR_NativeStereoFixModularRendererSupported";
+    unsigned queries{};
+    const auto supported = [&] { ++queries; return true; };
+    char buffer[] = "keep";
+    require(!capabilities::read_if_known("VR_NativeStereoFix", buffer, sizeof(buffer), supported) &&
+        std::string_view{buffer} == "keep", "normal mod values retain their usual lookup");
+    require(capabilities::read_if_known(key, buffer, 0, supported) &&
+        capabilities::read_if_known(key, nullptr, sizeof(buffer), supported) && queries == 0,
+        "invalid output never queries the runtime");
+    require(capabilities::read_if_known(key, buffer, 2, supported) && buffer[0] == 't' &&
+        buffer[1] == '\0' && buffer[2] == 'e' && queries == 1, "capability output stays inside the supplied buffer");
+    require(capabilities::read_if_known(key, buffer, 1, supported) && buffer[0] == '\0',
+        "a one-byte capability buffer is terminated");
+
+    static bool exposes_capability = false;
+    static bool supports_modular_renderer = false;
+    static unsigned setting_writes = 0;
+    vr.get_mod_value = [](const char* name, char* out, unsigned int size) {
+        if (exposes_capability) {
+            capabilities::read_if_known(name, out, size, [] { return supports_modular_renderer; });
+        }
+    };
+    vr.set_mod_value = [](const char* name, const char*) {
+        if (!capabilities::is_read_only(name)) { ++setting_writes; }
+    };
+    lua["capability_key"] = key;
+    script(lua, "assert(uevr.params.vr:get_mod_value(capability_key) == '')");
+    exposes_capability = true;
+    script(lua, R"(
+        local vr = uevr.params.vr
+        assert(vr:get_mod_value(capability_key) == 'false')
+        vr.set_mod_value(capability_key, 'true')
+        assert(vr:get_mod_value(capability_key) == 'false')
+    )");
+    require(setting_writes == 0, "the capability is not a setting");
+    supports_modular_renderer = true;
+    script(lua, "assert(uevr.params.vr:get_mod_value(capability_key) == 'true')");
+}
 }
 
 int main(int argc, char** argv) {
@@ -156,6 +198,7 @@ int main(int argc, char** argv) {
         auto context = uevr::ScriptContext::create(lua.lua_state(), &mock.params);
         require(context->setup_bindings() == 1, "production Lua registration");
         lua["uevr"] = sol::stack::pop<sol::table>(lua);
+        if (mode == "native") { test_mod_capability(lua, mock.vr); }
         lua["native"] = native;
         lua["left"] = MockInput::left_source;
         lua["right"] = MockInput::right_source;
