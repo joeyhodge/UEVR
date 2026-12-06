@@ -15,50 +15,69 @@ template<class Expect> void test_subnautica2_beta_render_target(const Expect& ex
     expect(!b::target(L"Subnautica2-Win64-Test.exe", 0x50006) && !b::target(L"Subnautica2-Win64-Test.exe", 0x50008),
         "another engine family must establish its own contract");
     constexpr auto shipping = L"Subnautica2-Win64-Shipping.exe";
-    expect(b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp) &&
-        !b::target(shipping, 0x50007), "CL-137997 Shipping uses Finalize without entering the Test-only Slate/bootstrap paths");
-    expect(!b::shipping_finalize_target(shipping, 0x50007, 0x30000, b::shipping_image_size, b::shipping_image_stamp) &&
-        !b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size + 4096, b::shipping_image_stamp) &&
-        !b::shipping_finalize_target(shipping, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp + 1),
-        "other Shipping images cannot inherit the verified ownership layout");
-    for (const auto name : {L"Subnautica2-WinGDK-Shipping.exe", L"Subnautica2-Win64-Test.exe", L"Subnautica2.exe"}) {
-        expect(!b::shipping_finalize_target(name, 0x50007, 0x40000, b::shipping_image_size, b::shipping_image_stamp),
-            "the Shipping Finalize proof does not authorize GDK, Test or launchers");
-    }
-
     constexpr uintptr_t image = 0x140000000;
     struct Witness {
         uintptr_t rva;
         std::span<const uint8_t> code;
     };
-    const Witness witnesses[]{
-        {b::shipping_rect_store_rva, b::shipping_rect_store},
-        {b::shipping_pass_store_rva, b::shipping_pass_store},
-        {b::shipping_primary_store_rva, b::shipping_primary_store},
-        {b::shipping_secondary_predicate_rva, b::shipping_secondary_predicate},
+    struct ShippingFixture {
+        uint32_t changelist, size, stamp;
+        uintptr_t ctor, rect, pass, primary, secondary;
     };
-    uintptr_t changed_rva{};
-    const auto read = [&](uintptr_t address, auto& out) {
-        for (const auto& witness : witnesses) {
-            if (address != image + witness.rva || out.size() != witness.code.size()) { continue; }
-            std::memcpy(out.data(), witness.code.data(), witness.code.size());
-            if (witness.rva == changed_rva) { out.back() ^= 1; }
-            return true;
+    constexpr ShippingFixture fixtures[]{
+        {137997, 0xd52c000, 0xf7339778, 0x4211bd0, 0x4211f80, 0x4212109, 0x42130f5, 0x4363230},
+        {141370, 0xd559000, 0xf73574dc, 0x421cea0, 0x421d250, 0x421d3d9, 0x421e3c5, 0x436e8b0},
+    };
+    expect(!b::target(shipping, 0x50007), "verified Shipping still avoids the Test-only Slate/bootstrap path");
+    expect(!b::shipping_image_size_candidate(0) && !b::shipping_image_size_candidate(0xd55a000),
+        "unknown image sizes do not require probing the executable headers");
+    for (const auto& f : fixtures) {
+        const auto* layout = b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size, f.stamp);
+        expect(b::shipping_image_size_candidate(f.size) && layout && layout->changelist == f.changelist,
+            "both verified Shipping builds select their individual contracts");
+        expect(!b::shipping_layout_for(shipping, 0x50007, 0x30000, f.size, f.stamp) &&
+            !b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size + 4096, f.stamp) &&
+            !b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size, f.stamp + 1),
+            "another engine patch or unverified Shipping image cannot inherit the layout");
+        for (const auto name : {L"Subnautica2-WinGDK-Shipping.exe", L"Subnautica2-Win64-Test.exe", L"Subnautica2.exe"}) {
+            expect(!b::shipping_layout_for(name, 0x50007, 0x40000, f.size, f.stamp),
+                "the Shipping proof does not authorize GDK, Test or launchers");
         }
-        return false;
-    };
-    expect(b::shipping_linked_view_layout(image, image + b::shipping_view_constructor, read),
-        "CL-137997 verifies both packed rectangle fields and the original secondary pass metadata");
-    expect(!b::shipping_linked_view_layout(image, image + b::shipping_view_constructor + 1, read) &&
-        !b::shipping_linked_view_layout(0, b::shipping_view_constructor, read),
-        "a different constructor or invalid image cannot authorize a singleton override");
-    for (const auto& witness : witnesses) {
-        changed_rva = witness.rva;
-        expect(!b::shipping_linked_view_layout(image, image + b::shipping_view_constructor, read),
-            "changed engine layout refuses the split and leaves the packed pair intact");
+        if (!layout) { continue; }
+        const Witness witnesses[]{
+            {f.rect, b::shipping_rect_store}, {f.pass, b::shipping_pass_store},
+            {f.primary, b::shipping_primary_store}, {f.secondary, b::shipping_secondary_predicate},
+        };
+        uintptr_t changed_rva{};
+        const auto read = [&](uintptr_t address, auto& out) {
+            for (const auto& witness : witnesses) {
+                if (address != image + witness.rva || out.size() != witness.code.size()) { continue; }
+                std::memcpy(out.data(), witness.code.data(), witness.code.size());
+                if (witness.rva == changed_rva) { out.back() ^= 1; }
+                return true;
+            }
+            return false;
+        };
+        expect(b::shipping_linked_view_layout(*layout, image, image + f.ctor, read),
+            "each Shipping constructor proves its packed rectangles and secondary metadata");
+        expect(!b::shipping_linked_view_layout(*layout, image, image + f.ctor + 1, read) &&
+            !b::shipping_linked_view_layout(*layout, 0, f.ctor, read) &&
+            !b::shipping_linked_view_layout(*layout, UINTPTR_MAX - 32, 0, read),
+            "another constructor or invalid image cannot authorize the override");
+        for (const auto& other : fixtures) {
+            if (f.changelist == other.changelist) { continue; }
+            expect(!b::shipping_layout_for(shipping, 0x50007, 0x40000, f.size, other.stamp) &&
+                !b::shipping_linked_view_layout(*layout, image, image + other.ctor, read),
+                "a build cannot borrow another changelist's stamp or constructor");
+        }
+        for (const auto& witness : witnesses) {
+            changed_rva = witness.rva;
+            expect(!b::shipping_linked_view_layout(*layout, image, image + f.ctor, read),
+                "changed engine code refuses the split and leaves the packed pair intact");
+        }
     }
 
-    // Both the developer Test build and CL-137997 Win64 Shipping use these two LEAs.
+    // The developer Test and both verified Shipping builds use these two LEAs.
     constexpr std::array<uint8_t, 9> captured{0x48,0x8d,0x54,0x24,0x70,0x48,0x8d,0x4d,0xc0};
     const auto found = b::finalize_output(captured);
     expect(found && found->output == b::StackCell{NDR_RSP, 0x70} &&
