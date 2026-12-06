@@ -2443,33 +2443,35 @@ bool subnautica2_beta_dx12_runtime() {
     return target;
 }
 
-const uevr::subnautica2_beta::ShippingRendererLayout* subnautica2_shipping_dx12_runtime() {
+struct Subnautica2ShippingRuntime {
+    uevr::subnautica2_beta::ShippingCodeImage image;
+    const uevr::subnautica2_beta::ShippingRendererLayout* exact_layout{};
+};
+
+const Subnautica2ShippingRuntime* subnautica2_shipping_dx12_runtime() {
     namespace proof = uevr::subnautica2_beta;
     if (g_framework == nullptr || !g_framework->is_dx12()) { return nullptr; }
-    static const auto* shipping = []() -> const proof::ShippingRendererLayout* {
+    static const auto shipping = []() -> std::optional<Subnautica2ShippingRuntime> {
         const auto executable = utility::get_executable();
-        const auto image_size = utility::get_module_size(executable).value_or(0);
-        if (!proof::shipping_image_size_candidate(image_size)) { return nullptr; }
         const auto path = utility::get_module_pathw(executable);
-        if (!path) { return nullptr; }
-        const auto base = reinterpret_cast<uintptr_t>(executable);
+        if (!path || !proof::executable_name(*path, L"subnautica2-win64-shipping.exe")) { return {}; }
+        const auto version = sdk::get_file_version_info();
+        if (!proof::shipping_target(*path, version.dwFileVersionMS, version.dwFileVersionLS)) { return {}; }
+        const proof::ShippingCodeImage image{
+            reinterpret_cast<uintptr_t>(executable), utility::get_module_size(executable).value_or(0)};
         IMAGE_DOS_HEADER dos{};
         IMAGE_NT_HEADERS64 nt{};
-        if (!sdk::discovery::read_process(nullptr, base, &dos, sizeof(dos)) ||
+        if (!image.contains(image.base, sizeof(dos) + sizeof(nt)) ||
+            !sdk::discovery::read_process(nullptr, image.base, &dos, sizeof(dos)) ||
             dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
-            static_cast<size_t>(dos.e_lfanew) > image_size - sizeof(nt) ||
-            !sdk::discovery::read_process(nullptr, base + dos.e_lfanew, &nt, sizeof(nt)) ||
+            static_cast<size_t>(dos.e_lfanew) > image.size - sizeof(nt) ||
+            !sdk::discovery::read_process(nullptr, image.base + dos.e_lfanew, &nt, sizeof(nt)) ||
             nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != image_size) { return nullptr; }
-        const auto version = sdk::get_file_version_info();
-        return proof::shipping_layout_for(*path, version.dwFileVersionMS, version.dwFileVersionLS,
-            nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp);
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != image.size) { return {}; }
+        return Subnautica2ShippingRuntime{image, proof::shipping_layout_for(*path,
+            version.dwFileVersionMS, version.dwFileVersionLS, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp)};
     }();
-    return shipping;
-}
-
-bool subnautica2_finalize_output_dx12_runtime() {
-    return subnautica2_beta_dx12_runtime() || subnautica2_shipping_dx12_runtime() != nullptr;
+    return shipping ? &*shipping : nullptr;
 }
 
 bool subnautica2_is_current_game() {
@@ -28156,8 +28158,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     }
 
     const bool goweday_linked = goweday_ue561_dx12_runtime();
-    const auto* subnautica2_shipping_layout = subnautica2_shipping_dx12_runtime();
-    const bool subnautica2_shipping_linked = subnautica2_shipping_layout != nullptr;
+    const auto* subnautica2_shipping = subnautica2_shipping_dx12_runtime();
+    const bool subnautica2_shipping_linked = subnautica2_shipping != nullptr;
     const bool use_ue57_linked_family_transaction =
         (is_ue_5_7_or_newer() && !is_ue_5_8_or_newer()) || goweday_linked || subnautica2_shipping_linked;
 
@@ -28193,19 +28195,33 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             namespace proof = uevr::subnautica2_beta;
             static_assert(proof::shipping_constrained_rect == uevr::gears_native::constrained_rect_offset &&
                 proof::shipping_unconstrained_rect == uevr::gears_native::unconstrained_rect_offset);
-            static const bool layout_proven = proof::shipping_linked_view_layout(
-                *subnautica2_shipping_layout,
-                reinterpret_cast<uintptr_t>(utility::get_executable()),
-                g_hook->m_sceneview_data.constructor_hook.target_address(),
-                [](uintptr_t address, auto& out) { return safe_read_value(address, out); });
+            static const bool layout_proven = [&] {
+                const auto constructor = g_hook->m_sceneview_data.constructor_hook.target_address();
+                if (const auto* exact = subnautica2_shipping->exact_layout) {
+                    return proof::shipping_linked_view_layout(*exact, subnautica2_shipping->image.base, constructor,
+                        [](uintptr_t address, auto& out) { return safe_read_value(address, out); });
+                }
+                const auto& hook = g_hook->m_render_module_begin_render_viewfamily_hook;
+                return proof::shipping_relocated_linked_view_layout(subnautica2_shipping->image,
+                    sdk::discovery::process_memory(), constructor, hook.target_address(), hook.original_bytes().size());
+            }();
             if (!layout_proven) {
                 g_hook->m_native_stereo_ue57_capability_failure_generation.store(
                     native_capture_snapshot->generation, std::memory_order_release);
                 fail_closed("Subnautica 2 Shipping did not prove the view rectangle and stereo layout");
                 return;
             }
-            SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified CL-{} packed rectangles and secondary singleton metadata",
-                subnautica2_shipping_layout->changelist);
+            if (const auto* exact = subnautica2_shipping->exact_layout) {
+                SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified CL-{} packed rectangles and secondary singleton metadata",
+                    exact->changelist);
+            } else {
+                const auto verified = rtm->get_subnautica2_portable_scene_rhi();
+                if (!verified || verified != reinterpret_cast<uintptr_t>(rtm->get_render_target())) {
+                    fail_closed("Subnautica 2 Shipping's relocated Finalize scene output is unproven");
+                    return;
+                }
+                SPDLOG_INFO_ONCE("[Subnautica2Shipping][NativeStereoFix] Verified relocated constructor, linked renderer and Finalize output");
+            }
         }
 
         bool pbz_layout_proven{};
@@ -33316,7 +33332,10 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
         if (ue59_dx11_fix) { return 2; }
         const auto native_fix_state =
             g_hook->m_native_stereo_fix_state.load(std::memory_order_acquire);
-        if ((swgr_ue574_dx12_runtime() || goweday_ue561_dx12_runtime() || pbz_ue574_dx12_runtime()) && capture_snapshot->generation ==
+        const auto* subnautica2_shipping = subnautica2_shipping_dx12_runtime();
+        if (subnautica2_shipping && !subnautica2_shipping->exact_layout &&
+            !rtm->get_subnautica2_portable_scene_rhi()) { return 2; }
+        if ((swgr_ue574_dx12_runtime() || goweday_ue561_dx12_runtime() || pbz_ue574_dx12_runtime() || subnautica2_shipping) && capture_snapshot->generation ==
             g_hook->m_native_stereo_ue57_capability_failure_generation.load(std::memory_order_acquire)) {
             // Preserve both ordinary views without oscillating FailedClosed /
             // LearningEyePair every frame after a cached capability rejection.
@@ -42117,6 +42136,12 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
 
     rtm->allocate_texture_called = false;
 
+    const auto* subnautica2_shipping = subnautica2_shipping_dx12_runtime();
+    const bool portable_subnautica2 = subnautica2_shipping && !subnautica2_shipping->exact_layout;
+    if (portable_subnautica2) {
+        rtm->subnautica2_portable_scene_rhi.store(0, std::memory_order_release);
+    }
+
     // very rare...
     if (rtm->is_using_texture_desc && !rtm->is_version_greq_5_1) {
         const auto pooled_rt_container = (TRefCountPtr<IPooledRenderTarget>*)rtm->texture_hook_ref;
@@ -42254,9 +42279,15 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
         }
     }
 
-    if (subnautica2_finalize_output_dx12_runtime() && rtm->subnautica2_beta_finalize_output) {
+    uintptr_t portable_scene_rhi{};
+    if ((subnautica2_beta_dx12_runtime() || subnautica2_shipping) && rtm->subnautica2_beta_finalize_output) {
         const auto address = rtm->subnautica2_beta_finalize_output->address(ctx.rsp, ctx.rbp);
-        const auto candidate = address ? recover_texture_from_ref(*address, "validated Finalize output") : nullptr;
+        FRHITexture2D* candidate{};
+        if (address && portable_subnautica2) {
+            if (!sdk::discovery::read_process(nullptr, *address, &candidate, sizeof(candidate))) { candidate = nullptr; }
+        } else if (address) {
+            candidate = recover_texture_from_ref(*address, "validated Finalize output");
+        }
         const auto& hook = g_framework->get_d3d12_hook();
         const auto device = hook != nullptr ? hook->get_device() : nullptr;
         const auto vr = VR::get();
@@ -42264,7 +42295,16 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
         if (candidate && device && vr && candidate != rtm->get_dedicated_ui_target() &&
             sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), rhi_desc.data(), rhi_desc.size()) &&
             uevr::subnautica2_beta::rhi_shape(rhi_desc, vr->get_hmd_width(), vr->get_hmd_height())) {
-            Microsoft::WRL::ComPtr<ID3D12Resource> resource = static_cast<ID3D12Resource*>(candidate->get_native_resource());
+            Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+            if (portable_subnautica2) {
+                const auto native = uevr::subnautica2_beta::shipping_relocated_native_resource(subnautica2_shipping->image,
+                    sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(candidate));
+                if (native && is_probable_d3d_native_resource(reinterpret_cast<void*>(*native))) {
+                    utility::d3d12_resource::query(reinterpret_cast<IUnknown*>(*native), resource.GetAddressOf());
+                }
+            } else {
+                resource = static_cast<ID3D12Resource*>(candidate->get_native_resource());
+            }
             Microsoft::WRL::ComPtr<ID3D12Device> owner;
             Microsoft::WRL::ComPtr<IUnknown> owner_identity, device_identity;
             if (resource && SUCCEEDED(resource->GetDevice(IID_PPV_ARGS(&owner))) &&
@@ -42275,10 +42315,12 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0 &&
                     desc.Format != DXGI_FORMAT_UNKNOWN && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
                     (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 &&
+                    (!portable_subnautica2 || desc.Width == uint64_t(vr->get_hmd_width()) * 2) &&
                     uevr::subnautica2_beta::scene_extent(desc.Width, desc.Height, vr->get_hmd_width(), vr->get_hmd_height())) {
                     const bool changed = texture != candidate;
                     texture = candidate;
                     texture_source = "validated Finalize output";
+                    if (portable_subnautica2) { portable_scene_rhi = reinterpret_cast<uintptr_t>(texture); }
                     if (changed) {
                         SPDLOG_INFO("[{}][SceneTarget] Adopted engine-owned scene {:x} [{}x{} fmt={}] from the Finalize output; no RAX guess",
                             subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
@@ -42295,6 +42337,9 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
 
     if (texture != nullptr) {
         rtm->render_target = texture;
+    }
+    if (portable_scene_rhi != 0) {
+        rtm->subnautica2_portable_scene_rhi.store(portable_scene_rhi, std::memory_order_release);
     }
 
     bool dedicated_ui_promoted = false;
@@ -46420,13 +46465,19 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                     has_ue57_finalize_setup(finalize_setup_start, calls[i + 1].callsite))
                 {
                     std::optional<uevr::subnautica2_beta::FinalizeOutput> output;
-                    if (subnautica2_finalize_output_dx12_runtime()) {
+                    const auto* shipping = subnautica2_shipping_dx12_runtime();
+                    if (subnautica2_beta_dx12_runtime() || shipping) {
                         const auto bytes = calls[i + 1].callsite - finalize_setup_start;
                         std::array<uint8_t, 0x30> setup{};
                         if (bytes <= setup.size() && sdk::discovery::read_process(nullptr, finalize_setup_start, setup.data(), bytes)) {
                             output = uevr::subnautica2_beta::finalize_output(std::span{setup}.first(bytes));
                         }
                         if (!output && subnautica2_beta_dx12_runtime()) { return std::nullopt; }
+                        if (output && shipping && !shipping->exact_layout &&
+                            !uevr::subnautica2_beta::shipping_relocated_finalize_layout(shipping->image,
+                                sdk::discovery::process_memory(), calls[i + 1].callsite, calls[i + 1].target, *output)) {
+                            output.reset();
+                        }
                     }
                     return UE57TextureCreateSequence{
                         .create_initializer = calls[i],
