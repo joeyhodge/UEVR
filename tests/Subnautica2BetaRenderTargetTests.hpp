@@ -26,6 +26,38 @@ template<class Expect> void test_subnautica2_beta_render_target(const Expect& ex
             "the Shipping Finalize proof does not authorize GDK, Test or launchers");
     }
 
+    constexpr uintptr_t image = 0x140000000;
+    struct Witness {
+        uintptr_t rva;
+        std::span<const uint8_t> code;
+    };
+    const Witness witnesses[]{
+        {b::shipping_rect_store_rva, b::shipping_rect_store},
+        {b::shipping_pass_store_rva, b::shipping_pass_store},
+        {b::shipping_primary_store_rva, b::shipping_primary_store},
+        {b::shipping_secondary_predicate_rva, b::shipping_secondary_predicate},
+    };
+    uintptr_t changed_rva{};
+    const auto read = [&](uintptr_t address, auto& out) {
+        for (const auto& witness : witnesses) {
+            if (address != image + witness.rva || out.size() != witness.code.size()) { continue; }
+            std::memcpy(out.data(), witness.code.data(), witness.code.size());
+            if (witness.rva == changed_rva) { out.back() ^= 1; }
+            return true;
+        }
+        return false;
+    };
+    expect(b::shipping_linked_view_layout(image, image + b::shipping_view_constructor, read),
+        "CL-137997 verifies both packed rectangle fields and the original secondary pass metadata");
+    expect(!b::shipping_linked_view_layout(image, image + b::shipping_view_constructor + 1, read) &&
+        !b::shipping_linked_view_layout(0, b::shipping_view_constructor, read),
+        "a different constructor or invalid image cannot authorize a singleton override");
+    for (const auto& witness : witnesses) {
+        changed_rva = witness.rva;
+        expect(!b::shipping_linked_view_layout(image, image + b::shipping_view_constructor, read),
+            "changed engine layout refuses the split and leaves the packed pair intact");
+    }
+
     // Both the developer Test build and CL-137997 Win64 Shipping use these two LEAs.
     constexpr std::array<uint8_t, 9> captured{0x48,0x8d,0x54,0x24,0x70,0x48,0x8d,0x4d,0xc0};
     const auto found = b::finalize_output(captured);
