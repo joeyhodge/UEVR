@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <sdk/FSceneView.hpp>
@@ -15,6 +16,7 @@
 #include "utility/UObjectScanBudget.hpp"
 #include "mods/vr/BodycamTextureLayout.hpp"
 #include "mods/vr/HellraiserCaptureLayout.hpp"
+#include "mods/vr/WomanSimulatorCaptureGamma.hpp"
 #include "mods/vr/BreathedgeInventoryPolicy.hpp"
 #include "mods/vr/Borderlands4Slate.hpp"
 #include "mods/vr/UE58OwnedUITexture.hpp"
@@ -924,6 +926,80 @@ void test_ue58_render_pose_fallback() {
     input.runtime_ready = false;
     expect(!should_use_ue58_render_pose_fallback(input),
         "an unready OpenXR runtime must fail the pre-view pose fallback closed");
+}
+
+void test_womansim_capture_gamma() {
+    namespace layout = uevr::womansim_gamma;
+    constexpr uintptr_t image = 0x140000000, viewport = 0x10000, owner = 0x20000, engine = 0x30000;
+    std::unordered_map<uintptr_t, std::vector<uint8_t>> memory{};
+    const auto put = [&](uintptr_t address, const auto& value) {
+        auto& bytes = memory[address];
+        bytes.resize(sizeof(value));
+        std::memcpy(bytes.data(), &value, sizeof(value));
+    };
+    const auto read = [&](uintptr_t address, auto& value) {
+        const auto it = memory.find(address);
+        if (it == memory.end() || it->second.size() != sizeof(value)) { return false; }
+        std::memcpy(&value, it->second.data(), sizeof(value));
+        return true;
+    };
+    put(viewport, image + layout::viewport_table);
+    put(owner, image + layout::owner_table);
+    put(image + layout::viewport_table + 0x30, image + layout::viewport_gamma_getter);
+    put(image + layout::viewport_table + 0x38, image + layout::viewport_gamut_getter);
+    put(image + layout::viewport_table + 0x40, image + layout::viewport_format_getter);
+    put(image + layout::owner_table + 0x3e0, image + layout::owner_gamma_getter);
+    put(image + layout::viewport_gamma_getter, layout::viewport_gamma_code);
+    put(image + layout::viewport_gamut_getter, layout::viewport_gamut_code);
+    put(image + layout::viewport_format_getter, layout::viewport_format_code);
+    put(image + layout::engine_gamma_getter, layout::engine_gamma_code);
+    put(image + layout::owner_gamma_getter, layout::owner_gamma_code);
+    put(image + layout::engine_pointer, engine);
+    put(engine + 0xd9c, 2.2f);
+    put(viewport + 0x2f4, uint32_t{0});
+    put(viewport + 0x2f8, uint32_t{0});
+    put(viewport + 0x2fc, 2.4f);
+    put(viewport + 0x300, uint8_t{0});
+    put(owner + layout::target_gamma_offset, 0.0f);
+    put(owner + 0x162, uint8_t{1});
+    put(owner + 0x163, uint8_t{2});
+    put(owner + 0x168, uint8_t{0});
+
+    const auto match = [&] { return layout::match_unbound_linear_capture(image, viewport, owner, read); };
+    expect(match() == 2.2f, "Woman Simulator's unbound linear capture matches its verified SDR viewport");
+    put(viewport + 0x300, uint8_t{1});
+    expect(match() == 2.4f, "respect the active viewport gamma override instead of forcing the engine default");
+    put(viewport + 0x2fc, 1.0f);
+    expect(!match(), "leave an already linear viewport and capture unchanged");
+    put(viewport + 0x2fc, std::numeric_limits<float>::quiet_NaN());
+    expect(!match(), "invalid gamma must not be copied into the capture");
+    put(viewport + 0x300, uint8_t{0});
+    put(viewport + 0x2f8, uint32_t{3});
+    expect(!match(), "HDR output needs its own color path");
+    put(viewport + 0x2f8, uint32_t{0});
+    put(viewport + 0x2f4, uint32_t{2});
+    expect(!match(), "a different display gamut must not reuse the SDR match");
+    put(viewport + 0x2f4, uint32_t{0});
+    put(owner + layout::target_gamma_offset, 2.0f);
+    expect(!match(), "do not overwrite an existing capture override");
+    put(owner + layout::target_gamma_offset, 0.0f);
+    put(owner + 0x163, uint8_t{3});
+    expect(!match(), "do not gamma-correct an sRGB capture as if it were linear");
+    put(owner + 0x163, uint8_t{2});
+    put(owner + 0x168, uint8_t{2});
+    expect(!match(), "skip a manually overridden capture format");
+    put(owner + 0x168, uint8_t{0});
+    put(owner + 0x162, uint8_t{0});
+    expect(!match(), "require the capture's stock linear-gamma flag");
+    put(owner + 0x162, uint8_t{1});
+    expect(!layout::match_unbound_linear_capture(image, owner, owner, read), "never use the capture as its own viewport");
+    put(image + layout::engine_pointer, uintptr_t{});
+    expect(!match(), "missing engine gamma fails closed, without guessing a default");
+    put(image + layout::engine_pointer, engine);
+    auto corrupt = layout::owner_gamma_code;
+    corrupt[10] ^= 1;
+    put(image + layout::owner_gamma_getter, corrupt);
+    expect(!match(), "do not use TargetGamma without its exact getter witness");
 }
 
 void test_hellraiser_owned_capture_layout() {
@@ -2641,6 +2717,7 @@ void test_ktjl_hook_contracts() {
 #include "SceneStateWindowsTests.hpp"
 
 int main(int argc, char** argv) {
+    test_womansim_capture_gamma();
     mib_chase_hud_tests::run(expect);
     desktop_spectator_tests::run(expect);
     abzu_tests::run(expect);

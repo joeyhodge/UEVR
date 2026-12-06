@@ -155,6 +155,7 @@
 #include "CompatibilityPolicy.hpp"
 #include "BodycamTextureLayout.hpp"
 #include "HellraiserCaptureLayout.hpp"
+#include "WomanSimulatorCaptureGamma.hpp"
 #include "BreathedgeInventoryPolicy.hpp"
 #include "Borderlands4Slate.hpp"
 #include "Pre57SlateDiscovery.hpp"
@@ -44996,6 +44997,30 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     sdk::UObjectReference tgt{tgt_raw};
 
     SPDLOG_INFO("[VRRenderTargetManager] Created texture target: {:x}", (uintptr_t)tgt.get());
+
+    if (womansim_ue561_owned_capture_image() && ue561_owned_capture_title() == UE561OwnedCaptureTitle::womansim) {
+        namespace layout = uevr::womansim_gamma;
+        const auto owner = reinterpret_cast<uintptr_t>(tgt.get());
+        const auto gamma = layout::match_unbound_linear_capture(
+            reinterpret_cast<uintptr_t>(utility::get_executable()),
+            reinterpret_cast<uintptr_t>(get_viewport()), owner,
+            [](uintptr_t address, auto& out) { return safe_read_value(address, out); });
+        const auto field = owner + layout::target_gamma_offset;
+        float previous{};
+        if (gamma && tgt.valid() && tgt.get()->get_outer() == world &&
+            generation == scene_capture_generation.load(std::memory_order_acquire) &&
+            is_writable_process_range(field, sizeof(float)) &&
+            safe_read_value(field, previous) && previous == 0.0f)
+        {
+            // Set UE's display override before binding the owned texture. IsSRGB and InitRHI
+            // use the format flags, not TargetGamma; this does not change the RHI resource.
+            *reinterpret_cast<float*>(field) = *gamma;
+            SPDLOG_INFO("[WomanSimulator][NativeStereoFix] Capture generation {} display gamma 1 -> {} (SDR viewport)",
+                generation, *gamma);
+        } else {
+            SPDLOG_INFO_ONCE("[WomanSimulator][NativeStereoFix] No verified SDR gamma match; retaining capture defaults");
+        }
+    }
 
     if (use_bodycam_passive_capture_holder) {
         // Bodycam processes registered scene captures at the start of
