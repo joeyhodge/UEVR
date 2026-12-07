@@ -91,6 +91,7 @@ public:
         std::optional<uevr::ue58_owned_ui::Resource> ue58_owned_resource{};
         std::optional<uevr::swgr_owned::Resource> swgr_owned_resource{};
         std::optional<uevr::hellraiser_capture::Resource> womansim_owned_resource{};
+        std::optional<uevr::subnautica2_beta::proton_capture::Resource> subnautica2_proton_resource{};
     };
 
     struct Everspace2D3D12SceneTargetSnapshot {
@@ -416,7 +417,8 @@ protected:
         uint64_t generation,
         const uevr::ue58_owned_ui::Resource* ue58_owned_resource = nullptr,
         IUnknown* validated_native = nullptr,
-        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr);
+        const uevr::hellraiser_capture::Resource* womansim_owned_resource = nullptr,
+        const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource = nullptr);
     std::shared_ptr<const SceneCaptureTargetSnapshot> get_preservable_scene_capture_for_same_size_reallocation(
         uint32_t width,
         uint32_t height) const;

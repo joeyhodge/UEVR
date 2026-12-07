@@ -117,6 +117,89 @@ template<class Expect> void test_subnautica2_shipping_fallback(const Expect& exp
     std::fill(fixture.segments[native_pointer].bytes.begin(), fixture.segments[native_pointer].bytes.end(), 0);
     expect(!b::shipping_relocated_native_resource(relocated, memory, texture),
         "an uninitialized native pointer never triggers the getter's virtual fallback");
+
+    namespace p = b::proton_capture;
+    const auto* const affected = b::shipping_layout_for(shipping, 0x50007, 0x40000, 0xd559000, 0xf73574dc);
+    expect(p::selected(affected, true, true, true) &&
+        !p::selected(affected, false, true, true) && !p::selected(affected, true, false, true) &&
+        !p::selected(affected, true, true, false) && !p::selected(nullptr, true, true, true) &&
+        !p::selected(&b::shipping_layouts[0], true, true, true),
+        "capture bypass is confined to verified CL-141370 Wine, OpenXR and Native Fix");
+
+    constexpr b::ShippingCodeImage exact{0x150000000, 0xd559000};
+    constexpr auto stock_table = exact.base + p::target_table_rva;
+    std::array<uintptr_t, p::target_functions.size()> capture_table{};
+    for (size_t i = 0; i < capture_table.size(); ++i) {
+        capture_table[i] = exact.base + p::target_functions[i];
+        if (i == 2) { add(capture_table[i], p::target_getter); }
+        else if (i == p::gamma_slot) { add(capture_table[i], p::target_gamma); }
+        else { add(capture_table[i], std::array<uint8_t, 1>{0xc3}); }
+    }
+    const auto table_segment = add(stock_table,
+        std::span{reinterpret_cast<const uint8_t*>(capture_table.data()), sizeof(capture_table)}, false);
+    const auto factory_segment = add(exact.base + p::factory_stores_rva, p::factory_stores);
+    expect(p::validated_table(exact, memory) == capture_table, "copy only the verified capture's complete FRenderTarget table");
+    fixture.segments[table_segment].bytes[sizeof(uintptr_t)] ^= 1;
+    expect(!p::validated_table(exact, memory), "a changed table entry is not copied even when the texture getter matches");
+    fixture.segments[table_segment].bytes[sizeof(uintptr_t)] ^= 1;
+    fixture.segments[factory_segment].bytes.back() ^= 1;
+    expect(!p::validated_table(exact, memory), "changed resource construction refuses the capture table");
+    fixture.segments[factory_segment].bytes.back() ^= 1;
+
+    constexpr uintptr_t owner = 0x210000000, capture_resource = owner + 0x1000, capture_rhi = owner + 0x2000;
+    constexpr uintptr_t capture_wrapper = owner + 0x3000, capture_native = owner + 0x4000;
+    constexpr uintptr_t capture_rhi_table = exact.base + 0x95df9b0, capture_getter = exact.base + 0x60000;
+    const std::array<uintptr_t, 2> mirrors{capture_resource, capture_resource};
+    const auto mirror_segment = add(owner + 0x130,
+        std::span{reinterpret_cast<const uint8_t*>(mirrors.data()), sizeof(mirrors)}, false);
+    const auto write = [&](size_t segment, size_t offset, auto value) {
+        std::memcpy(fixture.segments[segment].bytes.data() + offset, &value, sizeof(value));
+    };
+    const auto target_info = add(capture_resource, std::array<uint8_t, 0xd0>{}, false);
+    write(target_info, 0, exact.base + p::resource_table_rva);
+    write(target_info, 8, int32_t{0});
+    write(target_info, 0x10, capture_rhi);
+    write(target_info, p::target_offset, stock_table);
+    write(target_info, 0x58, capture_rhi);
+    write(target_info, 0x90, owner);
+    write(target_info, 0xbc, uint32_t{1282});
+    write(target_info, 0xc0, uint32_t{1410});
+    pointer(capture_rhi, capture_rhi_table);
+    pointer(capture_rhi_table + 5 * sizeof(uintptr_t), capture_getter);
+    pointer(capture_rhi + 0xd0, capture_wrapper);
+    const auto backing = pointer(capture_wrapper + 0x20, capture_native);
+    add(capture_getter, b::shipping_native_getter_direct);
+    add(capture_getter + 0x3e, b::shipping_native_getter_return);
+    const auto capture = [&](uintptr_t table) {
+        return p::read_owned(exact, memory, owner, 1282, 1410, table);
+    };
+    const p::Resource expected{capture_resource, capture_rhi, capture_native};
+    expect(capture(stock_table) == expected, "the freshly initialized right-eye target resolves without cached offsets or virtual calls");
+    write(mirror_segment, sizeof(uintptr_t), uintptr_t{0});
+    expect(!capture(stock_table), "never accept an uninitialized or replaced render-thread resource");
+    write(mirror_segment, sizeof(uintptr_t), capture_resource);
+    write(target_info, 0x90, owner + 8);
+    expect(!capture(stock_table), "a resource owned by a different UObject cannot publish");
+    write(target_info, 0x90, owner);
+    write(target_info, 0x58, capture_rhi + 8);
+    expect(!capture(stock_table), "reject a render target that does not match the source RHI texture");
+    write(target_info, 0x58, capture_rhi);
+    write(target_info, 0xbc, uint32_t{2564});
+    expect(!capture(stock_table), "never adopt a packed scene as a single-eye capture");
+    write(target_info, 0xbc, uint32_t{1282});
+    write(target_info, 8, int32_t{-1});
+    expect(!capture(stock_table), "the render resource must be initialized");
+    write(target_info, 8, int32_t{0});
+    write(target_info, p::target_offset, exact.base + 0x915b280);
+    expect(!capture(stock_table), "reject the false-positive subobject from the Proton report without calling its slot 1");
+    constexpr uintptr_t retained_table = 0x230000000;
+    write(target_info, p::target_offset, retained_table);
+    expect(!capture(stock_table) && capture(retained_table) == expected,
+        "rendering revalidates the capture against its exact installed table");
+    write(backing, 0, capture_native + 8);
+    expect(capture(retained_table) != expected, "a replaced native resource cannot match the published right-eye capture");
+    write(backing, 0, uintptr_t{0});
+    expect(!capture(retained_table), "an uninitialized D3D12 wrapper never falls back to a virtual call");
 }
 
 template<class Expect> void test_subnautica2_beta_render_target(const Expect& expect) {
