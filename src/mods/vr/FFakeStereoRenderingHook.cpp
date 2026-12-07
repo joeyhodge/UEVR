@@ -2473,6 +2473,52 @@ const Subnautica2ShippingRuntime* subnautica2_shipping_dx12_runtime() {
     return shipping ? &*shipping : nullptr;
 }
 
+const uevr::subnautica2_beta::ShippingCodeImage* subnautica2_proton_capture_runtime() {
+    static const bool wine = [] {
+        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    if (!wine) { return nullptr; }
+
+    const auto* shipping = subnautica2_shipping_dx12_runtime();
+    if (!shipping || !shipping->exact_layout) { return nullptr; }
+    const auto vr = VR::get();
+    const auto runtime = vr ? vr->get_runtime() : nullptr;
+    return uevr::subnautica2_beta::proton_capture::selected(
+        shipping->exact_layout, wine, runtime && runtime->is_openxr(), vr && vr->is_native_stereo_fix_enabled())
+        ? &shipping->image : nullptr;
+}
+
+float subnautica2_proton_capture_display_gamma(const sdk::FRenderTarget*) try {
+    const auto* image = subnautica2_proton_capture_runtime();
+    const auto* rtm = g_hook ? g_hook->get_render_target_manager() : nullptr;
+    const auto* viewport = rtm ? rtm->get_view_family_render_target() : nullptr;
+    if (image && viewport) {
+        const auto getter = uevr::subnautica2_beta::proton_capture::viewport_gamma(
+            *image, sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(viewport));
+        if (getter) {
+            const auto gamma = reinterpret_cast<float (*)(const sdk::FRenderTarget*)>(*getter)(viewport);
+            if (std::isfinite(gamma) && gamma > 0.0f) { return gamma; }
+        }
+    }
+    return 2.2f;
+} catch (...) {
+    return 2.2f;
+}
+
+const uintptr_t* subnautica2_proton_capture_table(const uevr::subnautica2_beta::ShippingCodeImage& image) {
+    namespace proof = uevr::subnautica2_beta::proton_capture;
+    // Linked renderers can still reference retired captures. Never reuse or edit their table.
+    static const auto table = [&] {
+        auto validated = proof::validated_table(image, sdk::discovery::process_memory());
+        if (validated) {
+            (*validated)[proof::gamma_slot] = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_display_gamma);
+        }
+        return validated;
+    }();
+    return table ? table->data() : nullptr;
+}
+
 bool subnautica2_is_current_game() {
     static const bool result = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
@@ -27578,7 +27624,25 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     sdk::FTextureRenderTargetResource* rtrsrc{};
     sdk::FRenderTarget* rtfrt{};
     FRHITexture2D* scene_capture_rhi{};
-    if (womansim_capture) {
+    const auto* subnautica2_proton = subnautica2_proton_capture_runtime();
+    const bool subnautica2_proton_capture = subnautica2_proton != nullptr ||
+        (native_capture_snapshot && native_capture_snapshot->subnautica2_proton_resource);
+    if (subnautica2_proton_capture) {
+        namespace proof = uevr::subnautica2_beta::proton_capture;
+        if (subnautica2_proton && rt && native_capture_snapshot && native_capture_snapshot->subnautica2_proton_resource &&
+            reinterpret_cast<uintptr_t>(rt) == native_capture_snapshot->owner_texture &&
+            native_capture_snapshot->generation == rtm->get_scene_capture_generation())
+        {
+            const auto table = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_table(*subnautica2_proton));
+            const auto live = proof::read_owned(*subnautica2_proton, sdk::discovery::process_memory(),
+                native_capture_snapshot->owner_texture, native_capture_snapshot->width,
+                native_capture_snapshot->height, table);
+            if (live == native_capture_snapshot->subnautica2_proton_resource) {
+                rtfrt = reinterpret_cast<sdk::FRenderTarget*>(live->resource + proof::target_offset);
+                scene_capture_rhi = reinterpret_cast<FRHITexture2D*>(live->rhi_texture);
+            }
+        }
+    } else if (womansim_capture) {
         // The owned publisher deliberately does not seed global texture offsets.
         if (native_capture_snapshot != nullptr && native_capture_snapshot->womansim_owned_resource &&
             rt != nullptr && reinterpret_cast<uintptr_t>(rt) == native_capture_snapshot->owner_texture &&
@@ -27652,7 +27716,13 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             NativeStereoFixState::WaitingForTarget,
             womansim_capture ? "owned Woman Simulator capture does not match the current frame" :
                 "capture UObject/FRenderTarget/RHI generation did not match");
-        rtm->create_scene_capture();
+        if (subnautica2_proton_capture) {
+            if (rt && native_capture_snapshot && native_capture_snapshot->generation == rtm->get_scene_capture_generation()) {
+                rtm->destroy_scene_capture();
+            }
+        } else {
+            rtm->create_scene_capture();
+        }
         call_original();
         return;
     }
@@ -42441,7 +42511,8 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
     uint64_t generation,
     const uevr::ue58_owned_ui::Resource* ue58_owned_resource,
     IUnknown* validated_native,
-    const uevr::hellraiser_capture::Resource* womansim_owned_resource)
+    const uevr::hellraiser_capture::Resource* womansim_owned_resource,
+    const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource)
 {
     if (owner_texture == nullptr || rhi_texture == nullptr ||
         generation == 0 || generation != scene_capture_generation.load(std::memory_order_acquire))
@@ -42459,6 +42530,10 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             (ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim || validated_native == nullptr ||
                 womansim_owned_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture))))
     {
+        return false;
+    }
+    if (subnautica2_proton_resource != nullptr &&
+        (validated_native == nullptr || subnautica2_proton_resource->rhi_texture != reinterpret_cast<uintptr_t>(rhi_texture))) {
         return false;
     }
     const auto expected_width = static_cast<uint32_t>(VR::get()->get_hmd_width());
@@ -42531,6 +42606,11 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
                 desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && bgra_compatible &&
                 desc.Width == expected_width && desc.Height == expected_height &&
                 desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+            if (subnautica2_proton_resource != nullptr) {
+                resource_valid = resource_valid && desc.SampleDesc.Quality == 0 &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                    (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0;
+            }
         }
     }
 
@@ -42580,6 +42660,25 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
             return false;
         }
         snapshot->womansim_owned_resource = *womansim_owned_resource;
+    }
+    if (subnautica2_proton_resource != nullptr) {
+        namespace proof = uevr::subnautica2_beta::proton_capture;
+        const auto* image = subnautica2_proton_capture_runtime();
+        const auto* table = image ? subnautica2_proton_capture_table(*image) : nullptr;
+        if (table == nullptr) { return false; }
+        const auto stock_table = image->base + proof::target_table_rva;
+        const auto live = proof::read_owned(*image, sdk::discovery::process_memory(),
+            snapshot->owner_texture, expected_width, expected_height, stock_table);
+        if (!live || *live != *subnautica2_proton_resource) { return false; }
+
+        const auto slot = live->resource + proof::target_offset;
+        if (!is_writable_process_range(slot, sizeof(uintptr_t)) ||
+            generation != scene_capture_generation.load(std::memory_order_acquire) ||
+            InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
+                const_cast<uintptr_t*>(table), reinterpret_cast<void*>(stock_table)) != reinterpret_cast<void*>(stock_table)) {
+            return false;
+        }
+        snapshot->subnautica2_proton_resource = *live;
     }
 
     if (generation != scene_capture_generation.load(std::memory_order_acquire)) {
@@ -44619,7 +44718,8 @@ FRHITexture2D* VRRenderTargetManager_Base::get_scene_capture_render_target() {
 
     // Retired/pending owned targets must not re-enter cached global discovery.
     if (swgr_ue574_dx12_runtime() || hellraiser_uses_validated_ue561_native_fix_capture_layout() ||
-        womansim_ue561_owned_capture_image() || abzu_native_fix_requested()) { return nullptr; }
+        womansim_ue561_owned_capture_image() || abzu_native_fix_requested() ||
+        subnautica2_proton_capture_runtime() != nullptr) { return nullptr; }
 
     if (this->in_flight_target != nullptr) {
         return nullptr;
@@ -44859,8 +44959,13 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
     }
 
-    // This is necessary for offset calculations to succeed.
-    if (FRHITexture2D::get_vtable() == nullptr) {
+    const auto* subnautica2_proton = subnautica2_proton_capture_runtime();
+    if (subnautica2_proton && !subnautica2_proton_capture_table(*subnautica2_proton)) {
+        SPDLOG_WARN_ONCE("[Subnautica2Shipping][ProtonCapture] CL-141370 capture accessors did not validate; preserving the original eye pair");
+        return false;
+    }
+    // The owned Proton path proves its own capture layout before using it.
+    if (!subnautica2_proton && FRHITexture2D::get_vtable() == nullptr) {
         SPDLOG_WARN("[VRRenderTargetManager] FRHITexture2D vtable is null, waiting for it to be set!");
         return false;
     }
@@ -45188,7 +45293,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     };
 
     RenderThreadWorker::ConditionalJobFunc render_thread_conditional_task =
-        [this, tgt, generation, fail_generation, recognized_stock_layout = false,
+        [this, tgt, generation, fail_generation, subnautica2_proton, recognized_stock_layout = false,
             abzu_owned_generation = use_abzu_legacy_target, abzu_holder = this->scene_capture_component,
             abzu_stability = sdk::abzu::StableCapture{},
             stability = uevr::ue58_owned_ui::StableResource{},
@@ -45199,6 +45304,10 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
 
         try {
+            if (subnautica2_proton && subnautica2_proton != subnautica2_proton_capture_runtime()) {
+                fail_generation();
+                return true;
+            }
             // A mode/toggle change cancels this owned job; it must never turn
             // a pending validated capture into a speculative generic scan.
             if ((ue561_owned_generation != UE561OwnedCaptureTitle::none &&
@@ -45222,7 +45331,28 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             std::optional<UE561OwnedCapture> ue561_owned{};
             std::optional<ValidatedNativeFixTextureChain> avowed_owned{};
             std::optional<sdk::abzu::Chain> abzu_owned{};
-            if (swgr_ue574_dx12_runtime()) {
+            std::optional<uevr::subnautica2_beta::proton_capture::Resource> subnautica2_owned{};
+            Microsoft::WRL::ComPtr<ID3D12Resource> subnautica2_native{};
+            if (subnautica2_proton) {
+                namespace proof = uevr::subnautica2_beta;
+                const auto width = VR::get()->get_hmd_width();
+                const auto height = VR::get()->get_hmd_height();
+                const auto memory = sdk::discovery::process_memory();
+                subnautica2_owned = proof::proton_capture::read_owned(*subnautica2_proton, memory,
+                    reinterpret_cast<uintptr_t>(tgt.get()), width, height,
+                    subnautica2_proton->base + proof::proton_capture::target_table_rva);
+                std::array<uint8_t, 0x54> desc{};
+                if (!subnautica2_owned || !memory.load(subnautica2_owned->rhi_texture, desc) ||
+                    !proof::rhi_shape(desc, width, height) ||
+                    !is_probable_d3d_native_resource(reinterpret_cast<void*>(subnautica2_owned->native_resource)) ||
+                    !utility::d3d12_resource::query(reinterpret_cast<IUnknown*>(subnautica2_owned->native_resource),
+                        subnautica2_native.GetAddressOf())) {
+                    SPDLOG_INFO_EVERY_N_SEC(2,
+                        "[Subnautica2Shipping][ProtonCapture] Waiting for initialized owner-backed right-eye texture; no offset scan");
+                    return false;
+                }
+                rhi_texture = reinterpret_cast<FRHITexture2D*>(subnautica2_owned->rhi_texture);
+            } else if (swgr_ue574_dx12_runtime()) {
                 swgr_owned = swgr_validate_owned_texture(tgt.get(),
                     static_cast<uint32_t>(VR::get()->get_hmd_width()),
                     static_cast<uint32_t>(VR::get()->get_hmd_height()));
@@ -45526,7 +45656,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
             }};
             if (abzu_owned) {
                 if (!hook_abzu_frt(frt)) { return false; }
-            } else if (ue561_owned_generation != UE561OwnedCaptureTitle::womansim) {
+            } else if (!subnautica2_owned && ue561_owned_generation != UE561OwnedCaptureTitle::womansim) {
                 hook_frt(frt);
             }
 
@@ -45540,10 +45670,12 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                     ue58_owned ? &ue58_owned->identity : nullptr,
                     ue58_owned ? ue58_owned->native.Get() :
                         ue561_owned ? ue561_owned->chain.native_resource.Get() :
-                            avowed_owned ? avowed_owned->native_resource.Get() :
-                                abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) : nullptr,
+                        avowed_owned ? avowed_owned->native_resource.Get() :
+                        abzu_owned ? reinterpret_cast<IUnknown*>(abzu_owned->native) :
+                        subnautica2_native.Get(),
                     ue561_owned_generation == UE561OwnedCaptureTitle::womansim && ue561_owned
-                        ? &ue561_owned->identity : nullptr))
+                        ? &ue561_owned->identity : nullptr,
+                    subnautica2_owned ? &*subnautica2_owned : nullptr))
             {
                 SPDLOG_INFO_EVERY_N_SEC(
                     2,
@@ -45552,6 +45684,9 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 return false;
             }
             keep_owned_gamma_hook = true;
+            if (subnautica2_owned) {
+                SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Published verified CL-141370 capture generation {}", generation);
+            }
             if (abzu_owned) {
                 SPDLOG_INFO("[ABZU][NativeFix] Published owned capture generation {}: Resource+0x60 TextureRHI+0x30 FRenderTarget+0x68; viewport gamma matched after linear RHI creation", generation);
             }
@@ -45604,7 +45739,7 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
                 SPDLOG_INFO("Scene capture texture fully created for generation {}!", generation);
             });
 
-            already_updated = true;
+            if (!subnautica2_proton) { already_updated = true; }
             return true;
         } catch (const std::exception& e) {
             SPDLOG_ERROR("[VRRenderTargetManager] Exception in create_scene_capture: {}", e.what());
