@@ -284,4 +284,97 @@ inline bool rhi_shape(std::span<const uint8_t> bytes, uint32_t eye_width, uint32
     return (flags & render_target) != 0 && (flags & depth_stencil) == 0 && bytes[0x50] == 1 && bytes[0x51] == 1 &&
         scene_extent(width, height, eye_width, eye_height);
 }
+
+namespace proton_capture {
+inline bool selected(const ShippingRendererLayout* layout, bool wine, bool openxr, bool native_fix) noexcept {
+    return wine && openxr && native_fix && layout && layout->changelist == 141370 &&
+        layout->image_size == 0xd559000 && layout->image_stamp == 0xf73574dc;
+}
+
+// CL-141370 CreateResource installs these two bases and writes the owner at +0x90.
+inline constexpr uintptr_t factory_stores_rva = 0x43c52ac;
+inline constexpr uintptr_t resource_table_rva = 0x9d24870;
+inline constexpr uintptr_t target_table_rva = 0x9d24938;
+inline constexpr uintptr_t target_offset = 0x50;
+inline constexpr size_t gamma_slot = 6;
+inline constexpr std::array<uint8_t, 64> factory_stores{
+    0x48,0x89,0x9f,0x90,0x00,0x00,0x00, 0x48,0x8d,0x05,0xb6,0xf5,0x95,0x05,
+    0x48,0x89,0x07, 0x48,0x8b,0xcb, 0x48,0xc7,0x87,0x98,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x48,0x8d,0x05,0x66,0xf6,0x95,0x05, 0x48,0x89,0x47,0x50,
+    0x48,0x8d,0x05,0xdb,0xf6,0x95,0x05, 0x48,0xc7,0x87,0xa0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x48,0x89,0x47,0x60,
+};
+inline constexpr std::array<uint8_t, 5> target_getter{0x48,0x8d,0x41,0x08,0xc3};
+inline constexpr std::array<uint8_t, 14> target_gamma{
+    0x48,0x8b,0x49,0x40, 0x48,0x8b,0x01, 0x48,0xff,0xa0,0xe0,0x03,0x00,0x00,
+};
+// The next table is the FDeferredUpdateResource base, not part of FRenderTarget.
+inline constexpr std::array<uintptr_t, 16> target_functions{
+    0x43c2478, 0x4402f80, 0x1221ed0, 0x1228b10, 0x35ce4c0, 0x43c7740, 0x43c6f40, 0x12147c0,
+    0x12147c0, 0x12147e0, 0x1214770, 0x12147e0, 0x440e1f0, 0x440de30, 0x440dfc0, 0x42f65c0,
+};
+
+inline std::optional<std::array<uintptr_t, target_functions.size()>> validated_table(
+    const ShippingCodeImage& image, const sdk::discovery::Memory& memory) {
+    std::array<uintptr_t, target_functions.size()> table{};
+    if (!image.contains(image.base + target_table_rva, sizeof(table)) ||
+        !image.matches(memory, image.base + factory_stores_rva, 0, factory_stores) ||
+        !memory.load(image.base + target_table_rva, table) ||
+        !image.matches(memory, image.base + target_functions[2], 0, target_getter) ||
+        !image.matches(memory, image.base + target_functions[gamma_slot], 0, target_gamma)) { return {}; }
+    for (size_t i = 0; i < table.size(); ++i) {
+        if (table[i] != image.base + target_functions[i] ||
+            !image.contains(table[i], 1) || !memory.executable(memory.context, table[i], 1)) { return {}; }
+    }
+    return table;
+}
+
+struct Resource {
+    uintptr_t resource{};
+    uintptr_t rhi_texture{};
+    uintptr_t native_resource{};
+    bool operator==(const Resource&) const = default;
+};
+
+inline std::optional<Resource> read_owned(const ShippingCodeImage& image, const sdk::discovery::Memory& memory,
+    uintptr_t texture, uint32_t width, uint32_t height, uintptr_t expected_target_table) {
+    constexpr auto max = (std::numeric_limits<uintptr_t>::max)();
+    if (texture < 0x10000 || texture > max - 0x140 || texture % alignof(uintptr_t) ||
+        expected_target_table == 0 || width == 0 || width > 16384 || height == 0 || height > 16384) { return {}; }
+
+    // GetResource uses +0x130 on the game thread and +0x138 on the render thread.
+    std::array<uintptr_t, 2> mirrors{};
+    if (!memory.load(texture + 0x130, mirrors) || mirrors[0] != mirrors[1]) { return {}; }
+    const auto resource = mirrors[0];
+    uintptr_t vtable{}, target_table{}, owner{}, rhi{}, render_rhi{};
+    int32_t resource_index{};
+    std::array<uint32_t, 2> extent{};
+    if (resource < 0x10000 || resource > max - 0xd0 || resource % alignof(uintptr_t) ||
+        !memory.load(resource, vtable) || vtable != image.base + resource_table_rva ||
+        !memory.load(resource + 0x8, resource_index) || resource_index < 0 ||
+        !memory.load(resource + target_offset, target_table) || target_table != expected_target_table ||
+        !memory.load(resource + 0x90, owner) || owner != texture ||
+        !memory.load(resource + 0xbc, extent) || extent[0] != width || extent[1] != height ||
+        !memory.load(resource + 0x10, rhi) || !memory.load(resource + 0x58, render_rhi) || rhi != render_rhi) { return {}; }
+    const auto native = shipping_relocated_native_resource(image, memory, rhi);
+    return native ? std::optional{Resource{resource, rhi, *native}} : std::nullopt;
+}
+
+inline std::optional<uintptr_t> viewport_gamma(const ShippingCodeImage& image, const sdk::discovery::Memory& memory,
+    uintptr_t viewport) {
+    constexpr uintptr_t viewport_table_rva = 0x9ce5b28;
+    constexpr uintptr_t viewport_gamma_rva = 0x42f5ef0;
+    constexpr std::array<uint8_t, 23> viewport_gamma_code{
+        0x80,0xb9,0x00,0x03,0x00,0x00,0x00, 0x74,0x09, 0xf3,0x0f,0x10,0x81,0xfc,0x02,0x00,0x00,0xc3,
+        0xe9,0xf9,0xbe,0x10,0x00,
+    };
+    const auto table = image.base + viewport_table_rva;
+    uintptr_t actual_table{}, entry{};
+    if (!image.contains(table, (gamma_slot + 1) * sizeof(uintptr_t)) ||
+        !memory.load(viewport, actual_table) || actual_table != table ||
+        !memory.load(table + gamma_slot * sizeof(uintptr_t), entry) || entry != image.base + viewport_gamma_rva ||
+        !image.matches(memory, entry, 0, viewport_gamma_code)) { return {}; }
+    return entry;
+}
+}
 }
