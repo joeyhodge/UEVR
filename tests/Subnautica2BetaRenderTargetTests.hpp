@@ -126,6 +126,18 @@ template<class Expect> void test_subnautica2_shipping_fallback(const Expect& exp
         !p::selected(&b::shipping_layouts[0], true, true, true),
         "capture bypass is confined to verified CL-141370 Wine, OpenXR and Native Fix");
 
+    constexpr uint64_t menu_capture = 1, retired_capture = 2, gameplay_capture = 3;
+    expect(p::missing_owner_retry_matches(menu_capture, menu_capture, menu_capture, true, true),
+        "a still-published Proton capture with a missing owner can request game-thread recreation");
+    expect(!p::missing_owner_retry_matches(menu_capture, retired_capture, menu_capture, true, true) &&
+        !p::missing_owner_retry_matches(menu_capture, gameplay_capture, gameplay_capture, true, true) &&
+        !p::missing_owner_retry_matches(gameplay_capture, gameplay_capture, 0, true, true),
+        "a delayed retry cannot retire a newer or unpublished capture generation");
+    expect(!p::missing_owner_retry_matches(menu_capture, menu_capture, menu_capture, true, false) &&
+        !p::missing_owner_retry_matches(menu_capture, menu_capture, menu_capture, false, true) &&
+        !p::missing_owner_retry_matches(0, 0, 0, true, true),
+        "a mode switch, ordinary capture or missing generation cannot enter the Proton recovery path");
+
     constexpr b::ShippingCodeImage exact{0x150000000, 0xd559000};
     constexpr auto stock_table = exact.base + p::target_table_rva;
     std::array<uintptr_t, p::target_functions.size()> capture_table{};

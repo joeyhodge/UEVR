@@ -376,7 +376,7 @@ public:
         return m_viewport_force_separate_rt_offset; 
     }
 
-    bool create_scene_capture();
+    bool create_scene_capture(uint64_t missing_proton_owner_generation = 0);
     void destroy_scene_capture();
 
     sdk::UTexture* get_scene_capture_utexture();
