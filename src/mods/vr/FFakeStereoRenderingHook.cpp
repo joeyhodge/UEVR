@@ -28,6 +28,7 @@
 
 #include <nlohmann/json.hpp>
 #include "NativeFrameDiagnosticsJson.hpp"
+#include "NativeOpenXRSubmitGuard.hpp"
 #include <spdlog/spdlog.h>
 #include <utility/Memory.hpp>
 #include <utility/Module.hpp>
@@ -29584,9 +29585,11 @@ void FFakeStereoRenderingHook::publish_native_stereo_frame_packet(
 
 std::shared_ptr<const FFakeStereoRenderingHook::NativeStereoFramePacket>
 FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t render_frame,
-    uevr::native_frame::Backend backend, uevr::native_frame::Ticket* diagnostic_ticket) const
+    uevr::native_frame::Backend backend, uevr::native_frame::Ticket* diagnostic_ticket,
+    uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard) const
 {
     namespace frame_diag = uevr::native_frame;
+    if (stale_capture_for_submit_guard != nullptr) { *stale_capture_for_submit_guard = {}; }
     const auto token = m_native_frame_diagnostics.control();
     auto ticket = token != 0 ? m_native_frame_diagnostics.ticket(token, 0) : frame_diag::Ticket{};
     ticket.submit_render = render_frame;
@@ -29653,6 +29656,15 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
     // that one-frame pipeline handoff; wider cross-frame reuse remains closed.
     if (!frame_diag::frame_window(render_frame_delta, engine_frame_delta, same_engine_frame_present_grace).accepted()) {
         record_outcome(frame_diag::Reason::stale_frames);
+        if (stale_capture_for_submit_guard != nullptr &&
+            m_native_stereo_fix_state.load(std::memory_order_acquire) == NativeStereoFixState::Active &&
+            packet->capture_generation == packet->capture->generation &&
+            packet->capture_generation != m_native_stereo_rejected_capture_generation.load(std::memory_order_acquire) &&
+            uevr::openxr_submit_guard::recent_consumed_stale_packet(render_frame_delta, engine_frame_delta,
+                same_engine_frame_present_grace, packet->serial, m_native_stereo_consumed_serial.load(std::memory_order_acquire))) {
+            // Report only identity; the rejected packet must not reach the compositor.
+            *stale_capture_for_submit_guard = {packet->capture_generation, packet->serial};
+        }
         SPDLOG_WARNING_EVERY_N_SEC(
             2,
             "[NativeStereoFix] Refusing stale submit packet packet_render_frame={} submit_render_frame={} "
