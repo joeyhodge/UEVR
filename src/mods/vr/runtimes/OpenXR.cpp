@@ -52,6 +52,7 @@ constexpr auto SLOW_POSE_UPDATE_LOG_THRESHOLD_MS = 10.0;
 constexpr auto STALE_POSE_REFRESH_MIN_AGE_MS = 50LL;
 constexpr auto EVERSPACE2_COHERENT_SUBMIT_LOG_INTERVAL = std::chrono::seconds(2);
 constexpr auto EVERSPACE2_COHERENT_SUBMIT_SUMMARY_INTERVAL = std::chrono::seconds(5);
+constexpr auto NATIVE_FIX_SUBMIT_GUARD_KEY = "OpenXR_GuardNativeFixStereoSubmit";
 
 bool collect_openxr_frame_timing() {
     const auto vr = VR::get();
@@ -506,6 +507,17 @@ void OpenXR::on_draw_ui() {
             this->debug_skip_ui_copy->draw("Skip UI Copy");
             this->debug_disable_depth_submit->draw("Disable Depth Submit");
             this->refresh_stale_pose_before_submit_enabled->draw("Refresh Stale Pose Before Submit");
+            auto guard_enabled = this->guard_native_fix_stereo_submit.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox("Guard Native Fix Stereo Submit (Experimental)", &guard_enabled)) {
+                this->guard_native_fix_stereo_submit.store(guard_enabled, std::memory_order_relaxed);
+            }
+            if (guard_enabled) {
+                ImGui::TextWrapped("D3D12 Native Fix with standard packed OpenXR submission only. Skips one scene frame per "
+                    "recent stale right-eye packet, keeping separate UI layers. Both eyes may briefly lose the scene. "
+                    "Does not run with texture-array submit, async wait, or alternate scene paths.");
+                ImGui::Text("Scene frames withheld: %llu",
+                    static_cast<unsigned long long>(this->native_fix_scene_omissions.load(std::memory_order_relaxed)));
+            }
             ImGui::TreePop();
         }
         
@@ -575,12 +587,15 @@ void OpenXR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     for (IModValue& option : this->options) {
         option.config_load(cfg, set_defaults);
     }
+    this->guard_native_fix_stereo_submit.store(!set_defaults && cfg.get<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY).value_or(false),
+        std::memory_order_relaxed);
 }
 
 void OpenXR::on_config_save(utility::Config& cfg) {
     for (IModValue& option : this->options) {
         option.config_save(cfg);
     }
+    cfg.set<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY, this->guard_native_fix_stereo_submit.load(std::memory_order_relaxed));
 }
 
 void OpenXR::on_pre_render_game_thread(uint32_t frame_count) {
@@ -3837,7 +3852,7 @@ void OpenXR::note_native_array_copy(bool success) {
 }
 
 XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth,
-    PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie) {
+    PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene) {
     std::scoped_lock _{sync_mtx};
     if (packed_stereo) { packed_stereo->submitted = false; }
     if (native_wait_only_handoff.faulted()) { last_dispatch_movie={}; return XR_ERROR_SESSION_NOT_READY; }
@@ -3863,7 +3878,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
     auto vr = VR::get();
     const auto is_afr = vr->is_using_afr();
-    const bool movie_eligible=(dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
+    const bool movie_eligible=!omit_native_fix_scene &&
+        (dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
         !is_afr && !vr->is_stereo_emulation_enabled() &&
         vr->is_using_native_stereo() && !vr->is_using_2d_screen();
     constexpr auto movie_index=static_cast<uint32_t>(SwapchainIndex::DISPATCH_MOVIE);
@@ -3940,6 +3956,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
     if (stalker_pair && stalker_pair->reused) { has_depth = false; }
     const auto debug_submit_empty = this->debug_submit_empty_frame->value();
+    const bool keep_independent_ui = omit_native_fix_scene && !debug_submit_empty &&
+        pipelined_frame_state.shouldRender == XR_TRUE && pipelined_stage_views.size() == 2;
 
     if (pipelined_stage_views.empty()) {
         spdlog::warn("[VR] No stage views to submit");
@@ -3956,7 +3974,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // Dummy projection layers for Virtual Desktop. If we don't do this, timewarp does not work correctly on VD.
     // the reasoning from ggodin (VD dev) is that VD composites all layers using the top layer's pose (apparently)
     // I am actually not sure why this fixes the issue, but it does. and even makes the SteamVR overlay work completely fine.
-    const auto should_push_dummy = this->push_dummy_projection == true && 
+    const auto should_push_dummy = !omit_native_fix_scene && this->push_dummy_projection == true &&
                                    !pipelined_stage_views.empty() && 
                                    this->ever_submitted == true;
 
@@ -3994,7 +4012,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto scene = swapchains.find((uint32_t)SwapchainIndex::DOUBLE_WIDE);
         return scene != swapchains.end() && scene->second.handle == packed_stereo->color_swapchain;
     };
-    if (packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty()) {
+    if (!omit_native_fix_scene && packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty()) {
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
 
@@ -4109,6 +4127,9 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 reinterpret_cast<XrCompositionLayerQuad*>(l)->subImage.swapchain == movie->second.handle) { continue; }
             layers.push_back(l);
         }
+    } else if (keep_independent_ui) {
+        // The scene and its depth are not a valid pair. Keep the separate Slate/overlay layers.
+        layers.assign(quad_layers.begin(), quad_layers.end());
     } else if (debug_submit_empty) {
         SPDLOG_INFO_EVERY_N_SEC(
             2,
@@ -4146,6 +4167,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().display_time = frame_end_info.displayTime;
     auto result = xrEndFrame(this->session, &frame_end_info);
     pacing_end.finish(static_cast<int32_t>(result));
+    if (keep_independent_ui && result == XR_SUCCESS) {
+        const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;
+        SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][Native Fix Submit Guard] Withheld scene after stale right-eye packet; UI layers={} total={}",
+            layers.size(), count);
+    }
     const auto* submitted_quad=held_movie ? &last_dispatch_movie.quad : fresh_movie;
     const bool movie_presented=result == XR_SUCCESS && submitted_quad &&
         std::find(layers.begin(),layers.end(),reinterpret_cast<const XrCompositionLayerBaseHeader*>(submitted_quad)) != layers.end();

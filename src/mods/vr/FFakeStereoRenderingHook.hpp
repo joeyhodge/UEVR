@@ -61,6 +61,8 @@ struct VRRenderTargetManager_418;
 struct UCanvas;
 struct IStereoLayers;
 
+namespace uevr::openxr_submit_guard { struct StaleCapture; }
+
 namespace sdk {
 struct FSceneViewStateInterface;
 class FViewport;
@@ -924,7 +926,8 @@ public:
 
     std::shared_ptr<const NativeStereoFramePacket> get_native_stereo_frame_packet_for_submit(
         int32_t render_frame, uevr::native_frame::Backend backend = uevr::native_frame::Backend::unknown,
-        uevr::native_frame::Ticket* diagnostic_ticket = nullptr) const;
+        uevr::native_frame::Ticket* diagnostic_ticket = nullptr,
+        uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard = nullptr) const;
     bool ue59_dx11_split_pending(int32_t render_frame) const;
     void note_native_stereo_frame_packet_consumed(uint64_t serial,
         const uevr::ue59_native::dx11::Binding* submitted_dx11_binding = nullptr);

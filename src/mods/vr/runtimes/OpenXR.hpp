@@ -183,7 +183,7 @@ public:
     };
     XrResult end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth = false,
         PackedStereoSubmission* packed_stereo = nullptr,
-        uevr::dispatch_movie::Submission dispatch_movie = {});
+        uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false);
     uevr::dispatch_movie::ReleasedMovie last_dispatch_movie; // Protected by sync_mtx.
     XrResult recover_wedged_frame(const char* reason);
     bool close_synced_frame_without_layers(const char* reason);
@@ -453,6 +453,8 @@ public:
     const ModToggle::Ptr debug_skip_ui_copy{ ModToggle::create("OpenXR_DebugSkipUICopy", false) };
     const ModToggle::Ptr debug_disable_depth_submit{ ModToggle::create("OpenXR_DebugDisableDepthSubmit", false) };
     const ModToggle::Ptr refresh_stale_pose_before_submit_enabled{ ModToggle::create("OpenXR_RefreshStalePoseBeforeSubmit", true) };
+    std::atomic_bool guard_native_fix_stereo_submit{false};
+    std::atomic<uint64_t> native_fix_scene_omissions{};
     bool resolution_scale_reconfigure_pending{false};
     bool resolution_scale_live_apply_deferred{false};
     float last_applied_resolution_scale{1.0f};
