@@ -291,6 +291,11 @@ inline bool selected(const ShippingRendererLayout* layout, bool wine, bool openx
         layout->image_size == 0xd559000 && layout->image_stamp == 0xf73574dc;
 }
 
+constexpr bool missing_owner_retry_matches(uint64_t requested, uint64_t current, uint64_t published,
+    bool has_proton_capture, bool proton_path_active) noexcept {
+    return proton_path_active && has_proton_capture && requested != 0 && requested == current && requested == published;
+}
+
 // CL-141370 CreateResource installs these two bases and writes the owner at +0x90.
 inline constexpr uintptr_t factory_stores_rva = 0x43c52ac;
 inline constexpr uintptr_t resource_table_rva = 0x9d24870;
