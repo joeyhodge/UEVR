@@ -38,6 +38,7 @@
 
 #include "D3D12Component.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
+#include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
 #include "MonoD3D12.hpp"
 #include "DuneMonoMenuD3D12.hpp"
@@ -3025,6 +3026,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     const auto debug_disable_depth_submit = openxr_runtime != nullptr && openxr_runtime->debug_disable_depth_submit->value();
     auto suppress_scene_copy = debug_submit_empty_frame || debug_skip_scene_copy;
     const auto suppress_ui_copy = debug_submit_empty_frame || debug_skip_ui_copy;
+    bool omit_native_fix_scene = false;
 
     if (is_dune_external_backbuffer && runtime->is_openxr()) {
         const auto adopted_desc = backbuffer->GetDesc();
@@ -3235,9 +3237,21 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         }
     }
     if (!stalker_exact && stalker_requested) { m_stalker2_pair_cache.invalidate(); m_stalker2_established_epoch = 0; }
+    const bool probe_native_fix_submit_guard = openxr_runtime != nullptr &&
+        openxr_runtime->guard_native_fix_stereo_submit.load(std::memory_order_relaxed) &&
+        vr->is_native_stereo_fix_enabled() && vr->is_using_native_stereo() && !is_actually_afr &&
+        !vr->is_using_mono() && !vr->is_mono_transition_pending() && !vr->is_dibr_rendering_method_selected() &&
+        !vr->is_using_2d_screen() && !vr->is_stereo_emulation_enabled() && !vr->is_splitscreen_compatibility_enabled() &&
+        !vr->is_sceneview_compatibility_enabled() && !stalker_requested && !use_stable_external_backbuffer_copy &&
+        !vr->m_native_stereo_fix_texture_array_submit->value() && !vr->m_native_stereo_fix_async_openxr_wait->value() &&
+        !vr->m_native_openxr_wait_only->value() && !vr->m_compatibility_dispatch_world_locked_movies->value() &&
+        !openxr_runtime->push_dummy_projection && !openxr_runtime->is_everspace2_coherent_submit_active() &&
+        !suppress_scene_copy && !suppress_ui_copy && !debug_disable_depth_submit;
+    uevr::openxr_submit_guard::StaleCapture stale_native_capture{};
     auto native_stereo_packet = ffsr != nullptr && !vr->is_using_mono()
         ? stalker_exact ? ffsr->get_stalker2_native_packet(stalker_frame, &native_frame_ticket)
-            : ffsr->get_native_stereo_frame_packet_for_submit(frame_count, frame_diag::Backend::d3d12, &native_frame_ticket)
+            : ffsr->get_native_stereo_frame_packet_for_submit(frame_count, frame_diag::Backend::d3d12, &native_frame_ticket,
+                probe_native_fix_submit_guard ? &stale_native_capture : nullptr)
         : nullptr;
     if (stalker_exact && !native_stereo_packet && m_stalker2_established_epoch != ffsr->stalker2_native_epoch()) {
         // Do not activate a new acceptance policy until one exact transaction
@@ -3921,9 +3935,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         }
     }
 
+    bool cached_capture_is_current = false;
     if (!scene_capture_packet_ready) {
-        bool cached_capture_is_current = false;
-
         // A duplicate Present can occur between engine draws. Preserve the
         // descriptor context across that packet-less call when the target
         // manager still publishes the exact same generation and resource.
@@ -5644,14 +5657,25 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                             } else if (native_stereo_packet == nullptr ||
                                        m_scene_capture_tex.texture.Get() == nullptr ||
                                        shf_using_mono_expansion || dune_using_hmd_mono_expansion) {
-                                m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
+                                // A packed target does not prove that the engine rendered both eyes after a split.
+                                omit_native_fix_scene = stale_native_capture.may_withhold(
+                                    m_scene_capture_generation, cached_capture_is_current, m_last_native_fix_guarded_serial) &&
+                                    !use_2d_screen && !shf_using_mono_expansion && !dune_using_hmd_mono_expansion &&
+                                    backbuffer.Get() == m_game_tex.texture.Get() &&
+                                    scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                                    openxr_runtime->frame_state.shouldRender == XR_TRUE;
+                                if (!omit_native_fix_scene) {
+                                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
+                                } else {
+                                    m_last_native_fix_guarded_serial = stale_native_capture.serial;
+                                }
                             } else {
                                 m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
                             }
                         }
                     }
 
-                    if (scene_depth_tex != nullptr && !native_stereo_array_submit_active) {
+                    if (!omit_native_fix_scene && scene_depth_tex != nullptr && !native_stereo_array_submit_active) {
                         m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DEPTH, scene_depth_tex.Get(), ENGINE_SRC_DEPTH, nullptr);
                     }
                 }
@@ -5791,7 +5815,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
             auto& openxr_overlay = vr->get_overlay_component().get_openxr();
             uevr::dispatch_movie::Submission dispatch_movie{.allow_handoff=true};
-            if (const auto movie=uevr::dispatch_movie::read(); movie && movie->texture12 &&
+            if (const auto movie=uevr::dispatch_movie::read(); !omit_native_fix_scene && movie && movie->texture12 &&
                 vr->is_using_native_stereo() && !use_2d_screen && !vr->is_using_mono() &&
                 !vr->is_dibr_rendering_method_selected() && !vr->is_stereo_emulation_enabled() && !vr->is_mono_transition_pending() &&
                 vr->m_openxr->frame_began) {
@@ -5885,13 +5909,13 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_attempt);
             auto result = vr->m_openxr->end_frame(
                 quad_layers,
-                scene_depth_tex.Get() != nullptr &&
+                !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
                     !native_stereo_array_submit_active &&
                     !dead_island_2_afr_depth_disabled,
-                (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie);
+                (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie, omit_native_fix_scene);
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_result, static_cast<int32_t>(result));
 
-            if (result == XR_ERROR_LAYER_INVALID) {
+            if (!omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID) {
                 spdlog::info("[VR] Attempting to correct invalid layer");
 
                 m_openxr.wait_for_all_copies();

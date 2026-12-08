@@ -307,6 +307,7 @@ private:
     bool m_ue58_dedicated_ui_spectator_valid{};
     d3d12::TextureContext m_scene_capture_tex{};
     uint64_t m_scene_capture_generation{};
+    uint64_t m_last_native_fix_guarded_serial{};
     uint32_t m_scene_capture_width{};
     uint32_t m_scene_capture_height{};
     d3d12::TextureContext m_shf_mono_scene_tex{};
