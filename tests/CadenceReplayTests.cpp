@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "mods/vr/NativeFrameDiagnosticsJson.hpp"
+#include "mods/vr/NativeOpenXRSubmitGuard.hpp"
 
 namespace {
 namespace nf = uevr::native_frame;
@@ -382,6 +383,75 @@ int test_native_frame_adapters() {
     }
     return failures;
 }
+
+int test_native_openxr_submit_guard() {
+    namespace guard = uevr::openxr_submit_guard;
+    int failures{};
+    const auto expect = [&](bool condition, const char* message) {
+        if (!condition) { ++failures; std::cerr << "FAILED: " << message << '\n'; }
+    };
+    for (const auto delta : {2, 4}) {
+        expect(guard::recent_consumed_stale_packet(delta, 2, false, 554, 554),
+            "guard identifies reported short post-load stale handoffs");
+    }
+    expect(guard::recent_consumed_stale_packet(3, 1, false, 91, 91),
+        "guard allows a short engine-frame miss with additional Presents");
+    expect(!guard::recent_consumed_stale_packet(0, 2, false, 91, 91) &&
+        !guard::recent_consumed_stale_packet(4, 0, true, 91, 91) &&
+        !guard::recent_consumed_stale_packet(1, 1, false, 91, 91),
+        "exact, same-engine and one-frame accepted packets are not withheld");
+    expect(!guard::recent_consumed_stale_packet(2, 2, false, 0, 0) &&
+        !guard::recent_consumed_stale_packet(2, 2, false, 91, 90) &&
+        !guard::recent_consumed_stale_packet(2, 2, false, 91, 92),
+        "unknown, unconsumed and superseded packets do not arm the guard");
+    expect(!guard::recent_consumed_stale_packet(-1, 1, false, 91, 91) &&
+        !guard::recent_consumed_stale_packet(9, 3, false, 91, 91) &&
+        !guard::recent_consumed_stale_packet(2, UINT32_MAX, false, 91, 91),
+        "clock reset or prolonged loss does not withhold the existing fallback");
+    const guard::StaleCapture stale{7, 91};
+    expect(stale.may_withhold(7, true, 90) && !guard::StaleCapture{}.may_withhold(7, true, 0) &&
+        !stale.may_withhold(8, true, 90) && !stale.may_withhold(7, false, 90),
+        "only a reported stale generation matching the live cached resource can withhold the scene");
+    expect(!stale.may_withhold(7, true, 91) && !stale.may_withhold(7, true, 92) &&
+        guard::StaleCapture{7, 92}.may_withhold(7, true, 91),
+        "repeated Presents on a stalled packet cannot drop more than one scene frame per serial");
+
+    const auto root = std::filesystem::path{__FILE__}.parent_path().parent_path();
+    const auto source = [&](const char* path) {
+        std::ifstream file{root / path};
+        return std::string(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+    };
+    const auto dx12 = source("src/mods/vr/D3D12Component.cpp");
+    const auto scope = dx12.find("const bool probe_native_fix_submit_guard");
+    const auto candidate = dx12.find("probe_native_fix_submit_guard ? &stale_native_capture : nullptr", scope);
+    expect(scope != std::string::npos && candidate != std::string::npos, "only the opted-in D3D12 selector probes stale capture");
+    if (scope != std::string::npos && candidate != std::string::npos) {
+        const auto eligibility = dx12.substr(scope, candidate - scope);
+        for (const auto flag : {"openxr_runtime != nullptr", "guard_native_fix_stereo_submit.load", "vr->is_using_native_stereo()",
+            "!vr->is_using_mono()", "!vr->is_dibr_rendering_method_selected()", "!stalker_requested",
+            "!vr->m_native_stereo_fix_texture_array_submit->value()", "!vr->m_native_openxr_wait_only->value()"}) {
+            expect(eligibility.find(flag) != std::string::npos, "guard eligibility does not include other rendering and pacing modes");
+        }
+    }
+    const auto guard_start = dx12.find("omit_native_fix_scene = stale_native_capture.may_withhold(");
+    const auto guard_end = dx12.find("!omit_native_fix_scene && scene_depth_tex", guard_start);
+    expect(guard_start != std::string::npos && guard_end != std::string::npos &&
+        dx12.find("if (!omit_native_fix_scene) {", guard_start) < guard_end &&
+        dx12.find("m_last_native_fix_guarded_serial = stale_native_capture.serial;", guard_start) < guard_end &&
+        dx12.find("nullptr, dispatch_movie, omit_native_fix_scene)", guard_end) != std::string::npos &&
+        dx12.find("if (!omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID)", guard_end) != std::string::npos,
+        "packed color and depth copies are skipped together, and a guarded frame never retries with projection");
+
+    const auto xr = source("src/mods/vr/runtimes/OpenXR.cpp");
+    const auto end_frame = xr.find("XrResult OpenXR::end_frame(");
+    const auto generate_projection = xr.find("if (!omit_native_fix_scene && packed_scene_matches()", end_frame);
+    const auto keep_ui = xr.find("layers.assign(quad_layers.begin(), quad_layers.end());", generate_projection);
+    const auto xr_end_frame = xr.find("xrEndFrame(this->session, &frame_end_info);", keep_ui);
+    expect(end_frame < generate_projection && generate_projection < keep_ui && keep_ui < xr_end_frame &&
+        xr_end_frame != std::string::npos && xr.find("clear_frame_synced(\"end_frame_complete\");", xr_end_frame) != std::string::npos,
+        "guard passes independent UI to the normal XR frame end, not a skipped frame or an empty-frame override");
+    return failures;
+}
 }
 
 int test_cadence_replay() {
@@ -422,5 +492,6 @@ int test_cadence_replay() {
     expect(!accepted({1186, 2, 1186, 2, 1, 1, 1, 1}), "historical rollback is not a true one-frame wrap");
     failures += test_frame_recorder();
     failures += test_native_frame_adapters();
+    failures += test_native_openxr_submit_guard();
     return failures;
 }
