@@ -27194,8 +27194,14 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             womansim_capture ? "owned Woman Simulator capture does not match the current frame" :
                 "capture UObject/FRenderTarget/RHI generation did not match");
         if (subnautica2_proton_capture) {
-            if (rt && native_capture_snapshot && native_capture_snapshot->generation == rtm->get_scene_capture_generation()) {
-                rtm->destroy_scene_capture();
+            if (native_capture_snapshot && native_capture_snapshot->generation == rtm->get_scene_capture_generation()) {
+                if (rt) {
+                    rtm->destroy_scene_capture();
+                } else if (subnautica2_proton && native_capture_snapshot->subnautica2_proton_resource) {
+                    // The weak UObject can expire on travel while the retained snapshot still looks ready.
+                    // Creation rechecks the owner on the game thread and leaves an in-flight handoff alone.
+                    rtm->create_scene_capture(native_capture_snapshot->generation);
+                }
             }
         } else {
             rtm->create_scene_capture();
@@ -44083,7 +44089,7 @@ void VRRenderTargetManager_Base::prepare_nascar_native_target(uintptr_t instance
     }
 }
 
-bool VRRenderTargetManager_Base::create_scene_capture() try {
+bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_owner_generation) try {
     if (uevr::nascar::is_target()) { return false; }
     if (womansim_ue561_owned_capture_image() && ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim) {
         return false;
@@ -44091,6 +44097,16 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     if (steady_clock_milliseconds() <
         scene_capture_retry_after_ms.load(std::memory_order_acquire))
     {
+        return false;
+    }
+
+    const auto proton_retry_is_current = [&](bool proton_path_active) {
+        const auto snapshot = get_scene_capture_target_snapshot();
+        return snapshot && uevr::subnautica2_beta::proton_capture::missing_owner_retry_matches(
+            missing_proton_owner_generation, get_scene_capture_generation(), snapshot->generation,
+            snapshot->subnautica2_proton_resource.has_value(), proton_path_active);
+    };
+    if (missing_proton_owner_generation != 0 && !proton_retry_is_current(subnautica2_proton_capture_runtime() != nullptr)) {
         return false;
     }
 
@@ -44103,14 +44119,14 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         }
 
         try {
-            GameThreadWorker::get().enqueue([this, request_serial]() {
+            GameThreadWorker::get().enqueue([this, request_serial, missing_proton_owner_generation]() {
                 scene_capture_creation_requested.store(false, std::memory_order_release);
 
                 if (scene_capture_request_serial.load(std::memory_order_acquire) != request_serial) {
                     return;
                 }
 
-                create_scene_capture();
+                create_scene_capture(missing_proton_owner_generation);
             });
         } catch (...) {
             scene_capture_creation_requested.store(false, std::memory_order_release);
@@ -44153,6 +44169,11 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
         return false;
     }
 
+    if (missing_proton_owner_generation != 0) {
+        if (!proton_retry_is_current(subnautica2_proton != nullptr)) { return false; }
+        SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Recreating capture after generation {} lost its owner",
+            missing_proton_owner_generation);
+    }
     destroy_scene_capture();
     const auto generation = invalidate_scene_capture_generation("create");
     scene_capture_lifetime_active.store(true, std::memory_order_release);
