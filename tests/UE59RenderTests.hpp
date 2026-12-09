@@ -73,22 +73,58 @@ template<class Expect> void run(Expect&& expect) {
     input.screenshot={{-100,-200,3,4},UINTPTR_MAX,UINTPTR_MAX-1,UINTPTR_MAX-2};
     input.cursor={123,456}; input.scene={0,0,2000,1000}; input.scale=1.25f;
     const auto bytes=std::span{reinterpret_cast<const uint8_t*>(&input),sizeof(input)};
-    const auto decoded=ui::decode(bytes,input.renderer);
+    using Layout = ui::InputLayout;
+    const auto decoded=ui::decode(bytes,input.renderer,Layout::screenshot);
     expect(decoded && decoded->cursor==input.cursor && decoded->scene.right==2000 &&
         decoded->scene.bottom==1000 && decoded->scale==1.25f && decoded->screenshot.colors==UINTPTR_MAX-1,
         "5.9 reader skips screenshot fields and preserves correct cursor/scene rect/scale");
     for (size_t size=0; size<sizeof(input); ++size) {
-        expect(!ui::decode(bytes.first(size),input.renderer), "truncated new Slate prefix is never read as an older layout");
+        expect(!ui::decode(bytes.first(size),input.renderer,Layout::screenshot), "truncated Slate prefix is rejected");
     }
-    expect(!ui::decode(bytes,0) && !ui::decode(bytes,0x220000), "wrong renderer and missing owner are rejected");
+    expect(!ui::decode(bytes,0,Layout::screenshot) && !ui::decode(bytes,0x220000,Layout::screenshot) &&
+        !ui::decode(bytes,input.renderer,Layout::unobserved), "unproven layout, wrong renderer and missing owner are rejected");
     auto bad=input; bad.window=0;
-    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer), "missing live window cannot publish UI metadata");
+    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer,Layout::screenshot), "missing live window cannot publish UI metadata");
     bad=input; bad.viewport=0;
-    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer), "missing viewport cannot publish UI metadata");
+    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer,Layout::screenshot), "missing viewport cannot publish UI metadata");
     // A decoder cannot establish actual window/resource ownership; production
     // still performs the independent checked-pointer and texture validations.
     expect(input.renderer==0x110000 && input.screenshot.viewport==UINTPTR_MAX,
         "read-only decoding never mutates engine input or screenshots");
+
+    {
+        const uintptr_t sret = 0x180000;
+        ui::LayoutProbe probe{};
+        std::memcpy(&probe, bytes.data(), sizeof(probe));
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::screenshot,
+            "original 5.9 Slate layout is confirmed by its own returned viewport info");
+
+        auto shifted = ui::ViewportSnapshotInputs{input.renderer, input.elements, input.window, 0x160000,
+            input.viewport, input.screenshot, input.cursor, input.scene, input.scale};
+        const auto snapshot = std::span{reinterpret_cast<const uint8_t*>(&shifted), sizeof(shifted)};
+        std::memcpy(&probe, snapshot.data(), sizeof(probe));
+        const auto layout = ui::observe_layout(probe, input.renderer, sret, sret, input.viewport);
+        const auto current = ui::decode(snapshot, input.renderer, layout);
+        expect(layout == Layout::viewport_snapshot && current && current->viewport == input.viewport &&
+            current->cursor == input.cursor && current->scene.right == input.scene.right &&
+            current->scene.bottom == input.scene.bottom && current->scale == input.scale &&
+            current->screenshot.colors == input.screenshot.colors,
+            "December 5.9 uses the returned viewport info, not the inserted ISlateViewport or shifted rect");
+        for (size_t size = 0; size < snapshot.size(); ++size) {
+            expect(!ui::decode(snapshot.first(size), input.renderer, layout),
+                "truncated viewport snapshot never falls back to a smaller prefix");
+        }
+        expect(ui::observe_layout(probe, input.renderer, sret, sret + 8, input.viewport) == Layout::unobserved &&
+            ui::observe_layout(probe, input.renderer, sret, sret, 0) == Layout::unobserved &&
+            ui::observe_layout(probe, input.renderer, sret, sret, 0x190000) == Layout::unobserved,
+            "non-sret, missing or unmatched ownership evidence cannot authorize a layout");
+        probe.viewport_slot[0] = input.viewport;
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::unobserved,
+            "ambiguous offsets cannot authorize a layout");
+        probe.viewport_slot[0] = 0;
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::viewport_snapshot,
+            "a Slate window may have no optional ISlateViewport but must still return its viewport info");
+    }
 
     const nlohmann::json cached{{"ue59_schema",1},{"index_0_called",true},{"is_active_this_frame_index",21},
         {"begin_render_viewfamily_index",4},{"pre_render_viewfamily_renderthread_index",6},{"frame_count_offset",0xa0}};
