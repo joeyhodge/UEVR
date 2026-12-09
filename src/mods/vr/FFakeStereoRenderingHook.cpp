@@ -33701,14 +33701,17 @@ bool try_read_ue55_slate_draw_inputs(void* candidate, void* renderer, UE55SlateD
     return is_readable_process_range((uintptr_t)out.window, sizeof(void*));
 }
 
-bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out) {
+bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out,
+    uevr::ue59_slate::InputLayout ue59_layout = uevr::ue59_slate::InputLayout::unobserved)
+{
     if (sdk::ue59::is_runtime()) {
         if (!sdk::ue59::reviewed_runtime()) { return false; }
-        uevr::ue59_slate::DrawInputs raw{};
-        if (!sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), &raw, sizeof(raw))) { return false; }
-        const auto decoded = uevr::ue59_slate::decode(
-            {reinterpret_cast<const uint8_t*>(&raw), sizeof(raw)}, reinterpret_cast<uintptr_t>(renderer));
-        if (!decoded || !is_readable_process_range(decoded->window, sizeof(void*))) { return false; }
+        const auto size = uevr::ue59_slate::prefix_size(ue59_layout);
+        std::array<uint8_t, sizeof(uevr::ue59_slate::ViewportSnapshotInputs)> raw{};
+        if (!size || !sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), raw.data(), size)) { return false; }
+        const auto decoded = uevr::ue59_slate::decode({raw.data(), size}, reinterpret_cast<uintptr_t>(renderer), ue59_layout);
+        if (!decoded || !is_readable_process_range(decoded->window, sizeof(void*)) ||
+            !is_readable_process_range(decoded->viewport, sizeof(void*))) { return false; }
         out = {};
         out.renderer = reinterpret_cast<void*>(decoded->renderer);
         out.window_element_list = reinterpret_cast<void*>(decoded->elements);
@@ -33717,7 +33720,6 @@ bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55S
         out.cursor_position = {decoded->cursor[0], decoded->cursor[1]};
         out.scene_view_rect = {{decoded->scene.left, decoded->scene.top}, {decoded->scene.right, decoded->scene.bottom}};
         out.viewport_scale_ui = decoded->scale;
-        SPDLOG_INFO_ONCE("[UE5.9][SlateUI] Decoded the screenshot-aware draw-input prefix; engine retains screenshot ownership");
         return true;
     }
     if (is_ue_5_8()) {
@@ -38696,8 +38698,53 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
         return ret;
     }
 
+    namespace slate59 = uevr::ue59_slate;
+    auto ue59_layout = slate59::InputLayout::unobserved;
+    if (sdk::ue59::is_runtime()) {
+        if (!sdk::ue59::reviewed_runtime()) {
+            return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+        }
+        static thread_local uintptr_t observed_target{};
+        static thread_local auto observed_layout = slate59::InputLayout::unobserved;
+        const auto target = g_hook->m_slate_thread_hook.target_address();
+        if (observed_target != target) {
+            observed_target = target;
+            observed_layout = slate59::InputLayout::unobserved;
+        }
+        if (observed_layout == slate59::InputLayout::unobserved) {
+            // The two 5.9 packets share a renderer/window prefix. Let the stock draw's
+            // returned ViewportInfo reference identify which input actually owns it.
+            const auto previous_inside = g_hook->m_inside_slate_draw_window;
+            g_hook->m_inside_slate_draw_window = false;
+            utility::ScopeGuard restore{[&] { g_hook->m_inside_slate_draw_window = previous_inside; }};
+            slate59::LayoutProbe probe{};
+            const auto rcx = reinterpret_cast<uintptr_t>(renderer);
+            const auto rdx = reinterpret_cast<uintptr_t>(a2);
+            const bool read = sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(a4), &probe, sizeof(probe));
+            const bool renderer_first = read && probe.renderer == rcx && probe.renderer != rdx;
+            const bool output_first = read && probe.renderer == rdx && probe.renderer != rcx;
+            const auto sret = renderer_first ? rdx : output_first ? rcx : 0;
+            const bool can_observe = sret && is_readable_process_range(probe.window, sizeof(void*)) &&
+                is_writable_process_range(sret, sizeof(UE55SlateDrawWindowPassOutputs));
+            const auto ret = g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+            uintptr_t owner{};
+            if (can_observe && reinterpret_cast<uintptr_t>(ret) == sret && safe_read_value(sret, owner) &&
+                looks_like_vtable_object(reinterpret_cast<void*>(owner))) {
+                observed_layout = slate59::observe_layout(probe, renderer_first ? rcx : rdx, sret,
+                    reinterpret_cast<uintptr_t>(ret), owner);
+                if (observed_layout != slate59::InputLayout::unobserved) {
+                    SPDLOG_INFO("[UE5.9][SlateUI] Verified {} input prefix against returned ViewportInfo",
+                        observed_layout == slate59::InputLayout::viewport_snapshot ? "viewport snapshot" : "screenshot");
+                }
+            }
+            return ret;
+        }
+        ue59_layout = observed_layout;
+    }
+
     bool a4_is_ue_5_5_variant = try_read_ue55_slate_draw_inputs(a4, renderer, ue55_inputs);
-    bool a4_has_ue_5_5_full_inputs = a4_is_ue_5_5_variant && try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full);
+    bool a4_has_ue_5_5_full_inputs = a4_is_ue_5_5_variant &&
+        try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full, ue59_layout);
     bool ue55_inputs_are_from_windows_array = false;
     void* ue55_draw_window_outputs_ptr = a2;
 
@@ -38705,9 +38752,13 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
         // Some UE5.5 builds return FSlateDrawWindowPassOutputs by hidden sret
         // pointer, so RCX is the output struct and RDX is the renderer.
         a4_is_ue_5_5_variant = true;
-        a4_has_ue_5_5_full_inputs = try_read_ue55_slate_draw_inputs_full(a4, a2, ue55_inputs_full);
+        a4_has_ue_5_5_full_inputs = try_read_ue55_slate_draw_inputs_full(a4, a2, ue55_inputs_full, ue59_layout);
         ue55_draw_window_outputs_ptr = renderer;
         SPDLOG_INFO_ONCE("[SlateRHIRenderer::DrawWindow_RenderThread] Using UE 5.5 sret FSlateDrawWindowPassInputs layout");
+    }
+
+    if (ue59_layout != slate59::InputLayout::unobserved && !a4_has_ue_5_5_full_inputs) {
+        return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
     }
 
     const bool use_ue55_draw_windows_array_layout =
@@ -38728,7 +38779,8 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
 
     if (a4_is_ue_5_5_variant) {
         SPDLOG_INFO_ONCE("[SlateRHIRenderer::DrawWindow_RenderThread] Using UE 5.5 FSlateDrawWindowPassInputs layout");
-        viewport_info = ue55_inputs.viewport_info;
+        viewport_info = a4_has_ue_5_5_full_inputs && ue59_layout != slate59::InputLayout::unobserved
+            ? ue55_inputs_full.viewport_info : ue55_inputs.viewport_info;
     }
 
     if (subnautica2_beta_dx12_runtime() &&
