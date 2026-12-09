@@ -63,13 +63,18 @@ if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
 }
 
 $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
-if ($manifest.schemaVersion -notin @(1, 2)) { throw 'Unsupported UE6 snapshot manifest schema' }
+if ($manifest.schemaVersion -notin @(1, 2, 3)) { throw 'Unsupported UE6 snapshot manifest schema' }
 $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($entry in $manifest.files) {
     if ([IO.Path]::IsPathRooted($entry.path) -or $entry.path -notmatch '^Engine/' -or
         $entry.path -match '(^|[/\\])\.\.([/\\]|$)' -or $entry.path -match ':' -or
         -not $paths.Add($entry.path)) { throw "Unsafe or duplicate snapshot path: $($entry.path)" }
-    if ($entry.targetSha256 -notmatch '^[0-9a-fA-F]{64}$' -or
+    $targetAbsent = $manifest.schemaVersion -eq 3 -and $null -eq $entry.targetSha256
+    $baselineUnrecorded = $manifest.schemaVersion -eq 3 -and $entry.baselineCoverage -eq 'unrecorded'
+    if (-not $entry.PSObject.Properties['targetSha256'] -or -not $entry.PSObject.Properties['baselineSha256'] -or
+        ($targetAbsent -and $null -eq $entry.baselineSha256) -or
+        (-not $targetAbsent -and $entry.targetSha256 -notmatch '^[0-9a-fA-F]{64}$') -or
+        ($baselineUnrecorded -and $null -ne $entry.baselineSha256) -or
         ($null -ne $entry.baselineSha256 -and $entry.baselineSha256 -notmatch '^[0-9a-fA-F]{64}$') -or
         ($manifest.schemaVersion -eq 1 -and $null -eq $entry.baselineSha256)) { throw "Invalid hash for $($entry.path)" }
 }
@@ -94,7 +99,9 @@ foreach ($entry in $manifest.files) {
     $targetPath = Join-Path $targetRoot $relativePath
     $targetStatus = 'match'
 
-    if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+    if ($manifest.schemaVersion -eq 3 -and $null -eq $entry.targetSha256) {
+        $targetStatus = if (Test-Path -LiteralPath $targetPath) { 'unexpected' } else { 'reviewed-absent' }
+    } elseif (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
         $targetStatus = 'missing'
     } else {
         $targetHash = Get-SnapshotHash $targetPath
@@ -106,7 +113,9 @@ foreach ($entry in $manifest.files) {
     $baselineStatus = 'not-checked'
     if ($baselineRoot) {
         $baselinePath = Join-Path $baselineRoot $relativePath
-        if ($null -eq $entry.baselineSha256) {
+        if ($manifest.schemaVersion -eq 3 -and $entry.baselineCoverage -eq 'unrecorded') {
+            $baselineStatus = 'not-recorded'
+        } elseif ($null -eq $entry.baselineSha256) {
             $baselineStatus = if (Test-Path -LiteralPath $baselinePath) { 'unexpected' } else { 'reviewed-absent' }
         } elseif (-not (Test-Path -LiteralPath $baselinePath -PathType Leaf)) {
             $baselineStatus = 'missing'
@@ -128,7 +137,7 @@ foreach ($entry in $manifest.files) {
         [pscustomobject]@{ Label = 'target'; Status = $targetStatus },
         [pscustomobject]@{ Label = 'baseline'; Status = $baselineStatus }
     )) {
-        if ($snapshot.Status -in @('match', 'not-checked', 'reviewed-absent')) {
+        if ($snapshot.Status -in @('match', 'not-checked', 'not-recorded', 'reviewed-absent')) {
             continue
         }
 
@@ -155,6 +164,10 @@ if ($failures.Count -gt 0) {
 Write-Host "UE6 snapshot validation passed for $($manifest.target.name) ($($manifest.target.archiveCommit))."
 if ($baselineRoot) {
     Write-Host "Baseline validation passed for $($manifest.baseline.name) ($($manifest.baseline.archiveCommit))."
+    $unrecorded = @($results | Where-Object Baseline -eq 'not-recorded').Count
+    if ($unrecorded) {
+        Write-Host "$unrecorded target paths had no recorded baseline hash; only their target hashes were checked."
+    }
 }
 
 exit 0

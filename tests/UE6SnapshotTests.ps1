@@ -83,6 +83,27 @@ try {
     Write-Fixture (Join-Path $target 'Engine\Build\Build.version') '{"MajorVersion":6,"MinorVersion":1,"PatchVersion":0}'
     Check 'unreviewed version' 1
     Write-Fixture (Join-Path $target 'Engine\Build\Build.version') $version
+    $manifest.schemaVersion = 3
+    Write-Fixture (Join-Path $baseline 'Engine\retired-layout.h') 'old-layout'
+    $manifest.files += [pscustomobject]@{
+        severity = 'critical'; area = 'retired-header'; path = 'Engine/retired-layout.h'
+        targetSha256 = $null; baselineSha256 = Fixture-Hash (Join-Path $baseline 'Engine\retired-layout.h')
+    }
+    $newlyPinned = Join-Path $target 'Engine\target-only.h'
+    Write-Fixture $newlyPinned 'new pin'
+    Write-Fixture (Join-Path $baseline 'Engine\target-only.h') 'not part of earlier review'
+    $manifest.files += [pscustomobject]@{
+        severity = 'critical'; area = 'new-pin'; path = 'Engine/target-only.h'
+        targetSha256 = Fixture-Hash $newlyPinned; baselineSha256 = $null; baselineCoverage = 'unrecorded'
+    }
+    $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    Check 'retired header and target with no recorded baseline' 0
+    Write-Fixture (Join-Path $target 'Engine\retired-layout.h') 'unexpectedly returned'
+    Check 'a retired critical path may not silently reappear' 1
+    Remove-Item -LiteralPath (Join-Path $target 'Engine\retired-layout.h')
+    Write-Fixture $newlyPinned 'changed-target-pin'
+    Check 'target-only critical hashes are still enforced' 1
+    Write-Fixture $newlyPinned 'new pin'
     $manifest.files[-1].path = '../outside.h'
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
     Check 'path traversal is rejected before reading' 1

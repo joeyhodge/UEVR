@@ -24,6 +24,29 @@ static_assert(offsetof(FamilyModel<1>, target) == sdk::ue6::family_render_target
 static_assert(offsetof(FamilyModel<1>, scene) == 0x60 && offsetof(FamilyModel<2>, scene) == 0x60 &&
     offsetof(FamilyModel<3>, scene) == 0x68);
 
+template<size_t Words, size_t Flags> struct DecemberFamilyModel {
+    FamilyModel<Words> prefix;
+    struct {
+        std::array<uint32_t, 4> custom_bits;
+        uintptr_t spill;
+        int32_t num_bits, max_bits;
+        uint16_t initialized_bytes;
+        uint8_t init_mode;
+        std::array<uint8_t, Flags> modular;
+    } engine_show_flags;
+    double real_seconds, world_seconds;
+    float delta_real, delta_world;
+    uint32_t frame;
+};
+using Family256Name8 = DecemberFamilyModel<2, 256>;
+using Family256Name12 = DecemberFamilyModel<3, 256>;
+using Family512Name8 = DecemberFamilyModel<2, 512>;
+using Family512Name12 = DecemberFamilyModel<3, 512>;
+static_assert(offsetof(Family256Name8, frame) == sdk::ue6::december_frame_offsets[0] &&
+    offsetof(Family256Name12, frame) == sdk::ue6::december_frame_offsets[1] &&
+    offsetof(Family512Name8, frame) == sdk::ue6::december_frame_offsets[2] &&
+    offsetof(Family512Name12, frame) == sdk::ue6::december_frame_offsets[3]);
+
 template<class Expect>
 void run(Expect&& expect) {
     expect(sdk::ue6::never_replay_viewstate_postinit(6) && !sdk::ue6::never_replay_viewstate_postinit(5),
@@ -46,6 +69,15 @@ void run(Expect&& expect) {
         !sdk::ue6::extension_mapping(true, 21, 4, 8, 0xd0) &&
         !sdk::ue6::extension_mapping(false, 22, 4, 8, 0xd0) &&
         !sdk::ue6::extension_mapping(true, 22, 4, 8, 0x100), "mixed, UE5.9 and out-of-prefix mappings rejected");
+    for (const auto offset : sdk::ue6::december_frame_offsets) {
+        expect(sdk::ue6::extension_mapping(true, 25, 4, 8, offset) &&
+            !sdk::ue6::extension_mapping(true, 25, 4, 11, offset) &&
+            !sdk::ue6::extension_mapping(true, 22, 4, 8, offset),
+            "December adds slots after the render-family callback and does not widen prior profiles");
+    }
+    expect(!sdk::ue6::extension_mapping(true, 25, 4, 8, 0xd0) &&
+        !sdk::ue6::extension_mapping(true, 25, 4, 8, 0x1ac),
+        "old and unreviewed frame offsets cannot qualify the December topology");
 
     uevr::ue60::SlateInputPrefix input{};
     input.renderer = input.window_element_list = input.window = input.viewport_info = reinterpret_cast<void*>(0x10000);
@@ -95,9 +127,51 @@ void run(Expect&& expect) {
     int reads{};
     const auto changing = [&](uintptr_t address, void* out, size_t size) {
         if (!read(address, out, size)) { return false; }
-        if (address == base && ++reads == 2) { static_cast<uint8_t*>(out)[0xd0] ^= 1; }
+        if (address == base + 0xd0 && ++reads == 2) { static_cast<uint8_t*>(out)[0] ^= 1; }
         return true;
     };
     expect(!uevr::ue60::valid_family(base, 0xd0, changing, polymorphic), "racing frame snapshots are discarded");
+    put(base + 0x1a8, uint32_t{81});
+    put(base + 0x1b0, uint32_t{81});
+    using sdk::ue6::ExtensionLayout;
+    const auto dec = uevr::ue60::read_family(base, 0x1a8, ExtensionLayout::december, read, polymorphic);
+    expect(dec && dec->frame == 81 && dec->target == base + 0x400 && dec->scene == base + 0x500 &&
+        !uevr::ue60::read_family(base, 0x1b0, ExtensionLayout::december, read, polymorphic),
+        "moved frame field must agree with the family name width implied by the observed scene");
+
+    const auto verify_progress = [](bool ambiguous, bool separate_targets, bool advancing) {
+        uevr::ue60::DecemberFrameProof proof;
+        std::optional<uint32_t> verified;
+        for (uint32_t i = 0; i < 8; ++i) {
+            for (const bool begin : {true, false}) {
+                verified = proof.observe(begin, [&](uint32_t offset) -> std::optional<uevr::ue60::FamilyEvidence> {
+                    if (offset != 0x1a8 && !(ambiguous && offset == 0x2a8)) { return {}; }
+                    return uevr::ue60::FamilyEvidence{30u + (advancing ? i : 0u),
+                        begin || !separate_targets ? uintptr_t{0x10000} : uintptr_t{0x20000}, uintptr_t{0x30000}};
+                });
+            }
+        }
+        return verified;
+    };
+    expect(verify_progress(false, false, true) == 0x1a8 && !verify_progress(true, false, true) &&
+        !verify_progress(false, true, true) && !verify_progress(false, false, false),
+        "December requires one progressing frame field belonging to the same scene and target on both threads");
+
+    constexpr auto stack_low = base + 0x800;
+    constexpr auto stack_high = base + 0x1000;
+    constexpr auto viewport = base + 0x400;
+    constexpr auto canvas = base + 0x900;
+    constexpr auto wrapped = base + 0xa00;
+    const auto is_viewport = [=](uintptr_t p) { return p == viewport; };
+    put(wrapped, sdk::ue6::DrawArguments{viewport, canvas});
+    const auto old_draw = sdk::ue6::decode_draw(viewport, canvas, stack_low, stack_high, read, is_viewport);
+    const auto new_draw = sdk::ue6::decode_draw(wrapped, UINTPTR_MAX, stack_low, stack_high, read, is_viewport);
+    expect(old_draw && new_draw && old_draw->viewport == new_draw->viewport && old_draw->canvas == new_draw->canvas,
+        "UE6 DrawContext normalizes viewport and canvas without requiring R8 or changing the original call");
+    put(wrapped, sdk::ue6::DrawArguments{viewport, wrapped + 8});
+    expect(!sdk::ue6::decode_draw(wrapped, canvas, stack_low, stack_high, read, is_viewport) &&
+        !sdk::ue6::decode_draw(wrapped, canvas, stack_low, wrapped + 8, read, is_viewport) &&
+        !sdk::ue6::decode_draw(viewport, base + 0x500, stack_low, stack_high, read, is_viewport),
+        "overlapping, truncated and out-of-stack Draw inputs are not passed to viewport hooks");
 }
 } // namespace ue6_november_tests
