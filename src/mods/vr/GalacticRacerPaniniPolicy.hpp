@@ -148,7 +148,14 @@ inline constexpr std::array<CodeWitness, 4> component_witnesses_386500{{
     {0x2f242a, 168, 0x722a63f1a33b294cull},
     {0x2f24d2, 272, 0xc368d6423e0f9476ull},
 }};
-inline constexpr std::array component_variants{component_witnesses, component_witnesses_386500};
+inline constexpr std::array<CodeWitness, 4> component_witnesses_399168{{
+    {0x30e64a, 854, 0x0921c6ec074c06ebull},
+    {0x30e9a0, 272, 0xbac35f12c9fc1780ull},
+    {0x30eab0, 168, 0x479b66efcb014860ull},
+    {0x30eb58, 272, 0xf22687b7ef8e935full},
+}};
+inline constexpr std::array component_variants{
+    component_witnesses, component_witnesses_386500, component_witnesses_399168};
 
 template<class Read, class Size> std::optional<uint32_t> component_tick_rva(Read&& read, Size&& size) {
     std::array<uint8_t, 854> bytes{};

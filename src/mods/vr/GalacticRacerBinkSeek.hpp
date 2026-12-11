@@ -14,9 +14,10 @@ inline constexpr const char* process_signature = "40 55 41 57 48 83 EC 38 8B EA 
 struct SeekFunctions { uintptr_t seek{}, tick{}, process{}; };
 
 inline bool process_code_matches(const sdk::discovery::Memory& m, uintptr_t address) {
-    return swgr::code_matches(m, address, process_code, process_mask) ||
-        swgr::code_matches(m, address, process_code_382801, process_mask) ||
-        swgr::code_matches(m, address, process_code_386500, process_mask);
+    for (const auto* code : process_code_variants) {
+        if (swgr::code_matches(m, address, *code, process_mask)) { return true; }
+    }
+    return false;
 }
 
 template<class Size> inline bool seek_contract(const sdk::discovery::Memory& m,
