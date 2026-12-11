@@ -376,4 +376,19 @@ inline constexpr auto process_code_386500 = [] {
     return code;
 }();
 
+// Auto-399168 relocates the same five SDK operands without changing the decoder.
+inline constexpr auto process_code_399168 = [] {
+    auto code = process_code;
+    constexpr std::array<std::pair<size_t, uint32_t>, 5> operands{{
+        {0x9e,0x0aa4ce38}, {0xb5,0x0aaf9c20}, {0xd6,0x0aaf9c20},
+        {0x311,0x0aa4ce20}, {0x7b3,0x0aa4ce40}}};
+    for (const auto& [offset, value] : operands) {
+        for (size_t i = 0; i < sizeof(value); ++i) { code[offset + i] = static_cast<uint8_t>(value >> (8 * i)); }
+    }
+    return code;
+}();
+
+inline constexpr std::array process_code_variants{
+    &process_code, &process_code_382801, &process_code_386500, &process_code_399168};
+
 }
