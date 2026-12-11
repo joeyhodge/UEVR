@@ -405,6 +405,21 @@ add_test(NAME galactic-racer-letterboxing-tests COMMAND galactic-racer-letterbox
 set_tests_properties(galactic-racer-letterboxing-tests PROPERTIES TIMEOUT 30)
 """
 
+[target.slate-rdg-pose-handoff-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/SlateRDGPoseHandoffTests.cpp"]
+include-directories = [
+    "src/",
+    "dependencies/submodules/UESDK/src",
+]
+compile-features = ["cxx_std_23"]
+link-libraries = ["bddisasm"]
+cmake-after = """
+add_test(NAME slate-rdg-pose-handoff-tests COMMAND slate-rdg-pose-handoff-tests)
+set_tests_properties(slate-rdg-pose-handoff-tests PROPERTIES TIMEOUT 30)
+"""
+
 [target.vr-plugin-nullifier]
 type = "shared"
 sources = ["vr-plugin-nullifier/**.cpp", "vr-plugin-nullifier/**.c"]

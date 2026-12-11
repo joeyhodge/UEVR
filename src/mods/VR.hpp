@@ -665,6 +665,11 @@ public:
         return m_sceneview_compatibility_mode->value();
     }
 
+    // UE 5.6+ Slate path: hand the frame's poses over on a queued RHI command (SlateRDGPoseHandoff.hpp). Off: direct.
+    bool is_slate_rdg_pose_handoff_enabled() const {
+        return m_slate_rdg_pose_handoff->value();
+    }
+
     bool is_native_stereo_fix_enabled() const {
         if (uevr::nascar::is_target()) {
             return is_nascar_native_stereo_fix_requested() && m_fake_stereo_hook && m_fake_stereo_hook->is_nascar_native_ready();
@@ -1619,6 +1624,7 @@ private:
     const ModInt32::Ptr m_splitscreen_view_index{ ModInt32::create(generate_name("SplitscreenViewIndex"), 0, true) };
 
     const ModToggle::Ptr m_sceneview_compatibility_mode{ ModToggle::create(generate_name("Compatibility_SceneView"), false, true) };
+    const ModToggle::Ptr m_slate_rdg_pose_handoff{ ModToggle::create(generate_name("Compatibility_SlateRDGPoseHandoff"), false, true) };
 
     const ModToggle::Ptr m_compatibility_skip_pip{ ModToggle::create(generate_name("Compatibility_SkipPostInitProperties"), false, true) };
     const ModToggle::Ptr m_compatibility_skip_uobjectarray_init{ ModToggle::create(generate_name("Compatibility_SkipUObjectArrayInit"), false, true) };
@@ -1966,6 +1972,7 @@ public:
             *m_compatibility_dune_true_stereo,
             *m_compatibility_dune_native_dual_view_probe,
             *m_sceneview_compatibility_mode,
+            *m_slate_rdg_pose_handoff,
             *m_keybind_recenter,
             *m_keybind_recenter_horizon,
             *m_keybind_set_standing_origin,

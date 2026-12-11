@@ -9619,6 +9619,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 ImGui::TextWrapped("Windrose only: forces 2D for specific fullscreen meta menus only. NPC, cutscene, and Adventure transitions clear stale 2D state so flicker should not persist after interaction.");
             }
             m_sceneview_compatibility_mode->draw("SceneView Compatibility Mode");
+            m_slate_rdg_pose_handoff->draw("Slate RDG Pose Handoff (UE 5.6.1)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Verified UE 5.6.1 builds: hand each frame's poses over on a queued RHI command\n"
+                                  "instead of directly from the render thread. Other builds are unaffected. Takes effect on restart.");
+            }
             m_extreme_compat_mode->draw("Extreme Compatibility Mode");
 
             // changes to any of these options should trigger a regeneration of the eye projection matrices
