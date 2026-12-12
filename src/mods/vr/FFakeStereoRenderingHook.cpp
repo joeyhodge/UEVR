@@ -10019,9 +10019,8 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
         return false;
     }
 
-    if (!is_readable_process_range(address, sizeof(*command)) ||
-        !is_writable_process_range(address, sizeof(void*)))
-    {
+    // The whole command must fit in one region, so writable also proves readable.
+    if (!is_writable_process_range(address, sizeof(*command))) {
         reason = "unreadable or non-writable command";
         return false;
     }
