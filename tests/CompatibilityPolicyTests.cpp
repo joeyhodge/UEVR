@@ -36,6 +36,7 @@
 #include "ProSpiPlayerVisibilityTests.hpp"
 #include "ProSpiPlayerCutTests.hpp"
 #include "ValidationThresholdTests.hpp"
+#include "VtableExecutableValidationTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "ProSpiSlateValidationTests.hpp"
 #include "ProSpiFreshObservationTests.hpp"
@@ -2649,6 +2650,7 @@ int main(int argc, char** argv) {
     ue426_renderer_tests::run(expect);
     ue521_view_extension_tests::run(expect);
     validation_threshold_tests::run(expect);
+    vtable_executable_validation_tests::run(expect);
     scene_state_validation_tests::run(expect);
     scene_state_windows_tests::run(expect);
     prospi_slate_validation_tests::run(expect);
