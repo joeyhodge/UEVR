@@ -192,9 +192,9 @@ constexpr bool swap_face_actions(bool frame, bool swapped) {
     return !frame && swapped;
 }
 
-constexpr bool shoulder_pressed(bool frame, bool grip_pressed, DigitalInput bumper) {
+constexpr bool shoulder_pressed(bool frame, bool grip_pressed, DigitalInput bumper, bool frame_grips_as_bumpers) {
     // A custom/unavailable native bumper binding retains the historical grip fallback.
-    return frame && bumper.active ? bumper.pressed : grip_pressed;
+    return frame && bumper.active ? (bumper.pressed || (frame_grips_as_bumpers && grip_pressed)) : grip_pressed;
 }
 
 inline uint8_t trigger_value(bool frame, bool digital_pressed, AnalogInput analog) {
