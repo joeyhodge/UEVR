@@ -823,6 +823,42 @@ void test_borderlands4_slate_inputs() {
         "a failed or incomplete early draw must not poison a later complete input");
 }
 
+void test_ghost_bootstrap_projection_readiness() {
+    using namespace uevr::vr_compatibility;
+    bool bootstrap_enabled = false;
+    bool using_afr = true;
+    bool ready = false;
+    unsigned reads = 0;
+    const auto eligible = [&] {
+        return bootstrap_enabled && should_enable_ghosting_remap(true, using_afr, false, false, false);
+    };
+    const auto read_ready = [&] { ++reads; return ready; };
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 0,
+        "disabled Ghost bootstrap must not read projection readiness");
+
+    bootstrap_enabled = true;
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 1,
+        "enabled Ghost bootstrap must still wait for a ready scene");
+    ready = true;
+    expect(ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 2,
+        "enabled Ghost bootstrap must still honor the locked readiness result");
+
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, [&] {
+        ++reads;
+        using_afr = false;
+        return true;
+    }) && reads == 3, "switching out of AFR during the readiness read must block Ghost bootstrap");
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 3,
+        "ineligible rendering modes must not read Ghost bootstrap readiness");
+
+    using_afr = true;
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, [&] {
+        ++reads;
+        bootstrap_enabled = false;
+        return true;
+    }) && reads == 4, "turning Bootstrap off during the readiness read must cancel use of that result");
+}
+
 void test_stalker2_lazy_ghost_bootstrap() {
     using namespace uevr::vr_compatibility;
     const auto supported = [](std::wstring_view path, std::wstring_view version,
@@ -2797,6 +2833,7 @@ int main(int argc, char** argv) {
     test_glory_to_the_heroes_dedicated_ui_gate();
     test_borderlands4_dedicated_ui_gate();
     test_borderlands4_slate_inputs();
+    test_ghost_bootstrap_projection_readiness();
     test_stalker2_lazy_ghost_bootstrap();
     test_ue58_render_pose_fallback();
     test_bodycam_owned_texture_layout();
