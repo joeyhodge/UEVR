@@ -22,6 +22,8 @@
 #include "SupportHealthTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "SceneStateWindowsTests.hpp"
+#include "ValidationThresholdTests.hpp"
+#include "VtableExecutableValidationTests.hpp"
 #include "utility/PostInitValidation.hpp"
 #include "utility/PostInitCodeMemory.hpp"
 // Some backend translation units still include Windows headers without NOMINMAX.
@@ -642,6 +644,8 @@ int main() {
     support_health_tests::run(expect);
     scene_state_validation_tests::run(expect);
     scene_state_windows_tests::run(expect);
+    validation_threshold_tests::run(expect);
+    vtable_executable_validation_tests::run(expect);
     test_scene_capture_lifecycle();
     test_source_post_init_validation();
     test_opaque_states();

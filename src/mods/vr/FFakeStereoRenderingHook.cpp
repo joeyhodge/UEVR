@@ -61,6 +61,7 @@
 #include "utility/HookDiagnostics.hpp"
 #include "utility/VirtualSlotValidation.hpp"
 #include "utility/SceneStateValidation.hpp"
+#include "utility/VtableExecutableValidation.hpp"
 #include "UE521ViewExtensionCode.hpp"
 #include <sdk/KtjLStereoBootstrap.hpp>
 #include <sdk/KingdomHearts3Runtime.hpp>
@@ -12045,23 +12046,13 @@ std::optional<uintptr_t> resolve_pokemon_emerald_begin_rendering_viewfamilies() 
 }
 
 bool looks_like_virtual_function_table(uintptr_t table) {
-    if (!is_readable_process_range(table, sizeof(uintptr_t) * 12)) {
+    std::array<uintptr_t, 12> entries{};
+    if (!is_readable_process_range(table, sizeof(entries))) {
         return false;
     }
 
-    auto executable_entries = 0;
-
-    for (auto i = 0; i < 12; ++i) {
-        const auto fn = ((uintptr_t*)table)[i];
-
-        if (fn == 0 || !is_executable_process_range(fn, 1)) {
-            continue;
-        }
-
-        ++executable_entries;
-    }
-
-    return executable_entries >= 6;
+    std::memcpy(entries.data(), reinterpret_cast<const void*>(table), sizeof(entries));
+    return utility::validation::has_executable_vtable_entries(entries);
 }
 
 template <typename T>
@@ -12187,7 +12178,7 @@ struct GhostingFixOwnerCandidate {
 };
 
 bool ghosting_is_valid_scene_state(sdk::FSceneViewStateInterface* state) {
-    if (state == nullptr || !is_readable_process_range((uintptr_t)state, sizeof(uintptr_t))) {
+    if (state == nullptr) {
         return false;
     }
 
