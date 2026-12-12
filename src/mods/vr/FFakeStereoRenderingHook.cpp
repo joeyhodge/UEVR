@@ -59,9 +59,9 @@
 #include "GearsEDayAllocation.hpp"
 #include "GearsEDayNativeFix.hpp"
 #include "utility/HookDiagnostics.hpp"
-#include "utility/ValidationThreshold.hpp"
 #include "utility/VirtualSlotValidation.hpp"
 #include "utility/SceneStateValidation.hpp"
+#include "utility/VtableExecutableValidation.hpp"
 #include "ProSpiSlateValidation.hpp"
 #include "UE521ViewExtensionCode.hpp"
 #include <sdk/KtjLStereoBootstrap.hpp>
@@ -12218,26 +12218,13 @@ std::optional<uintptr_t> resolve_pokemon_emerald_begin_rendering_viewfamilies() 
 }
 
 bool looks_like_virtual_function_table(uintptr_t table) {
-    if (!is_readable_process_range(table, sizeof(uintptr_t) * 12)) {
+    std::array<uintptr_t, 12> entries{};
+    if (!is_readable_process_range(table, sizeof(entries))) {
         return false;
     }
 
-    auto regions = utility::validation::executable_regions<12>([](uintptr_t address)
-        -> std::optional<utility::validation::ExecutableRegion> {
-        MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info) ||
-            info.State != MEM_COMMIT) { return std::nullopt; }
-        const auto protection = info.Protect & 0xff;
-        const auto executable = !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
-            (protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
-             protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
-        return utility::validation::ExecutableRegion{
-            reinterpret_cast<uintptr_t>(info.BaseAddress), info.RegionSize, executable};
-    });
-    return utility::validation::at_least<12, 6>([table, &regions](size_t i) {
-        const auto fn = ((uintptr_t*)table)[i];
-        return fn != 0 && regions.check(fn, 1);
-    });
+    std::memcpy(entries.data(), reinterpret_cast<const void*>(table), sizeof(entries));
+    return utility::validation::has_executable_vtable_entries(entries);
 }
 
 template <typename T>
