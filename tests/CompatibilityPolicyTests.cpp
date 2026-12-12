@@ -36,7 +36,6 @@
 #include "ProSpiPlayerVisibilityTests.hpp"
 #include "ProSpiPlayerCutTests.hpp"
 #include "ValidationThresholdTests.hpp"
-#include "VtableExecutableValidationTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "ProSpiSlateValidationTests.hpp"
 #include "ProSpiFreshObservationTests.hpp"
@@ -2640,6 +2639,7 @@ void test_ktjl_hook_contracts() {
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
 #include "SceneStateWindowsTests.hpp"
+#include "VtableExecutableValidationTests.hpp"
 
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
