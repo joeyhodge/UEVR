@@ -25548,18 +25548,18 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
             }
         }
 
-        const bool has_valid_pair =
+        // This proof is only for bootstrap scheduling, not the remap above.
+        const bool bootstrap_pair_satisfied =
+            bootstrap_enabled &&
+            ghosting_pair.orientation_confirmed &&
+            ghosting_pair.eye_state[0] != nullptr &&
+            ghosting_pair.eye_state[1] != nullptr &&
+            ghosting_pair.eye_state[0] != ghosting_pair.eye_state[1] &&
             is_valid_scene_state(ghosting_pair.eye_state[0]) &&
             is_valid_scene_state(ghosting_pair.eye_state[1]) &&
-            ghosting_pair.eye_state[0] != ghosting_pair.eye_state[1] &&
-            ghosting_pair.orientation_confirmed;
-        const bool medium_needs_owner_bootstrap =
-            medium_is_current_game() &&
-            has_valid_pair &&
-            ghosting_state != GhostingFixState::NaturallySeparated &&
-            !ghosting_pair.owner.verified;
-        const bool bootstrap_pair_satisfied =
-            has_valid_pair && !medium_needs_owner_bootstrap;
+            !(medium_is_current_game() &&
+                ghosting_state != GhostingFixState::NaturallySeparated &&
+                !ghosting_pair.owner.verified);
 
         if (!bootstrap_enabled) {
             // Toggling Bootstrap off is the explicit safe reset. If it is
