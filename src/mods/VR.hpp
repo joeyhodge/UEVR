@@ -1235,7 +1235,7 @@ private:
     uevr::steam_frame::DigitalInput read_digital_input(vr::VRActionHandle_t action, vr::VRInputValueHandle_t source) const;
     uevr::steam_frame::AnalogInput read_trigger_axis(vr::VRInputValueHandle_t source) const;
     bool is_native_frame_source(vr::VRInputValueHandle_t source) const;
-    bool is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source) const;
+    bool is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source, bool frame_grips_as_bumpers) const;
     uint8_t gamepad_trigger_value(vr::VRInputValueHandle_t source, uint8_t existing) const;
     void apply_frame_gamepad_input(XINPUT_GAMEPAD& gamepad) const;
     bool is_gamepad_face_action_active(vr::VRActionHandle_t normal, vr::VRActionHandle_t swapped) const;
@@ -1684,6 +1684,7 @@ private:
     const ModSlider::Ptr m_aim_speed{ ModSlider::create(generate_name("AimSpeed"), 0.01f, 25.0f, 15.0f) };
     const ModToggle::Ptr m_dpad_shifting{ ModToggle::create(generate_name("DPadShifting"), true) };
     const ModCombo::Ptr m_dpad_shifting_method{ ModCombo::create(generate_name("DPadShiftingMethod"), s_dpad_method_names, DPadMethod::RIGHT_TOUCH) };
+    ModAtomicToggle m_steam_frame_grips_as_bumpers{generate_name("SteamFrameGripsAsBumpers"), false};
     
     struct DPadGestureState {
         std::recursive_mutex mtx{};
@@ -2227,6 +2228,7 @@ public:
             *m_aim_interp,
             *m_dpad_shifting,
             *m_dpad_shifting_method,
+            m_steam_frame_grips_as_bumpers,
             *m_motion_controls_inactivity_timer,
             *m_joystick_deadzone,
             *m_camera_forward_offset,

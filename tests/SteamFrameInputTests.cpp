@@ -67,12 +67,20 @@ void policies() {
         for (bool grip : {false, true}) {
             for (bool active : {false, true}) {
                 for (bool bumper : {false, true}) {
-                    expect(sf::shoulder_pressed(frame, grip, {active, bumper}) == (frame && active ? bumper : grip),
-                        "native bumper is independent of grip; unavailable/custom/legacy bindings preserve grip fallback");
+                    const auto legacy = frame && active ? bumper : grip;
+                    expect(sf::shoulder_pressed(frame, grip, {active, bumper}, false) == legacy,
+                        "default-off preserves all existing shoulder mappings");
+                    expect(sf::shoulder_pressed(frame, grip, {active, bumper}, true) == (legacy || (frame && grip)),
+                        "opt-in adds the Frame grip without suppressing native bumpers or changing legacy input");
                 }
             }
         }
     }
+    expect(sf::shoulder_pressed(true, true, {true, true}, true) &&
+        sf::shoulder_pressed(true, false, {true, true}, true) &&
+        sf::shoulder_pressed(true, true, {true, false}, true) &&
+        !sf::shoulder_pressed(true, false, {true, false}, true),
+        "releasing either control keeps LB/RB down only while the other control is held");
     expect(sf::swap_face_actions(false, true) && !sf::swap_face_actions(false, false) &&
         !sf::swap_face_actions(true, true) && !sf::swap_face_actions(true, false),
         "native ABXY labels remain stable while mixed/legacy controllers retain their swap behavior");
