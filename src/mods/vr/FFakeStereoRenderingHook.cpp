@@ -9818,6 +9818,112 @@ bool is_executable_process_range(uintptr_t address, size_t size) {
            protect == PAGE_EXECUTE_WRITECOPY;
 }
 
+// Small per-thread cache for pointer checks that run every frame.
+// VirtualQuery is a kernel call whose cost grows with the region it reports (a module's
+// code section or a large heap region), and some checks run it several times per eye per
+// frame. Call sites remember what already passed: readable memory regions, and vtables
+// that passed a structural test (vtables live in a loaded module's image). Fixed size,
+// no locks, no allocation; when full, the oldest entry is replaced.
+template <typename T, size_t N>
+class PassedCheckCache {
+public:
+    template <typename Pred>
+    std::optional<T> find(Pred&& pred) const {
+        for (size_t i = 0; i < m_count; ++i) {
+            if (pred(m_items[i])) {
+                return m_items[i];
+            }
+        }
+
+        return std::nullopt;
+    }
+
+    bool contains(const T& value) const {
+        return find([&](const T& item) { return item == value; }).has_value();
+    }
+
+    void add(const T& value) {
+        if (m_count < N) {
+            m_items[m_count++] = value;
+            return;
+        }
+
+        m_items[m_next] = value;
+        m_next = (m_next + 1) % N;
+    }
+
+private:
+    std::array<T, N> m_items{};
+    size_t m_count{};
+    size_t m_next{};
+};
+
+struct ReadableRegion {
+    uintptr_t begin{};
+    uintptr_t end{};
+    bool writable{};
+
+    bool contains(uintptr_t address, size_t size) const {
+        return address >= begin && address < end && size <= end - address;
+    }
+};
+
+// The readable region (VirtualQuery base and size) holding [address, address + size),
+// remembered per thread so a later range inside it needs no VirtualQuery.
+// Accepts the same protections as is_readable_process_range / is_writable_process_range.
+std::optional<ReadableRegion> find_readable_region(uintptr_t address, size_t size) {
+    thread_local PassedCheckCache<ReadableRegion, 32> regions{};
+
+    if (address == 0 || size == 0 || address + size < address) {
+        return std::nullopt;
+    }
+
+    if (auto region = regions.find([&](const ReadableRegion& r) { return r.contains(address, size); })) {
+        return region;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery((void*)address, &mbi, sizeof(mbi)) == 0 ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+    {
+        return std::nullopt;
+    }
+
+    const auto protect = mbi.Protect & 0xff;
+    const auto writable = protect == PAGE_READWRITE ||
+                          protect == PAGE_WRITECOPY ||
+                          protect == PAGE_EXECUTE_READWRITE ||
+                          protect == PAGE_EXECUTE_WRITECOPY;
+    const auto readable = writable ||
+                          protect == PAGE_READONLY ||
+                          protect == PAGE_EXECUTE_READ;
+
+    const ReadableRegion region{
+        (uintptr_t)mbi.BaseAddress,
+        (uintptr_t)mbi.BaseAddress + mbi.RegionSize,
+        writable
+    };
+
+    if (!readable || !region.contains(address, size)) {
+        return std::nullopt;
+    }
+
+    regions.add(region);
+    return region;
+}
+
+// is_readable_process_range for per-frame checks: a range inside a region that was
+// readable before on this thread is trusted.
+bool is_readable_process_range_cached(uintptr_t address, size_t size) {
+    return find_readable_region(address, size).has_value();
+}
+
+// is_writable_process_range for per-frame checks, cached the same way.
+bool is_writable_process_range_cached(uintptr_t address, size_t size) {
+    const auto region = find_readable_region(address, size);
+    return region.has_value() && region->writable;
+}
+
 bool overlaps_current_thread_stack(uintptr_t address, size_t size) {
     if (address == 0 || size == 0 || address + size < address) {
         return false;
@@ -9846,14 +9952,24 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
         return false;
     }
 
-    if (!is_readable_process_range(address, sizeof(*command)) ||
-        !is_writable_process_range(address, sizeof(void*)))
+    // Runs for each command walked, every frame: the command's memory region and its
+    // vtable's tests are cached per thread (see PassedCheckCache).
+    if (!is_readable_process_range_cached(address, sizeof(*command)) ||
+        !is_writable_process_range_cached(address, sizeof(void*)))
     {
         reason = "unreadable or non-writable command";
         return false;
     }
 
+    // Vtables that passed the module-owned and executable-entry tests below.
+    thread_local PassedCheckCache<uintptr_t, 64> passed_vtables{};
+
     const auto vtable = *reinterpret_cast<uintptr_t*>(address);
+    if (passed_vtables.contains(vtable)) {
+        reason = nullptr;
+        return true;
+    }
+
     if (!is_readable_process_range(vtable, sizeof(uintptr_t)) ||
         !utility::get_module_within(reinterpret_cast<void*>(vtable)).has_value())
     {
@@ -9867,6 +9983,7 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
         return false;
     }
 
+    passed_vtables.add(vtable);
     reason = nullptr;
     return true;
 }
@@ -12074,6 +12191,19 @@ bool safe_read_value(uintptr_t address, T& out) {
     return true;
 }
 
+// safe_read_value for checks that run every frame: the range is tested against the
+// per-thread region cache (see is_readable_process_range_cached); the value itself is
+// read on every call.
+template <typename T>
+bool safe_read_value_cached(uintptr_t address, T& out) {
+    if (!is_readable_process_range_cached(address, sizeof(T))) {
+        return false;
+    }
+
+    memcpy(&out, (void*)address, sizeof(T));
+    return true;
+}
+
 struct GhostingRawArrayHeader {
     uintptr_t data{};
     int32_t count{};
@@ -12187,18 +12317,57 @@ struct GhostingFixOwnerCandidate {
 };
 
 bool ghosting_is_valid_scene_state(sdk::FSceneViewStateInterface* state) {
-    if (state == nullptr || !is_readable_process_range((uintptr_t)state, sizeof(uintptr_t))) {
+    // Runs per eye, every frame: the state's memory region and its vtable's tests are
+    // cached per thread (see PassedCheckCache); the vtable is read on every call.
+    thread_local PassedCheckCache<uintptr_t, 32> passed_vtables{};
+
+    if (state == nullptr || !is_readable_process_range_cached((uintptr_t)state, sizeof(uintptr_t))) {
         return false;
     }
 
-    uintptr_t vtable{};
+    const auto vtable = *reinterpret_cast<const uintptr_t*>(state);
+    if (vtable == 0) {
+        return false;
+    }
+
+    if (passed_vtables.contains(vtable)) {
+        return true;
+    }
+
     uintptr_t first_virtual{};
-    return safe_read_value((uintptr_t)state, vtable) &&
-        vtable != 0 &&
-        safe_read_value(vtable, first_virtual) &&
+    const auto valid = safe_read_value(vtable, first_virtual) &&
         first_virtual != 0 &&
         is_executable_process_range(first_virtual, 1) &&
         utility::get_module_within((void*)vtable).has_value();
+
+    if (valid) {
+        passed_vtables.add(vtable);
+    }
+
+    return valid;
+}
+
+// Type test for the eye-pair scene-state check in begin_render_viewfamily_real, which runs
+// every frame: the first virtual is executable and the vtable lies in a loaded module.
+// A (vtable, first virtual) pair that passed is remembered per thread (see PassedCheckCache);
+// the caller still reads the state's vtable and first virtual on every call, so a state
+// whose type changes is tested in full again.
+bool scene_state_type_is_valid_cached(uintptr_t table, uintptr_t first) {
+    thread_local PassedCheckCache<std::pair<uintptr_t, uintptr_t>, 32> passed_types{};
+
+    const std::pair<uintptr_t, uintptr_t> type{table, first};
+    if (passed_types.contains(type)) {
+        return true;
+    }
+
+    const auto valid = is_executable_process_range(first, 1) &&
+        utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
+
+    if (valid) {
+        passed_types.add(type);
+    }
+
+    return valid;
 }
 
 struct LegacyLocalPlayerViewStatesSnapshot {
@@ -26134,7 +26303,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         call_original();
     };
 
-    if (view_family_candidate == nullptr || !is_readable_process_range((uintptr_t)view_family_candidate, sizeof(void*))) {
+    if (view_family_candidate == nullptr || !is_readable_process_range_cached((uintptr_t)view_family_candidate, sizeof(void*))) {
         reject_candidate("unreadable argument");
         return;
     }
@@ -26151,7 +26320,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     FixedCapacityList<sdk::FSceneViewFamily*, max_sane_view_families> view_families{};
 
     if (uses_tarrayview) {
-        if (!is_readable_process_range((uintptr_t)view_family_candidate, sizeof(TArrayViewViewFamily))) {
+        if (!is_readable_process_range_cached((uintptr_t)view_family_candidate, sizeof(TArrayViewViewFamily))) {
             reject_candidate("unreadable TArrayView");
             return;
         }
@@ -26161,7 +26330,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
         if (view_family_array.data == nullptr || view_family_array.count == 0 ||
             view_family_array.count > max_sane_view_families ||
-            !is_readable_process_range(
+            !is_readable_process_range_cached(
                 (uintptr_t)view_family_array.data,
                 sizeof(sdk::FSceneViewFamily*) * view_family_array.count))
         {
@@ -26189,7 +26358,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
     if (strict_candidate_validation) {
         for (const auto family : view_families) {
-            if (family == nullptr || !is_readable_process_range((uintptr_t)family, sizeof(void*))) {
+            if (family == nullptr || !is_readable_process_range_cached((uintptr_t)family, sizeof(void*))) {
                 reject_candidate("unreadable view family");
                 return;
             }
@@ -26294,10 +26463,10 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             constexpr uint32_t max_sane_views = 16;
 
             if (views == nullptr ||
-                !is_readable_process_range((uintptr_t)views, sizeof(*views)) ||
+                !is_readable_process_range_cached((uintptr_t)views, sizeof(*views)) ||
                 views->count < 2 || views->count > max_sane_views ||
                 views->capacity < views->count || views->data == nullptr ||
-                !is_readable_process_range((uintptr_t)views->data, sizeof(void*) * views->count))
+                !is_readable_process_range_cached((uintptr_t)views->data, sizeof(void*) * views->count))
             {
                 return false;
             }
@@ -26480,11 +26649,11 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             auto views = family != nullptr ? family->get_views() : nullptr;
             constexpr uint32_t max_sane_views = 16;
             if (views == nullptr ||
-                !is_readable_process_range(reinterpret_cast<uintptr_t>(views), sizeof(*views)) ||
+                !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(views), sizeof(*views)) ||
                 views->count < 2 || views->count > max_sane_views ||
                 (views->count % 2) != 0 ||
                 views->capacity < views->count || views->data == nullptr ||
-                !is_readable_process_range(
+                !is_readable_process_range_cached(
                     reinterpret_cast<uintptr_t>(views->data),
                     sizeof(void*) * views->count))
             {
@@ -26707,10 +26876,10 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
             auto* const candidate_views = family->get_views();
             if (candidate_views == nullptr ||
-                !is_readable_process_range(reinterpret_cast<uintptr_t>(candidate_views), sizeof(*candidate_views)) ||
+                !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(candidate_views), sizeof(*candidate_views)) ||
                 candidate_views->count != 2 || candidate_views->capacity < 2 ||
                 candidate_views->data == nullptr ||
-                !is_readable_process_range(reinterpret_cast<uintptr_t>(candidate_views->data), sizeof(void*) * 2) ||
+                !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(candidate_views->data), sizeof(void*) * 2) ||
                 !sdk::FSceneViewFamily::validate_views(family, candidate_views, 2) ||
                 candidate_views->data[0] == nullptr || candidate_views->data[1] == nullptr ||
                 candidate_views->data[0] == candidate_views->data[1])
@@ -26728,12 +26897,12 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             {
                 std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
                 const auto& metadata = g_hook->m_sceneview_data.native_stereo_views;
+                // Runs per eye, every frame: the reads use the per-thread region cache and a
+                // type that passed is remembered per thread (see PassedCheckCache); each state
+                // and table slot is still read on every call.
                 auto scene_state_checks = utility::scene_state_validation::batch<2>(
-                    [](uintptr_t address, uintptr_t& value) { return safe_read_value(address, value); },
-                    [](uintptr_t table, uintptr_t first) {
-                        return is_executable_process_range(first, 1) &&
-                            utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
-                    });
+                    [](uintptr_t address, uintptr_t& value) { return safe_read_value_cached(address, value); },
+                    [](uintptr_t table, uintptr_t first) { return scene_state_type_is_valid_cached(table, first); });
                 for (uint32_t view_index = 0; view_index < 2; ++view_index) {
                     auto* const candidate_view = candidate_views->data[view_index];
                     const auto metadata_it = metadata.find(candidate_view);
@@ -26868,10 +27037,10 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
                 auto* const candidate_views = family->get_views();
                 if (candidate_views == nullptr ||
-                    !is_readable_process_range(reinterpret_cast<uintptr_t>(candidate_views), sizeof(*candidate_views)) ||
+                    !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(candidate_views), sizeof(*candidate_views)) ||
                     candidate_views->count != 1 || candidate_views->capacity < 1 ||
                     candidate_views->data == nullptr ||
-                    !is_readable_process_range(reinterpret_cast<uintptr_t>(candidate_views->data), sizeof(void*)) ||
+                    !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(candidate_views->data), sizeof(void*)) ||
                     !sdk::FSceneViewFamily::validate_views(family, candidate_views, 1) ||
                     candidate_views->data[0] == nullptr)
                 {
@@ -27063,7 +27232,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
     if (strict_candidate_validation)
     {
-        if (!is_readable_process_range((uintptr_t)views_ptr, sizeof(*views_ptr))) {
+        if (!is_readable_process_range_cached((uintptr_t)views_ptr, sizeof(*views_ptr))) {
             reject_candidate("unreadable Views array");
             return;
         }
@@ -27072,7 +27241,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         if (views_ptr->count == 0 || views_ptr->count > max_sane_views ||
             views_ptr->capacity < views_ptr->count ||
             views_ptr->data == nullptr ||
-            !is_readable_process_range((uintptr_t)views_ptr->data, sizeof(void*) * views_ptr->count))
+            !is_readable_process_range_cached((uintptr_t)views_ptr->data, sizeof(void*) * views_ptr->count))
         {
             reject_candidate("invalid Views data/count");
             return;
@@ -27245,7 +27414,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     const auto stalker_family_frame = [&]() -> std::optional<uint32_t> {
         const auto offset = SceneViewExtensionAnalyzer::frame_count_offset;
         if (!stalker_experiment || offset == 0 || offset >= 0x1000 ||
-            !is_readable_process_range(reinterpret_cast<uintptr_t>(view_family) + offset, sizeof(uint32_t))) { return std::nullopt; }
+            !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(view_family) + offset, sizeof(uint32_t))) { return std::nullopt; }
         uint32_t frame{};
         std::memcpy(&frame, reinterpret_cast<const uint8_t*>(view_family) + offset, sizeof(frame));
         return frame;
@@ -27306,9 +27475,9 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
         auto* const right_views = native_right_family->get_views();
         if (right_views == nullptr ||
-            !is_readable_process_range(reinterpret_cast<uintptr_t>(right_views), sizeof(*right_views)) ||
+            !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(right_views), sizeof(*right_views)) ||
             right_views->count != 1 || right_views->capacity < 1 || right_views->data == nullptr ||
-            !is_readable_process_range(reinterpret_cast<uintptr_t>(right_views->data), sizeof(void*)) ||
+            !is_readable_process_range_cached(reinterpret_cast<uintptr_t>(right_views->data), sizeof(void*)) ||
             right_views->data[0] != native_right_view ||
             !sdk::FSceneViewFamily::validate_views(native_right_family, right_views, 1) ||
             native_left_metadata.family != native_left_family ||
@@ -27867,7 +28036,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         auto* const right_views = right_family != nullptr ? right_family->get_views() : nullptr;
         if (right_family == nullptr || right_views == nullptr || right_views->data == nullptr ||
             right_views->count != prev_count || right_views->capacity < right_views->count ||
-            !is_readable_process_range(
+            !is_readable_process_range_cached(
                 reinterpret_cast<uintptr_t>(right_views->data),
                 sizeof(sdk::FSceneView*) * static_cast<size_t>(right_views->count)))
         {
@@ -33801,6 +33970,30 @@ bool looks_like_vtable_object(void* object) {
     return safe_read_value((uintptr_t)object, vtable) && looks_like_virtual_function_table(vtable);
 }
 
+// looks_like_vtable_object for checks that run every frame: the object's memory region
+// and its vtable's test are cached per thread (see PassedCheckCache); the vtable is read
+// on every call, so an object whose vtable changes is tested again.
+bool looks_like_vtable_object_cached(void* object) {
+    thread_local PassedCheckCache<uintptr_t, 16> passed_vtables{};
+
+    const auto address = reinterpret_cast<uintptr_t>(object);
+    if (!is_readable_process_range_cached(address, sizeof(uintptr_t))) {
+        return false;
+    }
+
+    const auto vtable = *reinterpret_cast<const uintptr_t*>(address);
+    if (passed_vtables.contains(vtable)) {
+        return true;
+    }
+
+    if (!looks_like_virtual_function_table(vtable)) {
+        return false;
+    }
+
+    passed_vtables.add(vtable);
+    return true;
+}
+
 bool borderlands4_slate_vtable_object(uintptr_t object) {
     uintptr_t table{};
     std::array<uintptr_t, 12> entries{};
@@ -39522,7 +39715,7 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
         rtm->get_ui_target() != nullptr;
 
     if (engine_texture != nullptr && !IsBadReadPtr(engine_texture, sizeof(void*))) {
-        const auto engine_texture_object_ok = looks_like_vtable_object(engine_texture);
+        const auto engine_texture_object_ok = looks_like_vtable_object_cached(engine_texture);
         engine_texture_native_ok =
             engine_texture_object_ok &&
             (!is_ue_5_6_dx12_backend() ||
