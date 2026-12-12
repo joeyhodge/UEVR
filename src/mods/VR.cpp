@@ -3646,8 +3646,9 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     state->Gamepad.bLeftTrigger = gamepad_trigger_value(left_joystick, state->Gamepad.bLeftTrigger);
     state->Gamepad.bRightTrigger = gamepad_trigger_value(right_joystick, state->Gamepad.bRightTrigger);
 
-    const auto is_right_shoulder_down = is_gamepad_shoulder_pressed(right_joystick);
-    const auto is_left_shoulder_down = is_gamepad_shoulder_pressed(left_joystick);
+    const auto frame_grips_as_bumpers = m_steam_frame_grips_as_bumpers.value();
+    const auto is_right_shoulder_down = is_gamepad_shoulder_pressed(right_joystick, frame_grips_as_bumpers);
+    const auto is_left_shoulder_down = is_gamepad_shoulder_pressed(left_joystick, frame_grips_as_bumpers);
 
     if (is_right_shoulder_down) {
         state->Gamepad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
@@ -5014,11 +5015,12 @@ void VR::update_imgui_state_from_vr_controller_fallback() {
     state.Gamepad.bLeftTrigger = gamepad_trigger_value(left_joystick, state.Gamepad.bLeftTrigger);
     state.Gamepad.bRightTrigger = gamepad_trigger_value(right_joystick, state.Gamepad.bRightTrigger);
 
-    if (is_gamepad_shoulder_pressed(left_joystick)) {
+    const auto frame_grips_as_bumpers = m_steam_frame_grips_as_bumpers.value();
+    if (is_gamepad_shoulder_pressed(left_joystick, frame_grips_as_bumpers)) {
         state.Gamepad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
     }
 
-    if (is_gamepad_shoulder_pressed(right_joystick)) {
+    if (is_gamepad_shoulder_pressed(right_joystick, frame_grips_as_bumpers)) {
         state.Gamepad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
     }
 
@@ -9030,6 +9032,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             ImGui::SameLine();
             m_swap_controllers->draw("Left-handed Controller Inputs");
             m_dpad_shifting_method->draw("DPad Shifting Method");
+            m_steam_frame_grips_as_bumpers.draw("Steam Frame Grips as Bumpers");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", "Adds Steam Frame grip clicks to LB/RB without replacing the physical bumpers. "
+                    "Follows Left-handed Controller Inputs.");
+            }
 
             ImGui::TreePop();
         }
@@ -10183,10 +10190,10 @@ bool VR::is_native_frame_source(vr::VRInputValueHandle_t source) const {
         ((frame_mask & 2u) != 0 && source == m_right_joystick);
 }
 
-bool VR::is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source) const {
+bool VR::is_gamepad_shoulder_pressed(vr::VRInputValueHandle_t source, bool frame_grips_as_bumpers) const {
     const bool frame = is_native_frame_source(source);
     return uevr::steam_frame::shoulder_pressed(frame, is_action_active(m_action_grip, source),
-        frame ? read_digital_input(m_action_bumper, source) : uevr::steam_frame::DigitalInput{});
+        frame ? read_digital_input(m_action_bumper, source) : uevr::steam_frame::DigitalInput{}, frame_grips_as_bumpers);
 }
 
 uint8_t VR::gamepad_trigger_value(vr::VRInputValueHandle_t source, uint8_t existing) const {
