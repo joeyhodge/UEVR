@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <Xinput.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <memory>
 
@@ -204,6 +205,51 @@ public:
     bool toggle() {
         return m_value = !m_value;
     }
+};
+
+// For options read by input callbacks while the UI or profile changes them.
+class ModAtomicToggle final : public IModValue {
+public:
+    ModAtomicToggle(std::string_view name, bool default_value)
+        : m_name{name}, m_default_value{default_value}, m_value{default_value} {}
+
+    bool value() const { return m_value.load(std::memory_order_relaxed); }
+
+    bool draw(std::string_view name) override {
+        ImGui::PushID(this);
+        auto enabled = value();
+        auto changed = ImGui::Checkbox(name.data(), &enabled);
+        if (ImGui::BeginPopupContextItem()) {
+            if (ImGui::Button("Reset to default")) {
+                enabled = m_default_value;
+                changed = true;
+            }
+            ImGui::EndPopup();
+        }
+        if (changed) {
+            m_value.store(enabled, std::memory_order_relaxed);
+        }
+        ImGui::PopID();
+        return changed;
+    }
+
+    void draw_value(std::string_view name) override { ImGui::Text("%s: %d", name.data(), value()); }
+
+    void config_load(const utility::Config& cfg, bool set_defaults) override {
+        m_value.store(set_defaults ? m_default_value : cfg.get<bool>(m_name).value_or(m_default_value),
+            std::memory_order_relaxed);
+    }
+
+    void config_save(utility::Config& cfg) override { cfg.set<bool>(m_name, value()); }
+    void set(const std::string& input) override { m_value.store(input == "true" || input == "1", std::memory_order_relaxed); }
+    std::string get() const override { return value() ? "true" : "false"; }
+    std::string get_config_name() const override { return m_name; }
+    std::string_view get_config_name_view() const override { return m_name; }
+
+private:
+    const std::string m_name;
+    const bool m_default_value;
+    std::atomic_bool m_value;
 };
 
 class ModFloat : public ModValue<float> {
