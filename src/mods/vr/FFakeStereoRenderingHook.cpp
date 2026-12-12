@@ -32724,20 +32724,20 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 
     auto& vr = VR::get();
 
-    bool ghosting_bootstrap_ready = false;
-    {
-        std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
-        ghosting_bootstrap_ready = g_hook->m_sceneview_data.ghosting_bootstrap_ready;
-    }
-
     const bool wants_ghosting_bootstrap =
-        vr->is_ghosting_fix_enabled() &&
-        vr->is_ghosting_fix_bootstrap_enabled() &&
-        vr->is_using_afr() &&
-        !vr->is_native_stereo_fix_enabled() &&
-        !vr->is_splitscreen_compatibility_enabled() &&
-        !vr->is_sceneview_compatibility_enabled() &&
-        ghosting_bootstrap_ready;
+        uevr::vr_compatibility::ghosting_bootstrap_ready_when_eligible(
+            [&] {
+                return vr->is_ghosting_fix_enabled() &&
+                    vr->is_ghosting_fix_bootstrap_enabled() &&
+                    vr->is_using_afr() &&
+                    !vr->is_native_stereo_fix_enabled() &&
+                    !vr->is_splitscreen_compatibility_enabled() &&
+                    !vr->is_sceneview_compatibility_enabled();
+            },
+            [&] {
+                std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
+                return g_hook->m_sceneview_data.ghosting_bootstrap_ready;
+            });
     // ULocalPlayer can be created before UEVR installs the fake stereo device.
     // A valid GetDesiredNumberOfViews hook then cannot retroactively allocate
     // the missing right-eye ViewState. Preserve the established Native Fix
