@@ -12191,6 +12191,19 @@ bool safe_read_value(uintptr_t address, T& out) {
     return true;
 }
 
+// safe_read_value for checks that run every frame: the range is tested against the
+// per-thread region cache (see is_readable_process_range_cached); the value itself is
+// read on every call.
+template <typename T>
+bool safe_read_value_cached(uintptr_t address, T& out) {
+    if (!is_readable_process_range_cached(address, sizeof(T))) {
+        return false;
+    }
+
+    memcpy(&out, (void*)address, sizeof(T));
+    return true;
+}
+
 struct GhostingRawArrayHeader {
     uintptr_t data{};
     int32_t count{};
@@ -12329,6 +12342,29 @@ bool ghosting_is_valid_scene_state(sdk::FSceneViewStateInterface* state) {
 
     if (valid) {
         passed_vtables.add(vtable);
+    }
+
+    return valid;
+}
+
+// Type test for the eye-pair scene-state check in begin_render_viewfamily_real, which runs
+// every frame: the first virtual is executable and the vtable lies in a loaded module.
+// A (vtable, first virtual) pair that passed is remembered per thread (see PassedCheckCache);
+// the caller still reads the state's vtable and first virtual on every call, so a state
+// whose type changes is tested in full again.
+bool scene_state_type_is_valid_cached(uintptr_t table, uintptr_t first) {
+    thread_local PassedCheckCache<std::pair<uintptr_t, uintptr_t>, 32> passed_types{};
+
+    const std::pair<uintptr_t, uintptr_t> type{table, first};
+    if (passed_types.contains(type)) {
+        return true;
+    }
+
+    const auto valid = is_executable_process_range(first, 1) &&
+        utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
+
+    if (valid) {
+        passed_types.add(type);
     }
 
     return valid;
@@ -26861,12 +26897,12 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             {
                 std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
                 const auto& metadata = g_hook->m_sceneview_data.native_stereo_views;
+                // Runs per eye, every frame: the reads use the per-thread region cache and a
+                // type that passed is remembered per thread (see PassedCheckCache); each state
+                // and table slot is still read on every call.
                 auto scene_state_checks = utility::scene_state_validation::batch<2>(
-                    [](uintptr_t address, uintptr_t& value) { return safe_read_value(address, value); },
-                    [](uintptr_t table, uintptr_t first) {
-                        return is_executable_process_range(first, 1) &&
-                            utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
-                    });
+                    [](uintptr_t address, uintptr_t& value) { return safe_read_value_cached(address, value); },
+                    [](uintptr_t table, uintptr_t first) { return scene_state_type_is_valid_cached(table, first); });
                 for (uint32_t view_index = 0; view_index < 2; ++view_index) {
                     auto* const candidate_view = candidate_views->data[view_index];
                     const auto metadata_it = metadata.find(candidate_view);
