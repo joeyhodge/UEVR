@@ -112,7 +112,8 @@ private:
         bool is_right_eye_frame,
         d3d12::TextureContext& game_tex,
         uevr::desktop_spectator::Source scene,
-        d3d12::TextureContext* ui_tex_override = nullptr);
+        d3d12::TextureContext* ui_tex_override = nullptr,
+        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt);
     void release_retired_spectator_capture_reads();
     bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
     bool carry_forward_spectator_backbuffer();

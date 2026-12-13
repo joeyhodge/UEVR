@@ -7,11 +7,41 @@
 #include "mods/vr/CompatibilityPolicy.hpp"
 #include "mods/vr/UE59ViewExtension.hpp"
 #include "mods/vr/UE59NativeFix.hpp"
+#include "mods/vr/UE59D3D12PresentState.hpp"
 
 namespace ue59_render_tests {
 template<class Expect> void run(Expect&& expect) {
     namespace ui = uevr::ue59_slate;
     using namespace uevr::vr_compatibility;
+    {
+        namespace state = uevr::ue59_present_state;
+        constexpr uintptr_t vtable = 0x140000000 + state::texture_vtable_rva;
+        state::TexturePrefix observed{};
+        observed.vtable = vtable;
+        observed.access = 2;
+        observed.pipelines = 1;
+        expect(state::tracked_present(observed, vtable) &&
+            !state::tracked_present(observed, 0) && !state::tracked_present(observed, vtable + 8),
+            "UE5.9 scene PRESENT access is accepted only from the verified D3D12 texture");
+        observed.pipelines = 2;
+        expect(!state::tracked_present(observed, vtable), "UE5.9 async-compute ownership is not graphics PRESENT access");
+        observed.pipelines = 1;
+        observed.access |= 1 << 16;
+        expect(!state::tracked_present(observed, vtable), "UE5.9 combined accesses do not establish exact PRESENT state");
+        expect(state::stock_present_caller(state::first_present_return_rva) &&
+            state::stock_present_caller(state::second_present_return_rva) &&
+            !state::stock_present_caller(state::first_present_return_rva - 1) && !state::stock_present_caller(0),
+            "UE5.9 present callsite must match an exact stock DXGI return address");
+        {
+            const state::PresentCallScope outer{state::first_present_return_rva};
+            {
+                const state::PresentCallScope nested{0};
+                expect(state::present_caller == 0, "DXGI Present1 cannot borrow the enclosing stock Present proof");
+            }
+            expect(state::present_caller == state::first_present_return_rva, "nested Present preserves the enclosing caller");
+        }
+        expect(state::present_caller == 0, "stock Present evidence does not survive the callback scope");
+    }
     {
         const bool lazy=sdk::ue59::lazy_viewstates(sdk::ue59::Identity::ReviewedSnapshot);
         expect(lazy && is_ghosting_bootstrap_allocator_ready(false,lazy,true,true) &&
