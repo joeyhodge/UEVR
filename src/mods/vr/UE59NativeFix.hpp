@@ -1,9 +1,42 @@
 #pragma once
 
+#include <utility>
+
 #include "UE58NativeFix.hpp"
 #include "UE59NativeContracts.hpp"
 
 namespace uevr::ue59_native {
+
+namespace contract {
+inline constexpr size_t development_renderer_offset = 0x30;
+
+// CL-61469031 keeps the same renderer body apart from these diagnostic line numbers.
+inline constexpr auto final_development_renderer_code = [] {
+    auto code = development_renderer_code;
+    constexpr std::array<std::pair<size_t, uint16_t>, 8> line_numbers{{
+        {0x5b, 0x150c}, {0x97, 0x150d}, {0xe1, 0x1510}, {0x118, 0x18d},
+        {0x15e, 0x1511}, {0x1b6, 0x18d}, {0x20b, 0x18d}, {0x3e7, 0x18d},
+    }};
+    for (const auto& [offset, line] : line_numbers) {
+        code[offset - development_renderer_offset] = static_cast<uint8_t>(line);
+        code[offset - development_renderer_offset + 1] = static_cast<uint8_t>(line >> 8);
+    }
+    return code;
+}();
+
+inline constexpr size_t development_destroy_tail_jump = 0x113;
+inline constexpr std::array<size_t, 6> development_destroy_free_calls{0x9f, 0xb0, 0xc1, 0xe4, 0xf2, 0x100};
+static_assert(development_destroy_tail_jump + 5 <= development_family_destroy_code.size() &&
+    development_family_destroy_code[development_destroy_tail_jump] == 0xe9 &&
+    development_family_destroy_mask[development_destroy_tail_jump] == 0xff);
+static_assert([] {
+    for (const auto call : development_destroy_free_calls) {
+        if (call + 5 > development_family_destroy_code.size() || development_family_destroy_code[call] != 0xe8 ||
+            development_family_destroy_mask[call] != 0xff) { return false; }
+    }
+    return true;
+}());
+} // namespace contract
 
 // The family prefix/span ABI is unchanged. FSceneInterface's added virtuals
 // move this call from 0x4d8 to 0x510; do not relax the UE5.8 contract.
@@ -16,12 +49,49 @@ inline bool renderer_layout(const sdk::discovery::Memory& memory, uintptr_t rend
     const bool shipping = sdk::discovery::relative_address(renderer,0x1b4) &&
         ue58_native::matches(memory,renderer+0x2a,renderer_span_code,renderer_span_mask) &&
         ue58_native::matches(memory,renderer+0x19c,renderer_frame_code,renderer_frame_mask);
-    return shipping || (sdk::discovery::relative_address(renderer,0x488) &&
-        ue58_native::matches(memory,renderer+0x30,contract::development_renderer_code,contract::development_renderer_mask));
+    if (shipping) { return true; }
+    using namespace contract;
+    if (!sdk::discovery::relative_address(renderer, development_renderer_offset + development_renderer_code.size())) {
+        return false;
+    }
+    const auto body = renderer + development_renderer_offset;
+    return ue58_native::matches(memory, body, development_renderer_code, development_renderer_mask) ||
+        ue58_native::matches(memory, body, final_development_renderer_code, development_renderer_mask);
 }
 
 inline constexpr const char* development_copy_signature =
     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 48 8D 71 08 45 33 FF 4C 89 3E";
+
+inline bool development_destroy_matches(const sdk::discovery::Memory& memory, uintptr_t destroy,
+    uintptr_t base, size_t image_size) {
+    using namespace contract;
+    std::array<uint8_t, development_family_destroy_code.size()> code{};
+    if (!memory.executable || !memory.executable(memory.context, destroy, code.size()) ||
+        !memory.load(destroy, code)) { return false; }
+
+    bool relocated_tail{};
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (((code[i] ^ development_family_destroy_code[i]) & development_family_destroy_mask[i]) == 0) { continue; }
+        if (i <= development_destroy_tail_jump || i > development_destroy_tail_jump + sizeof(int32_t)) { return false; }
+        relocated_tail = true;
+    }
+    if (!relocated_tail) { return true; }
+
+    // The final build relocates the tail jump to FMemory::Free. Require it to
+    // reach the same executable target as all six earlier Free calls.
+    const auto target_of = [&](size_t offset) -> std::optional<uintptr_t> {
+        int32_t displacement{};
+        std::memcpy(&displacement, code.data() + offset + 1, sizeof(displacement));
+        const auto next = sdk::discovery::relative_address(destroy, offset + 1 + sizeof(displacement));
+        return next ? sdk::discovery::relative_address(*next, displacement) : std::nullopt;
+    };
+    const auto target = target_of(development_destroy_tail_jump);
+    if (!target || *target < base || *target - base >= image_size ||
+        (*target >= destroy && *target - destroy < code.size()) ||
+        !memory.executable(memory.context, *target, 1)) { return false; }
+    return std::all_of(development_destroy_free_calls.begin(), development_destroy_free_calls.end(),
+        [&](auto offset) { return target_of(offset) == target; });
+}
 
 template<class FunctionSize>
 std::optional<ue58_native::FamilyFunctions> family_functions(const sdk::discovery::Memory& memory,
@@ -41,7 +111,7 @@ std::optional<ue58_native::FamilyFunctions> family_functions(const sdk::discover
         !memory.load(deleting+0x10,displacement)) { return {}; }
     const auto destroy=sdk::discovery::relative_address(deleting+0x14,displacement);
     if (!destroy || !contains(*destroy,development_family_destroy_code.size()) || function_size(*destroy)!=development_family_destroy_code.size() ||
-        !ue58_native::matches(memory,*destroy,development_family_destroy_code,development_family_destroy_mask) ||
+        !development_destroy_matches(memory, *destroy, base, image_size) ||
         !memory.load(*destroy+9,displacement) || sdk::discovery::relative_address(*destroy+0xd,displacement)!=table) { return {}; }
     return ue58_native::FamilyFunctions{copy,*destroy,*table,true};
 }

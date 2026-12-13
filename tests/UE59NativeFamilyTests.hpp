@@ -85,6 +85,7 @@ template<bool Wide,class Expect> void run_layout(Expect&& expect) {
 struct CodeMemory {
     std::array<uint8_t,0x6000> bytes{};
     static constexpr uintptr_t base=0x100000;
+    uintptr_t non_executable{};
     template<class T> void put(uintptr_t p,const T& v) { std::memcpy(bytes.data()+p-base,&v,sizeof(v)); }
     sdk::discovery::Memory view() {
         return {this,[](void* c,uintptr_t p,void* out,size_t n) {
@@ -93,7 +94,7 @@ struct CodeMemory {
             std::memcpy(out,m.bytes.data()+p-base,n); return true;
         },[](void* c,uintptr_t p,size_t n) {
             const auto& m=*static_cast<CodeMemory*>(c);
-            return p>=base && p-base<=m.bytes.size() && n<=m.bytes.size()-(p-base);
+            return p!=m.non_executable && p>=base && p-base<=m.bytes.size() && n<=m.bytes.size()-(p-base);
         }};
     }
 };
@@ -106,7 +107,8 @@ template<class Expect> void run(Expect&& expect) {
     memory.put(copy,c::development_family_copy_code);
     memory.put(deleting,c::development_family_delete_code);
     memory.put(destroy,c::development_family_destroy_code);
-    memory.put(renderer+0x30,c::development_renderer_code);
+    const auto renderer_body = renderer + c::development_renderer_offset;
+    memory.put(renderer_body,c::development_renderer_code);
     memory.put(table,deleting);
     memory.put(copy+0x25,int32_t(table-(copy+0x29)));
     memory.put(deleting+0x10,int32_t(destroy-(deleting+0x14)));
@@ -134,7 +136,46 @@ template<class Expect> void run(Expect&& expect) {
     expect(render(),"Development renderer independently proves span, scene, frame and virtual-call ABI");
     memory.bytes[renderer-memory.base]=0xe9;
     expect(render(),"installed entry hooks cannot invalidate the unmodified body contract");
-    mutate(renderer+0x30,c::development_renderer_mask,render);
+    mutate(renderer_body,c::development_renderer_mask,render);
+    memory.put(renderer_body,c::final_development_renderer_code);
+    expect(render(),"final Development renderer accepts the verified diagnostic-line variant");
+    mutate(renderer_body,c::development_renderer_mask,render);
+    constexpr size_t first_line = 0x5b - c::development_renderer_offset;
+    memory.put(renderer_body + first_line, c::development_renderer_code[first_line]);
+    expect(!render(),"mixed preview and final diagnostic constants do not prove a renderer body");
+
+    const auto free = memory.base + 0x2800;
+    const auto branch_to = [&](size_t offset, uintptr_t target) {
+        memory.put(destroy + offset + 1, static_cast<int32_t>(
+            static_cast<int64_t>(target) - static_cast<int64_t>(destroy + offset + 5)));
+    };
+    const auto relocate_free = [&](uintptr_t target) {
+        for (const auto offset : c::development_destroy_free_calls) { branch_to(offset, target); }
+        branch_to(c::development_destroy_tail_jump, target);
+    };
+    relocate_free(free);
+    const auto relocated = resolve();
+    expect(relocated && relocated->development_layout && relocated->destroy == destroy && relocated->vtable == table,
+        "the relocated destructor keeps its layout and tail-jumps to its shared deallocator");
+    mutate(destroy,c::development_family_destroy_mask,resolve);
+    branch_to(c::development_destroy_tail_jump, free + 0x20);
+    expect(!resolve(),"an executable but different tail destination rejects");
+    branch_to(c::development_destroy_tail_jump, free);
+    branch_to(c::development_destroy_free_calls.front(), free + 0x20);
+    expect(!resolve(),"every earlier deallocation call must agree with the relocated tail");
+    const auto image_size = memory.bytes.size() - 0x200;
+    relocate_free(memory.base + image_size);
+    expect(!uevr::ue59_native::family_functions(memory.view(), copy, memory.base, image_size, size),
+        "an executable shared destination outside the engine image rejects");
+    relocate_free(destroy + 0x20);
+    expect(!resolve(),"the relocated tail cannot jump back into its own destructor");
+    relocate_free(free);
+    memory.non_executable = free;
+    expect(!resolve(),"a shared but non-executable destination rejects");
+    memory.non_executable = 0;
+    memory.put(destroy + c::development_destroy_tail_jump, uint8_t{0xe8});
+    expect(!resolve(),"changing the verified tail jump opcode rejects");
+    memory.put(destroy + c::development_destroy_tail_jump, uint8_t{0xe9});
     memory.put(destroy+9,int32_t(table+8-(destroy+0xd)));
     expect(!resolve(),"a relocated destructor must still reference the same proven family vtable");
 }
