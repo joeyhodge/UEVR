@@ -44,8 +44,7 @@ struct CommandContext {
     void copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource* srcright, ID3D12Resource* dst, D3D12_BOX* srcleft_box, D3D12_BOX* srcright_box,
         UINT dstleft_x, UINT dstleft_y, UINT dstleft_z,
         UINT dstright_x, UINT dstright_y, UINT dstright_z,
-        D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_PRESENT,
-        D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_STATES left_state, D3D12_RESOURCE_STATES right_state, D3D12_RESOURCE_STATES dst_state);
     void clear_rtv(ID3D12Resource* dst, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const float* color, 
         D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     void clear_rtv(TextureContext& tex, const float* color, D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
