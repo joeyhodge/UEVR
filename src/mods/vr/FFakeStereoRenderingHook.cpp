@@ -2401,6 +2401,7 @@ bool subnautica2_beta_dx12_runtime() {
 struct Subnautica2ShippingRuntime {
     uevr::subnautica2_beta::ShippingCodeImage image;
     const uevr::subnautica2_beta::ShippingRendererLayout* exact_layout{};
+    const uevr::subnautica2_beta::proton_capture::Layout* proton_layout{};
 };
 
 const Subnautica2ShippingRuntime* subnautica2_shipping_dx12_runtime() {
@@ -2424,12 +2425,13 @@ const Subnautica2ShippingRuntime* subnautica2_shipping_dx12_runtime() {
             nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
             nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != image.size) { return {}; }
         return Subnautica2ShippingRuntime{image, proof::shipping_layout_for(*path,
-            version.dwFileVersionMS, version.dwFileVersionLS, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp)};
+            version.dwFileVersionMS, version.dwFileVersionLS, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp),
+            proof::proton_capture::layout_for(nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp)};
     }();
     return shipping ? &*shipping : nullptr;
 }
 
-const uevr::subnautica2_beta::ShippingCodeImage* subnautica2_proton_capture_runtime() {
+const Subnautica2ShippingRuntime* subnautica2_proton_capture_runtime() {
     static const bool wine = [] {
         const auto ntdll = GetModuleHandleW(L"ntdll.dll");
         return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
@@ -2437,21 +2439,21 @@ const uevr::subnautica2_beta::ShippingCodeImage* subnautica2_proton_capture_runt
     if (!wine) { return nullptr; }
 
     const auto* shipping = subnautica2_shipping_dx12_runtime();
-    if (!shipping || !shipping->exact_layout) { return nullptr; }
+    if (!shipping || !shipping->proton_layout) { return nullptr; }
     const auto vr = VR::get();
     const auto runtime = vr ? vr->get_runtime() : nullptr;
     return uevr::subnautica2_beta::proton_capture::selected(
-        shipping->exact_layout, wine, runtime && runtime->is_openxr(), vr && vr->is_native_stereo_fix_enabled())
-        ? &shipping->image : nullptr;
+        shipping->proton_layout, wine, runtime && runtime->is_openxr(), vr && vr->is_native_stereo_fix_enabled())
+        ? shipping : nullptr;
 }
 
 float subnautica2_proton_capture_display_gamma(const sdk::FRenderTarget*) try {
-    const auto* image = subnautica2_proton_capture_runtime();
+    const auto* capture = subnautica2_proton_capture_runtime();
     const auto* rtm = g_hook ? g_hook->get_render_target_manager() : nullptr;
     const auto* viewport = rtm ? rtm->get_view_family_render_target() : nullptr;
-    if (image && viewport) {
+    if (capture && viewport) {
         const auto getter = uevr::subnautica2_beta::proton_capture::viewport_gamma(
-            *image, sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(viewport));
+            capture->image, *capture->proton_layout, sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(viewport));
         if (getter) {
             const auto gamma = reinterpret_cast<float (*)(const sdk::FRenderTarget*)>(*getter)(viewport);
             if (std::isfinite(gamma) && gamma > 0.0f) { return gamma; }
@@ -2462,11 +2464,12 @@ float subnautica2_proton_capture_display_gamma(const sdk::FRenderTarget*) try {
     return 2.2f;
 }
 
-const uintptr_t* subnautica2_proton_capture_table(const uevr::subnautica2_beta::ShippingCodeImage& image) {
+const uintptr_t* subnautica2_proton_capture_table(const Subnautica2ShippingRuntime& capture) {
     namespace proof = uevr::subnautica2_beta::proton_capture;
+    if (!capture.proton_layout) { return nullptr; }
     // Linked renderers can still reference retired captures. Never reuse or edit their table.
     static const auto table = [&] {
-        auto validated = proof::validated_table(image, sdk::discovery::process_memory());
+        auto validated = proof::validated_table(capture.image, *capture.proton_layout, sdk::discovery::process_memory());
         if (validated) {
             (*validated)[proof::gamma_slot] = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_display_gamma);
         }
@@ -27101,7 +27104,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             native_capture_snapshot->generation == rtm->get_scene_capture_generation())
         {
             const auto table = reinterpret_cast<uintptr_t>(subnautica2_proton_capture_table(*subnautica2_proton));
-            const auto live = proof::read_owned(*subnautica2_proton, sdk::discovery::process_memory(),
+            const auto live = proof::read_owned(subnautica2_proton->image, *subnautica2_proton->proton_layout,
+                sdk::discovery::process_memory(),
                 native_capture_snapshot->owner_texture, native_capture_snapshot->width,
                 native_capture_snapshot->height, table);
             if (live == native_capture_snapshot->subnautica2_proton_resource) {
@@ -41895,11 +41899,11 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
     }
     if (subnautica2_proton_resource != nullptr) {
         namespace proof = uevr::subnautica2_beta::proton_capture;
-        const auto* image = subnautica2_proton_capture_runtime();
-        const auto* table = image ? subnautica2_proton_capture_table(*image) : nullptr;
+        const auto* capture = subnautica2_proton_capture_runtime();
+        const auto* table = capture ? subnautica2_proton_capture_table(*capture) : nullptr;
         if (table == nullptr) { return false; }
-        const auto stock_table = image->base + proof::target_table_rva;
-        const auto live = proof::read_owned(*image, sdk::discovery::process_memory(),
+        const auto stock_table = capture->image.base + capture->proton_layout->target_table_rva;
+        const auto live = proof::read_owned(capture->image, *capture->proton_layout, sdk::discovery::process_memory(),
             snapshot->owner_texture, expected_width, expected_height, stock_table);
         if (!live || *live != *subnautica2_proton_resource) { return false; }
 
@@ -44203,7 +44207,8 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
 
     const auto* subnautica2_proton = subnautica2_proton_capture_runtime();
     if (subnautica2_proton && !subnautica2_proton_capture_table(*subnautica2_proton)) {
-        SPDLOG_WARN_ONCE("[Subnautica2Shipping][ProtonCapture] CL-141370 capture accessors did not validate; preserving the original eye pair");
+        SPDLOG_WARN_ONCE("[Subnautica2Shipping][ProtonCapture] CL-{} capture accessors did not validate; preserving the original eye pair",
+            subnautica2_proton->proton_layout->changelist);
         return false;
     }
     // The owned Proton path proves its own capture layout before using it.
@@ -44585,9 +44590,10 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
                 const auto width = VR::get()->get_hmd_width();
                 const auto height = VR::get()->get_hmd_height();
                 const auto memory = sdk::discovery::process_memory();
-                subnautica2_owned = proof::proton_capture::read_owned(*subnautica2_proton, memory,
+                const auto& layout = *subnautica2_proton->proton_layout;
+                subnautica2_owned = proof::proton_capture::read_owned(subnautica2_proton->image, layout, memory,
                     reinterpret_cast<uintptr_t>(tgt.get()), width, height,
-                    subnautica2_proton->base + proof::proton_capture::target_table_rva);
+                    subnautica2_proton->image.base + layout.target_table_rva);
                 std::array<uint8_t, 0x54> desc{};
                 if (!subnautica2_owned || !memory.load(subnautica2_owned->rhi_texture, desc) ||
                     !proof::rhi_shape(desc, width, height) ||
@@ -44931,8 +44937,9 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
                 return false;
             }
             keep_owned_gamma_hook = true;
-            if (subnautica2_owned) {
-                SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Published verified CL-141370 capture generation {}", generation);
+            if (subnautica2_owned && subnautica2_proton) {
+                SPDLOG_INFO("[Subnautica2Shipping][ProtonCapture] Published verified CL-{} capture generation {}",
+                    subnautica2_proton->proton_layout->changelist, generation);
             }
             if (abzu_owned) {
                 SPDLOG_INFO("[ABZU][NativeFix] Published owned capture generation {}: Resource+0x60 TextureRHI+0x30 FRenderTarget+0x68; viewport gamma matched after linear RHI creation", generation);
