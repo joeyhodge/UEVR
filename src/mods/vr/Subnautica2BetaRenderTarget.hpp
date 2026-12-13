@@ -286,9 +286,82 @@ inline bool rhi_shape(std::span<const uint8_t> bytes, uint32_t eye_width, uint32
 }
 
 namespace proton_capture {
-inline bool selected(const ShippingRendererLayout* layout, bool wine, bool openxr, bool native_fix) noexcept {
-    return wine && openxr && native_fix && layout && layout->changelist == 141370 &&
-        layout->image_size == 0xd559000 && layout->image_stamp == 0xf73574dc;
+inline constexpr uintptr_t target_offset = 0x50;
+inline constexpr size_t gamma_slot = 6;
+inline constexpr size_t target_count = 16;
+
+struct Layout {
+    uint32_t changelist, image_size, image_stamp;
+    uint32_t factory_stores_rva, resource_table_rva, target_table_rva, deferred_table_rva;
+    uint32_t viewport_table_rva, viewport_gamma_rva, viewport_gamma_tail_rva;
+    std::array<uint32_t, target_count> target_functions;
+    std::array<uint8_t, 64> factory_stores{};
+    std::array<uint8_t, 23> viewport_gamma_code{};
+};
+
+template <size_t N>
+constexpr void encode_rel32(std::array<uint8_t, N>& bytes, size_t offset, uint32_t start,
+                             uint32_t destination) noexcept {
+    const auto displacement = static_cast<uint32_t>(
+        int64_t{destination} - (int64_t{start} + static_cast<int64_t>(offset) + 4));
+    for (size_t i = 0; i < 4; ++i) {
+        bytes[offset + i] = static_cast<uint8_t>(displacement >> (i * 8));
+    }
+}
+
+// Preserve the complete code witnesses. Only the verified PC-relative operands differ.
+constexpr Layout with_witnesses(Layout layout) noexcept {
+    layout.factory_stores = {
+        0x48,0x89,0x9f,0x90,0x00,0x00,0x00, 0x48,0x8d,0x05,0,0,0,0,
+        0x48,0x89,0x07, 0x48,0x8b,0xcb, 0x48,0xc7,0x87,0x98,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x48,0x8d,0x05,0,0,0,0, 0x48,0x89,0x47,0x50,
+        0x48,0x8d,0x05,0,0,0,0, 0x48,0xc7,0x87,0xa0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x48,0x89,0x47,0x60,
+    };
+    encode_rel32(layout.factory_stores, 10, layout.factory_stores_rva, layout.resource_table_rva);
+    encode_rel32(layout.factory_stores, 34, layout.factory_stores_rva, layout.target_table_rva);
+    encode_rel32(layout.factory_stores, 45, layout.factory_stores_rva, layout.deferred_table_rva);
+    layout.viewport_gamma_code = {
+        0x80,0xb9,0x00,0x03,0x00,0x00,0x00, 0x74,0x09, 0xf3,0x0f,0x10,0x81,0xfc,0x02,0x00,0x00,0xc3,
+        0xe9,0,0,0,0,
+    };
+    encode_rel32(layout.viewport_gamma_code, 19, layout.viewport_gamma_rva, layout.viewport_gamma_tail_rva);
+    return layout;
+}
+
+// These exact identities only authorize the Proton adapter, not the Windows layout shortcuts.
+inline constexpr std::array layouts{
+    with_witnesses(Layout{
+        .changelist = 141370, .image_size = 0xd559000, .image_stamp = 0xf73574dc,
+        .factory_stores_rva = 0x43c52ac, .resource_table_rva = 0x9d24870,
+        .target_table_rva = 0x9d24938, .deferred_table_rva = 0x9d249b8,
+        .viewport_table_rva = 0x9ce5b28, .viewport_gamma_rva = 0x42f5ef0, .viewport_gamma_tail_rva = 0x4401e00,
+        .target_functions = {
+            0x43c2478, 0x4402f80, 0x1221ed0, 0x1228b10, 0x35ce4c0, 0x43c7740, 0x43c6f40, 0x12147c0,
+            0x12147c0, 0x12147e0, 0x1214770, 0x12147e0, 0x440e1f0, 0x440de30, 0x440dfc0, 0x42f65c0,
+        },
+    }),
+    with_witnesses(Layout{
+        .changelist = 142521, .image_size = 0xd552000, .image_stamp = 0x0238b1c8,
+        .factory_stores_rva = 0x43c0d7c, .resource_table_rva = 0x9d1ed50,
+        .target_table_rva = 0x9d1ee18, .deferred_table_rva = 0x9d1ee98,
+        .viewport_table_rva = 0x9ce0008, .viewport_gamma_rva = 0x42f19f0, .viewport_gamma_tail_rva = 0x43fd810,
+        .target_functions = {
+            0x43bdf48, 0x43fe990, 0x1221ed0, 0x1228b10, 0x35caf90, 0x43c3210, 0x43c2a10, 0x12147c0,
+            0x12147c0, 0x12147e0, 0x1214770, 0x12147e0, 0x4409c00, 0x4409840, 0x44099d0, 0x42f20c0,
+        },
+    }),
+};
+
+constexpr const Layout* layout_for(size_t image_size, uint32_t image_stamp) noexcept {
+    for (const auto& layout : layouts) {
+        if (layout.image_size == image_size && layout.image_stamp == image_stamp) { return &layout; }
+    }
+    return nullptr;
+}
+
+constexpr bool selected(const Layout* layout, bool wine, bool openxr, bool native_fix) noexcept {
+    return wine && openxr && native_fix && layout;
 }
 
 constexpr bool missing_owner_retry_matches(uint64_t requested, uint64_t current, uint64_t published,
@@ -296,39 +369,21 @@ constexpr bool missing_owner_retry_matches(uint64_t requested, uint64_t current,
     return proton_path_active && has_proton_capture && requested != 0 && requested == current && requested == published;
 }
 
-// CL-141370 CreateResource installs these two bases and writes the owner at +0x90.
-inline constexpr uintptr_t factory_stores_rva = 0x43c52ac;
-inline constexpr uintptr_t resource_table_rva = 0x9d24870;
-inline constexpr uintptr_t target_table_rva = 0x9d24938;
-inline constexpr uintptr_t target_offset = 0x50;
-inline constexpr size_t gamma_slot = 6;
-inline constexpr std::array<uint8_t, 64> factory_stores{
-    0x48,0x89,0x9f,0x90,0x00,0x00,0x00, 0x48,0x8d,0x05,0xb6,0xf5,0x95,0x05,
-    0x48,0x89,0x07, 0x48,0x8b,0xcb, 0x48,0xc7,0x87,0x98,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x48,0x8d,0x05,0x66,0xf6,0x95,0x05, 0x48,0x89,0x47,0x50,
-    0x48,0x8d,0x05,0xdb,0xf6,0x95,0x05, 0x48,0xc7,0x87,0xa0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x48,0x89,0x47,0x60,
-};
 inline constexpr std::array<uint8_t, 5> target_getter{0x48,0x8d,0x41,0x08,0xc3};
 inline constexpr std::array<uint8_t, 14> target_gamma{
     0x48,0x8b,0x49,0x40, 0x48,0x8b,0x01, 0x48,0xff,0xa0,0xe0,0x03,0x00,0x00,
 };
-// The next table is the FDeferredUpdateResource base, not part of FRenderTarget.
-inline constexpr std::array<uintptr_t, 16> target_functions{
-    0x43c2478, 0x4402f80, 0x1221ed0, 0x1228b10, 0x35ce4c0, 0x43c7740, 0x43c6f40, 0x12147c0,
-    0x12147c0, 0x12147e0, 0x1214770, 0x12147e0, 0x440e1f0, 0x440de30, 0x440dfc0, 0x42f65c0,
-};
-
-inline std::optional<std::array<uintptr_t, target_functions.size()>> validated_table(
-    const ShippingCodeImage& image, const sdk::discovery::Memory& memory) {
-    std::array<uintptr_t, target_functions.size()> table{};
-    if (!image.contains(image.base + target_table_rva, sizeof(table)) ||
-        !image.matches(memory, image.base + factory_stores_rva, 0, factory_stores) ||
-        !memory.load(image.base + target_table_rva, table) ||
-        !image.matches(memory, image.base + target_functions[2], 0, target_getter) ||
-        !image.matches(memory, image.base + target_functions[gamma_slot], 0, target_gamma)) { return {}; }
+inline std::optional<std::array<uintptr_t, target_count>> validated_table(
+    const ShippingCodeImage& image, const Layout& layout, const sdk::discovery::Memory& memory) {
+    std::array<uintptr_t, target_count> table{};
+    if (image.size != layout.image_size ||
+        !image.contains(image.base + layout.target_table_rva, sizeof(table)) ||
+        !image.matches(memory, image.base + layout.factory_stores_rva, 0, layout.factory_stores) ||
+        !memory.load(image.base + layout.target_table_rva, table) ||
+        !image.matches(memory, image.base + layout.target_functions[2], 0, target_getter) ||
+        !image.matches(memory, image.base + layout.target_functions[gamma_slot], 0, target_gamma)) { return {}; }
     for (size_t i = 0; i < table.size(); ++i) {
-        if (table[i] != image.base + target_functions[i] ||
+        if (table[i] != image.base + layout.target_functions[i] ||
             !image.contains(table[i], 1) || !memory.executable(memory.context, table[i], 1)) { return {}; }
     }
     return table;
@@ -341,10 +396,10 @@ struct Resource {
     bool operator==(const Resource&) const = default;
 };
 
-inline std::optional<Resource> read_owned(const ShippingCodeImage& image, const sdk::discovery::Memory& memory,
+inline std::optional<Resource> read_owned(const ShippingCodeImage& image, const Layout& layout, const sdk::discovery::Memory& memory,
     uintptr_t texture, uint32_t width, uint32_t height, uintptr_t expected_target_table) {
     constexpr auto max = (std::numeric_limits<uintptr_t>::max)();
-    if (texture < 0x10000 || texture > max - 0x140 || texture % alignof(uintptr_t) ||
+    if (image.size != layout.image_size || texture < 0x10000 || texture > max - 0x140 || texture % alignof(uintptr_t) ||
         expected_target_table == 0 || width == 0 || width > 16384 || height == 0 || height > 16384) { return {}; }
 
     // GetResource uses +0x130 on the game thread and +0x138 on the render thread.
@@ -355,7 +410,7 @@ inline std::optional<Resource> read_owned(const ShippingCodeImage& image, const 
     int32_t resource_index{};
     std::array<uint32_t, 2> extent{};
     if (resource < 0x10000 || resource > max - 0xd0 || resource % alignof(uintptr_t) ||
-        !memory.load(resource, vtable) || vtable != image.base + resource_table_rva ||
+        !memory.load(resource, vtable) || vtable != image.base + layout.resource_table_rva ||
         !memory.load(resource + 0x8, resource_index) || resource_index < 0 ||
         !memory.load(resource + target_offset, target_table) || target_table != expected_target_table ||
         !memory.load(resource + 0x90, owner) || owner != texture ||
@@ -365,20 +420,14 @@ inline std::optional<Resource> read_owned(const ShippingCodeImage& image, const 
     return native ? std::optional{Resource{resource, rhi, *native}} : std::nullopt;
 }
 
-inline std::optional<uintptr_t> viewport_gamma(const ShippingCodeImage& image, const sdk::discovery::Memory& memory,
-    uintptr_t viewport) {
-    constexpr uintptr_t viewport_table_rva = 0x9ce5b28;
-    constexpr uintptr_t viewport_gamma_rva = 0x42f5ef0;
-    constexpr std::array<uint8_t, 23> viewport_gamma_code{
-        0x80,0xb9,0x00,0x03,0x00,0x00,0x00, 0x74,0x09, 0xf3,0x0f,0x10,0x81,0xfc,0x02,0x00,0x00,0xc3,
-        0xe9,0xf9,0xbe,0x10,0x00,
-    };
-    const auto table = image.base + viewport_table_rva;
+inline std::optional<uintptr_t> viewport_gamma(const ShippingCodeImage& image, const Layout& layout,
+    const sdk::discovery::Memory& memory, uintptr_t viewport) {
+    const auto table = image.base + layout.viewport_table_rva;
     uintptr_t actual_table{}, entry{};
-    if (!image.contains(table, (gamma_slot + 1) * sizeof(uintptr_t)) ||
+    if (image.size != layout.image_size || !image.contains(table, (gamma_slot + 1) * sizeof(uintptr_t)) ||
         !memory.load(viewport, actual_table) || actual_table != table ||
-        !memory.load(table + gamma_slot * sizeof(uintptr_t), entry) || entry != image.base + viewport_gamma_rva ||
-        !image.matches(memory, entry, 0, viewport_gamma_code)) { return {}; }
+        !memory.load(table + gamma_slot * sizeof(uintptr_t), entry) || entry != image.base + layout.viewport_gamma_rva ||
+        !image.matches(memory, entry, 0, layout.viewport_gamma_code)) { return {}; }
     return entry;
 }
 }
