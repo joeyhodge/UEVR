@@ -906,6 +906,7 @@ public:
         sdk::FSceneViewStateInterface* right_state{};
         sdk::FRenderTarget* main_target{};
         sdk::FSceneInterface* scene{};
+        sdk::FRenderTarget* ue59_planar_right_target{};
         uint64_t serial{};
         uint64_t capture_generation{};
         uint64_t d3d11_snapshot_transaction{};
@@ -1254,6 +1255,7 @@ private:
     bool hook_game_viewport_client();
     void attempt_hook_bodycam_scene_viewport_init_rhi();
     void attempt_hook_bodycam_update_pre_exposure();
+    void attempt_hook_ue59_planar_reflections();
     bool setup_view_extensions();
 
     static std::optional<uintptr_t> locate_fake_stereo_rendering_constructor();
@@ -1393,6 +1395,7 @@ private:
         void* render_resource,
         void* rhi_command_list);
     static void bodycam_update_pre_exposure_hook(void* view);
+    static void ue59_planar_reflection_setup_hook(const void* view, const void* proxy, void* uniforms);
 
     std::unique_ptr<ThreadWorker<FRHICommandListImmediate*>> m_slate_thread_worker{std::make_unique<ThreadWorker<FRHICommandListImmediate*>>()};
 
@@ -1730,6 +1733,7 @@ private:
     safetyhook::InlineHook m_gameviewportclient_draw_hook{};
     safetyhook::InlineHook m_bodycam_scene_viewport_init_rhi_hook{};
     safetyhook::InlineHook m_bodycam_update_pre_exposure_hook{};
+    safetyhook::InlineHook m_ue59_planar_reflection_setup_hook{};
     safetyhook::InlineHook m_viewport_draw_hook{}; // for AFR
     safetyhook::InlineHook m_render_module_begin_render_viewfamily_hook{};
     std::atomic<bool> m_render_module_begin_render_viewfamily_observed{};
