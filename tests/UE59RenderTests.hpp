@@ -7,6 +7,7 @@
 #include "mods/vr/CompatibilityPolicy.hpp"
 #include "mods/vr/UE59ViewExtension.hpp"
 #include "mods/vr/UE59NativeFix.hpp"
+#include "mods/vr/UE59PlanarReflection.hpp"
 #include "mods/vr/UE59D3D12PresentState.hpp"
 
 namespace ue59_render_tests {
@@ -129,6 +130,65 @@ template<class Expect> void run(Expect&& expect) {
             expect(state::present_caller == begin, "nested Present preserves the enclosing caller");
         }
         expect(state::present_caller == 0, "Present evidence does not survive the callback scope");
+    }
+    {
+        namespace planar = uevr::ue59_planar;
+        constexpr planar::Owner owner{0x300000, 0x400000, 0x500000, 7};
+        constexpr uintptr_t view = 0x600000;
+        constexpr planar::ViewPrefix prefix{0x100000, 0x200000, owner.right_state};
+        planar::FamilyPrefix family{};
+        family.views = 0x210000;
+        family.count = family.capacity = 1;
+        family.target = owner.target;
+        family.scene = owner.scene;
+        constexpr planar::EyeFields right{1, 1, 0};
+        expect(planar::owns_split_right(owner, 7, view, prefix, family, view, right) &&
+            !planar::owns_split_right(owner, 8, view, prefix, family, view, right) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view + 8, right) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {1, 0, 0}) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {2, 1, 0}) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {1, 1, 1}),
+            "planar reflection repair is confined to the generation-safe logical right singleton");
+        auto wrong_family = family;
+        wrong_family.count = wrong_family.capacity = 2;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right),
+            "a packed stereo family must retain its real slot 1");
+        wrong_family = family;
+        wrong_family.target += 8;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right),
+            "a different render target cannot borrow the Native Fix right-eye authorization");
+        wrong_family = family;
+        wrong_family.scene += 8;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right) &&
+            !planar::owns_split_right(owner, 7, view, {prefix.vtable, prefix.family, owner.right_state + 8}, family, view, right),
+            "planar reflection ownership must match both the scene and temporal view state");
+
+        planar::Uniforms original{};
+        original.plane = {0, 0, 1, -444};
+        original.projection[0] = {1.2f, 0, 0, 0, 0, 1.4f, 0, 0, -0.07f, 0.01f, 0.01f, 1, 0, 0, 10, 0};
+        original.projection[1].fill(-1.f);
+        original.uv[0] = {0.5f, -0.5f, 0.5f, 0.5f};
+        original.bounds = {0.98f, 0.97f};
+        original.stereo = 1;
+        original.texture = 0x900000;
+        original.sampler = 0x910000;
+        auto repaired = original;
+        expect(planar::fill_missing_right_slot(repaired) && repaired.projection[1] == original.projection[0] &&
+            repaired.uv[1] == original.uv[0] && repaired.projection[0] == original.projection[0] &&
+            repaired.uv[0] == original.uv[0] && repaired.plane == original.plane &&
+            repaired.stereo == original.stereo && repaired.bounds == original.bounds &&
+            repaired.texture == original.texture && repaired.sampler == original.sampler,
+            "only the missing planar projection and UV slot change, never any shared texture or settings");
+        expect(!planar::fill_missing_right_slot(repaired), "existing stereo planar data must not be overwritten");
+        auto invalid = original;
+        invalid.stereo = 0;
+        expect(!planar::fill_missing_right_slot(invalid), "mono or null-proxy uniforms cannot authorize a repair");
+        invalid = original;
+        invalid.uv[0][1] = 0;
+        expect(!planar::fill_missing_right_slot(invalid), "an empty source slot cannot be mirrored");
+        invalid = original;
+        invalid.projection[0][0] = std::numeric_limits<float>::quiet_NaN();
+        expect(!planar::fill_missing_right_slot(invalid), "invalid projection data is not copied into the right slot");
     }
     {
         const bool lazy=sdk::ue59::lazy_viewstates(sdk::ue59::Identity::ReviewedSnapshot);
