@@ -15,32 +15,120 @@ template<class Expect> void run(Expect&& expect) {
     using namespace uevr::vr_compatibility;
     {
         namespace state = uevr::ue59_present_state;
-        constexpr uintptr_t vtable = 0x140000000 + state::texture_vtable_rva;
-        state::TexturePrefix observed{};
-        observed.vtable = vtable;
-        observed.access = 2;
-        observed.pipelines = 1;
-        expect(state::tracked_present(observed, vtable) &&
-            !state::tracked_present(observed, 0) && !state::tracked_present(observed, vtable + 8),
-            "UE5.9 scene PRESENT access is accepted only from the verified D3D12 texture");
-        observed.pipelines = 2;
-        expect(!state::tracked_present(observed, vtable), "UE5.9 async-compute ownership is not graphics PRESENT access");
-        observed.pipelines = 1;
-        observed.access |= 1 << 16;
-        expect(!state::tracked_present(observed, vtable), "UE5.9 combined accesses do not establish exact PRESENT state");
-        expect(state::stock_present_caller(state::first_present_return_rva) &&
-            state::stock_present_caller(state::second_present_return_rva) &&
-            !state::stock_present_caller(state::first_present_return_rva - 1) && !state::stock_present_caller(0),
-            "UE5.9 present callsite must match an exact stock DXGI return address");
+        const auto& development = state::texture_layouts[0];
+        const auto& shipping = state::texture_layouts[1];
+        constexpr std::array<uint8_t, 5> dev_setter{0x48, 0x89, 0x51, 0x20, 0xc3}, ship_setter{0x48, 0x89, 0x51, 0x18, 0xc3};
+        constexpr std::array<uint8_t, state::getter_code_size> dev_getter{
+            0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x81, 0x90, 0x01, 0, 0,
+            0x33, 0xdb, 0x48, 0x85, 0xc0, 0x74, 0x09, 0x48, 0x8b, 0x58, 0x20, 0x48, 0x85, 0xdb, 0x75, 0x21,
+            0x48, 0x8b, 0x01, 0xff, 0x50, 0x48, 0x48, 0x85, 0xc0, 0x74, 0x16,
+            0x48, 0x8b, 0x80, 0x90, 0x01, 0, 0, 0x48, 0x85, 0xc0, 0x74, 0x0a, 0x48, 0x8b, 0x40, 0x20,
+            0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x48, 0x8b, 0xc3, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3};
+        auto ship_getter = dev_getter;
+        ship_getter[9] = ship_getter[43] = 0xd0;
+        ship_getter[10] = ship_getter[44] = 0;
+        ship_getter[34] = 0x38;
+        expect(state::matches_texture_layout(development, dev_setter, dev_getter) &&
+            state::matches_texture_layout(shipping, ship_setter, ship_getter) &&
+            !state::matches_texture_layout(development, ship_setter, ship_getter) &&
+            !state::matches_texture_layout(shipping, dev_setter, ship_getter) &&
+            !state::matches_texture_layout(development, dev_setter, ship_getter),
+            "UE5.9 Development and Shipping require their own tracked-access setter AND native resource getter");
+        for (size_t i = 0; i < dev_getter.size(); ++i) {
+            auto changed = dev_getter;
+            changed[i] ^= 0x80;
+            expect(!state::matches_texture_layout(development, dev_setter, changed),
+                "a changed UE5.9 getter cannot authorize an RHI layout");
+            expect(!state::matches_texture_layout(development, dev_setter, std::span{dev_getter}.first(i)),
+                "a truncated UE5.9 getter cannot authorize an RHI layout");
+        }
+        expect(state::tracked_present({2, 1}) && !state::tracked_present({2, 2}) &&
+            !state::tracked_present({2, 3}) && !state::tracked_present({2 | (1 << 16), 1}),
+            "only exact graphics PRESENT access is accepted");
+
+        constexpr uintptr_t begin = 0x140000000;
+        constexpr std::array<uint8_t, 20> dev_present{0x48, 0x8b, 0x8b, 0xb0, 0, 0, 0,
+            0x44, 0x8b, 0xc7, 0x8b, 0xd6, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40, 0x8b, 0xf8};
+        constexpr std::array<uint8_t, 20> ship_present{0x48, 0x8b, 0x8f, 0xa0, 0, 0, 0,
+            0x44, 0x8b, 0xc3, 0x8b, 0xd6, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40, 0x48, 0x8b};
+        auto wrong_present = dev_present;
+        wrong_present[17] = 0x48;
+        expect(state::matches_dxgi_present(dev_present) && state::matches_dxgi_present(ship_present) &&
+            !state::matches_dxgi_present(wrong_present) && !state::matches_dxgi_present(std::span{ship_present}.first<18>()),
+            "only reviewed DXGI Present callsite shapes qualify");
+        constexpr std::array<uint8_t, 16> checked_call{0x8b, 0xd6, 0x48, 0x8b, 0xcf, 0xe8,
+            0x30, 0xff, 0xff, 0xff, 0x8b, 0xd8, 0x85, 0xc0, 0x78, 0x0f};
+        constexpr std::array<uint8_t, 16> end_call{0x8b, 0xd6, 0x48, 0x8b, 0xcf, 0xe8,
+            0x98, 0x62, 0, 0, 0x41, 0xb7, 0x01, 0x4d, 0x85, 0xed};
+        auto wrong_end = end_call;
+        wrong_end[5] = 0xe9;
+        expect(state::present_checked_target(checked_call, begin) == begin - 0xd0 &&
+            state::end_rendering_target(end_call, begin) == begin + 0x6298 &&
+            !state::end_rendering_target(wrong_end, begin) &&
+            !state::rip_target(UINTPTR_MAX, state::u32_bytes(1)) && !state::rip_target(1, state::u32_bytes(0xfffffffe)),
+            "checked Present edges resolve signed displacements and reject jumps or overflow");
+
+        constexpr state::UnwindRecord first{0x1000, 0x1010, 0x4000}, prologue{0x1010, 0x1030, 0x4010},
+            sibling{0x10d0, 0x1120, 0x4030};
+        const auto lookup = [&](uint32_t rva) -> std::optional<state::UnwindRecord> {
+            for (auto e : {first, prologue, sibling}) {
+                if (rva >= e.begin && rva < e.end) { return e; }
+            }
+            return {};
+        };
+        auto parent = prologue;
+        auto read = [&]<class T>(uint32_t rva, T& value) {
+            if constexpr (sizeof(T) == 4) {
+                if (rva == first.unwind) { value = {1, 0, 0, 0}; return true; }
+                if (rva == prologue.unwind) { value = {0x21, 0, 3, 0}; return true; }
+                if (rva == sibling.unwind) { value = {0x21, 0, 0, 0}; return true; }
+            } else {
+                if (rva == prologue.unwind + 12) { value = first; return true; }
+                if (rva == sibling.unwind + 4) { value = parent; return true; }
+            }
+            return false;
+        };
+        expect(state::function_root(0x10e0, lookup, read) == first.begin &&
+            state::function_root(0x1015, lookup, read) == first.begin && !state::function_root(0x1040, lookup, read),
+            "the Present proof follows verified chained unwind siblings, not unrelated code in a gap");
+        parent.unwind++;
+        expect(!state::function_root(0x10e0, lookup, read), "reject an unwind chain parent that is not in the image table");
+        parent = sibling;
+        expect(!state::function_root(0x10e0, lookup, read), "reject a cyclic unwind chain");
+
+        constexpr std::array<uint8_t, 36> dev_gate{
+            0x44, 0x38, 0x2d, 0xf9, 0x1f, 0, 0, 0x74, 0x13,
+            0x4d, 0x8b, 0xc4, 0x49, 0x8b, 0xd7, 0x48, 0x8b, 0xce, 0xe8, 0xe9, 0x2f, 0, 0,
+            0xe9, 0xe4, 0x01, 0, 0, 0x8b, 0x0d, 0, 0, 0, 0, 0x48, 0x89};
+        auto ship_gate = dev_gate;
+        ship_gate[0] = 0x40;
+        ship_gate[2] = 0x35;
+        ship_gate[9] = 0x4c;
+        ship_gate[11] = 0xc3;
+        ship_gate[14] = 0xd4;
+        ship_gate[17] = 0xcf;
+        for (const auto& gate : {dev_gate, ship_gate}) {
+            std::array<uint8_t, 0x100> body{};
+            std::memcpy(body.data(), gate.data(), gate.size());
+            const auto result = state::sync_gate(body, begin);
+            expect(result && result->submission_thread_flag == begin + 0x2000 &&
+                result->schedule_present == begin + 0x3000 && result->skip_sync == begin + 0x200,
+                "both UE5.9 code shapes resolve a separate branch that skips the observed synchronous Present");
+            std::memcpy(body.data() + gate.size(), gate.data(), gate.size());
+            expect(!state::sync_gate(body, begin), "two plausible submission flags are ambiguous");
+            std::memset(body.data() + gate.size(), 0, gate.size());
+            body[25] = 0; // The asynchronous arm now jumps into the observed synchronous path.
+            expect(!state::sync_gate(body, begin), "the scheduled arm must skip the observed PresentChecked call");
+        }
         {
-            const state::PresentCallScope outer{state::first_present_return_rva};
+            const state::PresentCallScope outer{begin};
             {
                 const state::PresentCallScope nested{0};
-                expect(state::present_caller == 0, "DXGI Present1 cannot borrow the enclosing stock Present proof");
+                expect(state::present_caller == 0, "DXGI Present1 cannot borrow the enclosing Present proof");
             }
-            expect(state::present_caller == state::first_present_return_rva, "nested Present preserves the enclosing caller");
+            expect(state::present_caller == begin, "nested Present preserves the enclosing caller");
         }
-        expect(state::present_caller == 0, "stock Present evidence does not survive the callback scope");
+        expect(state::present_caller == 0, "Present evidence does not survive the callback scope");
     }
     {
         const bool lazy=sdk::ue59::lazy_viewstates(sdk::ue59::Identity::ReviewedSnapshot);
