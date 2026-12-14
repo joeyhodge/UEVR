@@ -56,75 +56,170 @@ constexpr auto FRAME_TIMING_LOG_INTERVAL = std::chrono::seconds(5);
 constexpr bool SHF_AUTO_MONO_CINEMATIC = true;
 constexpr bool SHF_AUTO_2D_SCREEN_FROM_MONO_CINEMATIC = true;
 
-uintptr_t ue59_dev_legacy_present_image() {
-    static const auto image = []() -> uintptr_t {
-        namespace state = uevr::ue59_present_state;
-        const auto module = utility::get_executable();
-        const auto base = reinterpret_cast<uintptr_t>(module);
-        if (!sdk::ue59::reviewed_runtime() || base == 0 ||
-            utility::get_module_size(module).value_or(0) != state::image_size) {
-            return 0;
-        }
+namespace present_state = uevr::ue59_present_state;
 
-        const auto code_matches = [&]<size_t N>(uintptr_t rva, const std::array<uint8_t, N>& expected) {
-            std::array<uint8_t, N> code{};
-            return sdk::discovery::executable_image(nullptr, base + rva, N) &&
-                sdk::discovery::read_process(nullptr, base + rva, code.data(), N) && code == expected;
-        };
-        // Tie the tracked-access field to its setter and the exact D3D12 texture
-        // vtable. The two Present callers belong to stock PresentInternal.
-        auto codeview = decltype(state::codeview){};
-        std::array<uintptr_t, 8> vtable{};
-        uint32_t barrier_type{};
-        if (!sdk::discovery::read_process(nullptr, base + state::codeview_rva, codeview.data(), codeview.size()) ||
-            codeview != state::codeview ||
-            !code_matches(state::tracked_access_setter_rva, std::array<uint8_t, 5>{0x48, 0x89, 0x51, 0x20, 0xc3}) ||
-            !code_matches(state::native_resource_getter_rva, std::array<uint8_t, 13>{
-                0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x81, 0x90, 0x01, 0x00, 0x00}) ||
-            !code_matches(state::submission_thread_check_rva, std::array<uint8_t, 9>{
-                0x44, 0x38, 0x2d, 0xbf, 0x55, 0x2a, 0x0c, 0x74, 0x13}) ||
-            !code_matches(state::first_present_return_rva - 3, std::array<uint8_t, 5>{0xff, 0x50, 0x40, 0x8b, 0xf8}) ||
-            !code_matches(state::second_present_return_rva - 3, std::array<uint8_t, 5>{0xff, 0x50, 0x40, 0x8b, 0xf8}) ||
-            !sdk::discovery::read_process(nullptr, base + state::texture_vtable_rva, vtable.data(), sizeof(vtable)) ||
-            vtable[3] != base + state::tracked_access_setter_rva ||
-            vtable[7] != base + state::native_resource_getter_rva ||
-            !sdk::discovery::read_process(nullptr, base + state::preferred_barrier_rva, &barrier_type, sizeof(barrier_type)) ||
-            barrier_type != 0) { // ED3D12BarrierImplementationType::Legacy
-            return 0;
+struct UE59PresentImage {
+    uintptr_t base{};
+    size_t size{};
+
+    enum class Region { code, readonly_data, writable_data };
+
+    bool contains(uintptr_t address, size_t count) const {
+        return address >= base && address - base < size && count <= size - (address - base);
+    }
+
+    bool has(uintptr_t address, size_t count, Region kind) const {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!contains(address, count) ||
+            VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) != sizeof(region) ||
+            reinterpret_cast<uintptr_t>(region.AllocationBase) != base || region.State != MEM_COMMIT ||
+            region.Type != MEM_IMAGE || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) { return false; }
+        const auto protection = region.Protect & 0xff;
+        const auto offset = address - reinterpret_cast<uintptr_t>(region.BaseAddress);
+        return offset < region.RegionSize && count <= region.RegionSize - offset &&
+            (kind == Region::code ? protection == PAGE_EXECUTE_READ :
+                kind == Region::readonly_data ? protection == PAGE_READONLY :
+                protection == PAGE_READWRITE || protection == PAGE_WRITECOPY);
+    }
+
+    template<class T> bool read(uintptr_t address, T& value, Region kind = Region::code) const {
+        return has(address, sizeof(value), kind) && sdk::discovery::read_process(nullptr, address, &value, sizeof(value));
+    }
+
+    uintptr_t function_start(uintptr_t pc) const {
+        if (!contains(pc, 1) || pc - base > UINT32_MAX) { return 0; }
+        const auto root = present_state::function_root(static_cast<uint32_t>(pc - base),
+            [&](uint32_t rva) -> std::optional<present_state::UnwindRecord> {
+                if (!has(base + rva, 1, Region::code)) { return {}; }
+                DWORD64 owner{};
+                const auto* entry = RtlLookupFunctionEntry(base + rva, &owner, nullptr);
+                RUNTIME_FUNCTION current{};
+                if (entry == nullptr || owner != base ||
+                    !read(reinterpret_cast<uintptr_t>(entry), current, Region::readonly_data)) { return {}; }
+                return present_state::UnwindRecord{current.BeginAddress, current.EndAddress, current.UnwindData};
+            }, [&](uint32_t rva, auto& value) { return read(base + rva, value, Region::readonly_data); });
+        return root ? base + *root : 0;
+    }
+};
+
+uintptr_t discover_ue59_submission_thread_flag(const UE59PresentImage& image, uintptr_t caller) {
+    std::array<uint8_t, 20> dxgi_call{};
+    if (caller < 18 || !image.read(caller - 18, dxgi_call) || !present_state::matches_dxgi_present(dxgi_call)) { return 0; }
+
+    std::array<void*, 32> stack{};
+    const auto depth = RtlCaptureStackBackTrace(0, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+    const auto frames = std::span{stack}.first(depth);
+    const auto match = std::ranges::find(frames, reinterpret_cast<void*>(caller));
+    if (frames.end() - match < 3) { return 0; }
+    const auto checked_return = reinterpret_cast<uintptr_t>(match[1]);
+    const auto end_return = reinterpret_cast<uintptr_t>(match[2]);
+    const auto internal = image.function_start(caller - 1);
+    const auto checked = checked_return != 0 ? image.function_start(checked_return - 1) : 0;
+    const auto end = end_return != 0 ? image.function_start(end_return - 1) : 0;
+    std::array<uint8_t, 16> checked_call{}, end_call{};
+    if (internal == 0 || checked == 0 || end == 0 || end_return <= end ||
+        end_return - end > present_state::end_rendering_code_limit || checked_return - checked < 10 ||
+        end_return - end < 10 || !image.read(checked_return - 10, checked_call) ||
+        !image.read(end_return - 10, end_call) ||
+        present_state::present_checked_target(checked_call, checked_return) != internal ||
+        present_state::end_rendering_target(end_call, end_return) != checked) { return 0; }
+
+    std::array<uint8_t, present_state::end_rendering_code_limit> body{};
+    const auto extent = end_return - end;
+    if (!image.has(end, extent, UE59PresentImage::Region::code) ||
+        !sdk::discovery::read_process(nullptr, end, body.data(), extent)) { return 0; }
+    const auto gate = present_state::sync_gate(std::span{body}.first(extent), end);
+    if (!gate || !image.has(gate->submission_thread_flag, 1, UE59PresentImage::Region::writable_data) ||
+        image.function_start(gate->schedule_present) != gate->schedule_present ||
+        image.function_start(gate->skip_sync) != end) { return 0; }
+    return gate->submission_thread_flag;
+}
+
+const present_state::TextureLayout* discover_ue59_texture_layout(const UE59PresentImage& image, uintptr_t vtable) {
+    std::array<uintptr_t, present_state::texture_slot_count> slots{};
+    if (!image.read(vtable, slots, UE59PresentImage::Region::readonly_data)) { return nullptr; }
+
+    const present_state::TextureLayout* found{};
+    for (const auto& layout : present_state::texture_layouts) {
+        std::array<uint8_t, 5> setter{};
+        std::array<uint8_t, present_state::getter_code_size> getter{};
+        if (image.read(slots[layout.setter_slot], setter) && image.read(slots[layout.getter_slot], getter) &&
+            present_state::matches_texture_layout(layout, setter, getter)) {
+            if (found != nullptr) { return nullptr; }
+            found = &layout;
         }
-        return base;
-    }();
-    return image;
+    }
+    return found;
+}
+
+template<class Result, class Discover>
+Result cached_ue59_witness(uintptr_t key, Discover discover) {
+    // Cache positive and negative code proofs on the Present thread. An
+    // unknown caller or vtable cannot trigger a recurring scan on that thread.
+    struct Entry { uintptr_t key{}; Result result{}; };
+    static thread_local std::array<Entry, 4> entries{};
+    if (key == 0) { return {}; }
+    for (auto& entry : entries) {
+        if (entry.key == key) { return entry.result; }
+        if (entry.key == 0) {
+            entry = {key, discover()};
+            return entry.result;
+        }
+    }
+    return {};
 }
 
 bool ue59_scene_has_present_access(FRHITexture2D* texture, ID3D12Resource* resource, ID3D12CommandQueue* queue,
     uint32_t eye_width, uint32_t eye_height)
 {
-    namespace state = uevr::ue59_present_state;
-    const auto image = ue59_dev_legacy_present_image();
-    if (image == 0 || texture == nullptr || resource == nullptr || queue == nullptr ||
-        state::present_caller < image || !state::stock_present_caller(state::present_caller - image)) {
-        return false;
-    }
-
-    // Submission-thread Present may run while the next RHI task writes the
-    // tracked state. Only inspect it on the synchronous RHI Present path.
-    uint8_t submission_thread{};
-    state::TexturePrefix tracked{};
-    if (!sdk::discovery::read_process(nullptr, image + state::submission_thread_present_rva,
-            &submission_thread, sizeof(submission_thread)) || submission_thread != 0 ||
-        !sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(texture), &tracked, sizeof(tracked)) ||
-        !state::tracked_present(tracked, image + state::texture_vtable_rva)) {
-        return false;
-    }
+    if (texture == nullptr || resource == nullptr || queue == nullptr || present_state::present_caller == 0 ||
+        !sdk::ue59::reviewed_runtime()) { return false; }
 
     const auto desc = resource->GetDesc();
-    return eye_width != 0 && eye_height != 0 && desc.Width == 2ull * eye_width && desc.Height == eye_height &&
+    const auto packed_scene = eye_width != 0 && eye_height != 0 && desc.Width == 2ull * eye_width && desc.Height == eye_height &&
         desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.MipLevels == 1 && desc.DepthOrArraySize == 1 &&
         desc.SampleDesc.Count == 1 && desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS &&
         (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
-        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) == 0 &&
-        queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) == 0;
+    if (!packed_scene || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) { return false; }
+
+    static const auto image = [] {
+        const auto module = utility::get_executable();
+        return UE59PresentImage{reinterpret_cast<uintptr_t>(module), utility::get_module_size(module).value_or(0)};
+    }();
+    if (image.base == 0 || !image.contains(present_state::present_caller, 1)) { return false; }
+
+    const auto flag = cached_ue59_witness<uintptr_t>(present_state::present_caller, [&] {
+        return discover_ue59_submission_thread_flag(image, present_state::present_caller);
+    });
+    const auto memory = sdk::discovery::process_memory();
+    uint8_t submission_thread{};
+    if (flag == 0 || !memory.load(flag, submission_thread) || submission_thread != 0) { return false; }
+
+    const auto rhi = reinterpret_cast<uintptr_t>(texture);
+    uintptr_t vtable{};
+    if (!memory.load(rhi, vtable)) { return false; }
+    const auto* layout = cached_ue59_witness<const present_state::TextureLayout*>(vtable, [&] {
+        return discover_ue59_texture_layout(image, vtable);
+    });
+    if (layout == nullptr) { return false; }
+
+    // The synchronous RHI Present path submits prior work before this copy.
+    // Legacy PRESENT and enhanced LAYOUT_PRESENT both hand off in COMMON.
+    // Only use that interop state for the exact live, directly owned texture.
+    present_state::TrackedAccess tracked{};
+    uintptr_t resource_owner{}, native{};
+    const bool verified = memory.load(rhi + layout->tracked_offset, tracked) && present_state::tracked_present(tracked) &&
+        memory.load(rhi + layout->resource_offset, resource_owner) && resource_owner >= 0x10000 &&
+        resource_owner <= UINTPTR_MAX - present_state::native_resource_offset &&
+        memory.load(resource_owner + present_state::native_resource_offset, native) &&
+        native == reinterpret_cast<uintptr_t>(resource);
+    if (verified) {
+        SPDLOG_INFO_ONCE("[UE5.9][D3D12] Verified graphics PRESENT access for the viewport scene (tracked=+0x{:x}, native getter slot {}). Restoring COMMON/PRESENT after copies",
+            unsigned(layout->tracked_offset), layout->getter_slot);
+    }
+    return verified;
 }
 
 enum SwapchainRecreateReason : uint32_t {
@@ -2171,10 +2266,6 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             vr->get_hmd_width(), vr->get_hmd_height());
     auto scene_source_state = ue59_present_scene ? D3D12_RESOURCE_STATE_PRESENT :
         use_stable_external_backbuffer_copy ? ENGINE_SRC_COLOR : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    if (ue59_present_scene) {
-        SPDLOG_INFO_ONCE("[UE5.9][D3D12] Verified graphics PRESENT access for the viewport scene; preserving COMMON/PRESENT for D3D12 copies");
-    }
-
     if (is_stalker2_ue51_external_backbuffer) {
         static auto s_stalker2_last_d3d12_frame = std::chrono::steady_clock::time_point{};
         const auto now = std::chrono::steady_clock::now();
