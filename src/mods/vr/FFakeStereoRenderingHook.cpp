@@ -48,6 +48,7 @@
 #include <sdk/TheSinkingCity2Native.hpp>
 #include "UE58NativeFix.hpp"
 #include "UE59NativeFix.hpp"
+#include "UE59PlanarReflection.hpp"
 #include "UE584Development.hpp"
 #include "UE59NativeD3D11.hpp"
 #include <sdk/FinalFantasyResonance.hpp>
@@ -9918,7 +9919,7 @@ bool read_dune_frame_memory(uintptr_t address, void* output, size_t size) {
 std::optional<uintptr_t> resolve_dune_begin_rendering_viewfamilies();
 bool dune_callback_code_belongs_to_entry(uintptr_t entry, uintptr_t code, size_t size);
 
-std::optional<uintptr_t> find_unique_dune_code_pattern(HMODULE module, const std::string& pattern) {
+std::optional<uintptr_t> find_unique_engine_code_pattern(HMODULE module, const std::string& pattern) {
     const auto base = reinterpret_cast<uintptr_t>(module);
     IMAGE_DOS_HEADER dos{};
     IMAGE_NT_HEADERS64 nt{};
@@ -9970,7 +9971,7 @@ bool validated_dune_frame_handoff() {
         // One-time, read-only discovery. Follow verified calls rather than
         // substituting another update's RVAs or running scans in frame callbacks.
         const auto renderer = resolve_dune_begin_rendering_viewfamilies();
-        const auto bridge = find_unique_dune_code_pattern(module, uevr::dune_frame::bridge_pattern());
+        const auto bridge = find_unique_engine_code_pattern(module, uevr::dune_frame::bridge_pattern());
         std::array<uint8_t, uevr::dune_renderer::maximum_abi_bytes> renderer_code{};
         if (!renderer || !bridge || !read_dune_frame_memory(*renderer, renderer_code.data(), renderer_code.size())) {
             SPDLOG_WARN("[Dune][FrameHandoff] Missing readable renderer or unique command bridge; RDG handoff remains disabled (renderer={} bridge={})",
@@ -10171,7 +10172,7 @@ void attempt_hook_dune_smartgi() {
         SPDLOG_WARN("[Dune][SmartGI] Authored primary-eye link did not validate in this binary; no clipmap hook installed");
         return;
     }
-    const auto getter = find_unique_dune_code_pattern(module,
+    const auto getter = find_unique_engine_code_pattern(module,
         "48 83 EC 58 45 33 D2 4D 8B D9 4C 89 11 4C 8B C1 44 89 51 08 4C 89 51 10");
     const auto lookup = [&](uintptr_t at) -> std::optional<s::UnwindFunction> {
         DWORD64 owner{};
@@ -11862,7 +11863,7 @@ std::optional<uintptr_t> resolve_dune_begin_rendering_viewfamilies() {
             "48 83 C4 38 C3";
         constexpr size_t call_offset = 0x2C;
 
-        const auto wrapper = find_unique_dune_code_pattern(module, wrapper_pattern);
+        const auto wrapper = find_unique_engine_code_pattern(module, wrapper_pattern);
         if (!wrapper) {
             SPDLOG_ERROR(
                 "[Dune][NativeStereoFix] Refusing activation: the verified singular BeginRenderingViewFamily wrapper was not found");
@@ -19617,6 +19618,93 @@ void FFakeStereoRenderingHook::attempt_hook_bodycam_update_pre_exposure() {
         *target);
 }
 
+void FFakeStereoRenderingHook::attempt_hook_ue59_planar_reflections() try {
+    namespace planar = uevr::ue59_planar;
+    if (m_ue59_planar_reflection_setup_hook || !sdk::ue59::reviewed_runtime()) { return; }
+    static auto discovery = std::async(std::launch::async, []() -> std::optional<uintptr_t> {
+        const auto module = utility::get_executable();
+        const auto base = reinterpret_cast<uintptr_t>(module);
+        const auto size = utility::get_module_size(module).value_or(0);
+        if (!base || !size) { return {}; }
+
+        const auto memory = sdk::discovery::process_memory();
+        std::optional<uintptr_t> verified;
+        for (const auto& shape : planar::setup_shapes) {
+            const auto entry = find_unique_engine_code_pattern(module, std::string{shape.entry});
+            if (!entry) { continue; }
+            const size_t extent = size_t{shape.return_byte} + 1;
+            std::array<uint8_t, planar::setup_shapes[0].return_byte + 1> code{};
+            DWORD64 owner{};
+            const auto unwind = RtlLookupFunctionEntry(*entry, &owner, nullptr);
+            if (extent > code.size() || *entry < base || *entry - base >= size ||
+                extent > size - (*entry - base) || owner != base || !unwind ||
+                unwind->BeginAddress != *entry - base ||
+                !memory.executable(memory.context, *entry, extent) ||
+                !memory.read(memory.context, *entry, code.data(), extent) ||
+                !planar::setup_body_matches(std::span{code}.first(extent), shape) || verified) { return {}; }
+            verified = entry;
+        }
+        return verified;
+    });
+    if (!discovery.valid() || discovery.wait_for(std::chrono::milliseconds{0}) != std::future_status::ready) { return; }
+
+    const auto entry = discovery.get();
+    if (!entry) {
+        SPDLOG_INFO("[UE5.9][NativeStereoFix] No verified planar reflection setup routine; leaving uniforms untouched");
+        return;
+    }
+    m_ue59_planar_reflection_setup_hook = safetyhook::create_inline(
+        reinterpret_cast<void*>(*entry), &ue59_planar_reflection_setup_hook, safetyhook::InlineHook::StartDisabled);
+    if (!m_ue59_planar_reflection_setup_hook || !m_ue59_planar_reflection_setup_hook.enable()) {
+        m_ue59_planar_reflection_setup_hook.reset();
+        SPDLOG_WARN("[UE5.9][NativeStereoFix] Could not enable the planar reflection uniform hook");
+        return;
+    }
+    SPDLOG_INFO("[UE5.9][NativeStereoFix] Verified planar reflection uniform setup at {:x}", *entry);
+} catch (...) {
+    SPDLOG_WARN_ONCE("[UE5.9][NativeStereoFix] Planar reflection discovery did not complete");
+}
+
+void FFakeStereoRenderingHook::ue59_planar_reflection_setup_hook(const void* view, const void* proxy, void* uniforms) {
+    namespace planar = uevr::ue59_planar;
+    g_hook->m_ue59_planar_reflection_setup_hook.unsafe_call<void>(view, proxy, uniforms);
+    if (!view || !proxy || !uniforms) { return; }
+
+    const auto packet = g_hook->m_native_stereo_frame_packet.load(std::memory_order_acquire);
+    if (!packet || !packet->ue59_planar_right_target || !packet->capture) { return; }
+    const auto rtm = g_hook->get_render_target_manager();
+    if (!rtm || rtm->get_scene_capture_target_snapshot() != packet->capture) { return; }
+
+    const auto memory = sdk::discovery::process_memory();
+    const auto view_address = reinterpret_cast<uintptr_t>(view);
+    const planar::Owner owner{reinterpret_cast<uintptr_t>(packet->ue59_planar_right_target),
+        reinterpret_cast<uintptr_t>(packet->scene), reinterpret_cast<uintptr_t>(packet->right_state),
+        packet->capture_generation};
+    planar::ViewPrefix prefix{};
+    planar::FamilyPrefix family{};
+    planar::EyeFields eye{};
+    uintptr_t first_view{};
+    if (!memory.load(view_address, prefix) || prefix.state != owner.right_state ||
+        !memory.load(prefix.family, family) || family.target != owner.target ||
+        !memory.load(family.views, first_view) || !memory.load(view_address + sdk::ue59::view_layout.pass, eye) ||
+        !planar::owns_split_right(owner, rtm->get_scene_capture_generation(), view_address,
+            prefix, family, first_view, eye)) { return; }
+
+    planar::Uniforms sample{};
+    const auto output = reinterpret_cast<uintptr_t>(uniforms);
+    if (!memory.load(output, sample) || !planar::fill_missing_right_slot(sample) ||
+        !is_writable_process_range(output, sizeof(sample)) ||
+        rtm->get_scene_capture_generation() != owner.generation) { return; }
+
+    // Only the two planar-reflection fields used by the right-eye shader
+    // change. The engine's view index and both eyes' history remain intact.
+    auto* bytes = static_cast<uint8_t*>(uniforms);
+    std::memcpy(bytes + offsetof(planar::Uniforms, projection) + sizeof(sample.projection[0]),
+        sample.projection[1].data(), sizeof(sample.projection[1]));
+    std::memcpy(bytes + offsetof(planar::Uniforms, uv) + sizeof(sample.uv[0]), sample.uv[1].data(), sizeof(sample.uv[1]));
+    SPDLOG_INFO_ONCE("[UE5.9][NativeStereoFix] Filled the empty planar reflection slot for the split right eye");
+}
+
 bool FFakeStereoRenderingHook::hook_game_viewport_client() try {
     if (uevr::nascar::is_target()) {
         if (m_nascar_draw.active()) { return true; }
@@ -27244,7 +27332,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         std::memcpy(&frame, reinterpret_cast<const uint8_t*>(view_family) + offset, sizeof(frame));
         return frame;
     };
-    const auto publish_native_packet = [&]() {
+    const auto publish_native_packet = [&](sdk::FRenderTarget* ue59_planar_right_target = nullptr) {
         auto packet = std::make_shared<NativeStereoFramePacket>();
         packet->capture = native_capture_snapshot;
         packet->ue59_dx11_binding = ue59_dx11_binding;
@@ -27255,6 +27343,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         packet->right_state = native_right_metadata.state;
         packet->main_target = original_target;
         packet->scene = view_family_scene;
+        packet->ue59_planar_right_target = ue59_planar_right_target;
         packet->serial = g_hook->m_native_stereo_packet_serial.fetch_add(1, std::memory_order_acq_rel) + 1;
         packet->capture_generation = native_capture_snapshot->generation;
         packet->d3d11_snapshot_transaction = daysgone_snapshot_transaction;
@@ -27594,6 +27683,15 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         right_views->count = 1;
         TArrayViewViewFamily families{linked.data(), static_cast<int32_t>(*count)};
         SPDLOG_INFO_ONCE("[{}][NativeStereoFix] Rendering independent linked eye families in one original call; physical PRIMARY right view retains logical eye/state/exposure", sdk::ue59::is_runtime() ? "UE5.9" : "UE5.8");
+        sdk::FRenderTarget* ue59_planar_right_target{};
+        if (sdk::ue59::reviewed_runtime() && view_families.size() == 1 && *count == 2 &&
+            linked[0] == view_family && linked[1] == right_family && rtfrt != original_target &&
+            native_right_view->get_view_family_offset(right_family) == offsetof(uevr::ue59_planar::ViewPrefix, family)) {
+            // Unreal queues planar updates in family order. The last update
+            // belongs to this right-only family, with its projection in slot 0.
+            g_hook->attempt_hook_ue59_planar_reflections();
+            if (g_hook->m_ue59_planar_reflection_setup_hook) { ue59_planar_right_target = rtfrt; }
+        }
         if (ue59_dx11_binding) {
             // Remember a split render even if the subsequent ownership check cannot publish its packet.
             g_hook->m_ue59_dx11_split_clocks.store(
@@ -27614,7 +27712,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                 "linked eye ownership, logical identity, restoration or capture generation changed");
             return;
         }
-        publish_native_packet();
+        publish_native_packet(ue59_planar_right_target);
         return;
     }
 
