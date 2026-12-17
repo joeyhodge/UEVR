@@ -34,9 +34,15 @@ finite forward-facing common perspective; horizon-crossing rays fail closed.
 The engine renders in the left optical orientation at the midpoint of the eyes.
 OpenXR maps the submitted common-pose crops to each physical display (as allowed
 by [XrCompositionLayerProjectionView](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrCompositionLayerProjectionView.html)).
-OpenVR is not implemented. Extreme Compatibility, split-screen, 2D Screen Mode,
+OpenVR Mono is not implemented. Extreme Compatibility, split-screen, 2D Screen Mode,
 SceneView compatibility, stereo emulation, and the restricted NASCAR rendering
 paths are not eligible.
+
+Dune's separate **Dune OpenVR World-Off Menus (Experimental)** option is for
+Steam DX12 Native Stereo, not Mono. It leaves the rendering method alone.
+Only a live viewport whose verified Draw path reports world rendering disabled
+can submit the menu by itself. Ordinary menus with a rendered world and
+unrecognized builds retain the original path.
 
 The scene copy requires a matching, single-sample, single-mip, non-array BGRA8
 source/destination on the same device. Unexpected formats, missing hooks,

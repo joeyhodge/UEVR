@@ -563,6 +563,14 @@ std::shared_ptr<const uevr::ue59_native::dx11::Binding> D3D11Component::prepare_
 }
 
 vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
+    const bool wants_openvr_movie = vr->wants_dispatch_openvr_movie();
+    bool openvr_movie_submitted{};
+    const utility::ScopeGuard retire_openvr_movie{[&] {
+        if (const auto* runtime = vr->get_runtime(); runtime && runtime->is_openvr() && !openvr_movie_submitted) {
+            vr->get_overlay_component().clear_openvr_movie();
+        }
+        if (wants_openvr_movie) { uevr::dispatch_movie::note_submission(true, openvr_movie_submitted); }
+    }};
     utility::pacing::ScopedEvent pacing_frame{utility::pacing::Stage::d3d11_frame,
         vr->get_frame_count() >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown,
         static_cast<uint32_t>(vr->get_frame_count())};
@@ -992,20 +1000,26 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         daysgone_menu_is_in_scene &&
         vr != nullptr &&
         vr->is_daysgone_bend_ui_placement_fix_enabled();
+    const bool daysgone_openvr_ahud = daysgone_menu_is_in_scene && vr &&
+        vr->is_openvr_native_layer_mode() && vr->is_gui_enabled();
+    m_daysgone_openvr_ahud_image_source = 0;
+
     const bool daysgone_ahud_active =
         daysgone_menu_is_in_scene &&
         vr != nullptr &&
         runtime != nullptr &&
-        runtime->is_openxr() &&
+        (runtime->is_openxr() || daysgone_openvr_ahud) &&
         vr->is_hmd_active() &&
         vr->is_ahud_compatibility_enabled();
+    m_daysgone_openvr_ahud_mode = daysgone_openvr_ahud && daysgone_ahud_active;
     const bool daysgone_slate_target_requested =
         ffsr != nullptr &&
         (daysgone_ahud_active ||
          (daysgone_bend_fix_active && ffsr->should_use_daysgone_slate_ui_overlay()));
 
     if (daysgone_slate_target_requested) {
-        daysgone_native_ui_target = reinterpret_cast<ID3D11Texture2D*>(ffsr->get_daysgone_slate_native_ui_target());
+        daysgone_native_ui_target = reinterpret_cast<ID3D11Texture2D*>(daysgone_openvr_ahud && daysgone_ahud_active
+            ? ffsr->get_daysgone_openvr_ahud_source() : ffsr->get_daysgone_slate_native_ui_target());
         if (daysgone_native_ui_target != nullptr &&
             is_d3d11_or_dxgi_com_object(reinterpret_cast<IUnknown*>(daysgone_native_ui_target)))
         {
@@ -1032,7 +1046,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         }
 
         if (daysgone_ahud_active) {
-            SPDLOG_INFO("[DaysGone][AHUD] Armed fixed-stage UI after OpenXR/HMD became ready");
+            SPDLOG_INFO("[DaysGone][AHUD] Armed fixed-stage UI after the runtime/HMD became ready");
         }
     }
     m_daysgone_ahud_was_active = daysgone_ahud_active;
@@ -1211,7 +1225,23 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
     // Duplicate frames can sometimes cause the UI to get stuck on the screen.
     // and can lock up the compositor.
     if (runtime->is_openvr() && get_ui_tex().Get() != nullptr) {
-        if (is_right_eye_frame) {
+        if (daysgone_openvr_ahud && daysgone_ahud_active) {
+            D3D11_TEXTURE2D_DESC destination{};
+            m_ui_tex->GetDesc(&destination);
+            const auto source = reinterpret_cast<uintptr_t>(daysgone_native_ui_target);
+            if (is_right_eye_frame && using_daysgone_ahud_ui_target &&
+                source == ffsr->get_daysgone_openvr_ahud_source() &&
+                destination.Width == daysgone_native_ui_desc.Width &&
+                destination.Height == daysgone_native_ui_desc.Height &&
+                render_daysgone_ui_key_to_rt(m_ui_tex.Get(), m_engine_ui_ref,
+                    ffsr->get_daysgone_slate_ui_key_threshold(), ffsr->get_daysgone_slate_ui_key_softness(),
+                    ffsr->get_daysgone_slate_ui_key_opacity(), ui_invert_alpha,
+                    0, 0, 1, false, 0, 0, 0, 0, 0, 0, 1, 0, 0)) {
+                m_daysgone_openvr_ahud_image_source = source;
+            } else {
+                ffsr->invalidate_daysgone_ahud_submission();
+            }
+        } else if (is_right_eye_frame) {
             if (is_2d_screen) {
                 copy_tex(m_2d_screen_tex[0], get_ui_tex().Get());
             } else if (m_engine_ui_ref.has_texture()) {
@@ -1646,6 +1676,43 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         if (runtime->is_openvr()) {
             auto openvr = vr->get_runtime<runtimes::OpenVR>();
             const auto submit_pose = openvr->get_pose_for_submit();
+            bool movie_accepted = false;
+            if (wants_openvr_movie && m_left_eye_rtv && m_right_eye_rtv) {
+                using namespace uevr::dispatch_movie;
+                const auto movie = read();
+                auto& overlay = vr->get_overlay_component();
+                if (movie && movie->texture && current(*movie) && extent(movie->width, movie->height)) {
+                    D3D11_TEXTURE2D_DESC dest{};
+                    ComPtr<ID3D11Device> owner;
+                    if (m_openvr_dispatch_movie_tex) {
+                        m_openvr_dispatch_movie_tex->GetDesc(&dest);
+                        m_openvr_dispatch_movie_tex->GetDevice(&owner);
+                    }
+                    const bool same = owner.Get() == device && dest.Width == movie->width && dest.Height == movie->height;
+                    if (!same && overlay.clear_openvr_movie()) {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        desc.Width = movie->width;
+                        desc.Height = movie->height;
+                        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        desc.Usage = D3D11_USAGE_DEFAULT;
+                        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        ComPtr<ID3D11Texture2D> new_texture;
+                        if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &new_texture))) {
+                            m_openvr_dispatch_movie_tex = std::move(new_texture);
+                            dest = desc;
+                            owner = device;
+                        }
+                    }
+                    if (m_openvr_dispatch_movie_tex && owner.Get() == device && dest.Width == movie->width &&
+                        dest.Height == movie->height && current(*movie) &&
+                        copy_movie(context.Get(), m_openvr_dispatch_movie_tex.Get(), movie->texture.Get()) && current(*movie)) {
+                        const vr::Texture_t texture{m_openvr_dispatch_movie_tex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto};
+                        movie_accepted = overlay.present_openvr_movie(texture, movie->width, movie->height, true);
+                    }
+                }
+                if (!movie_accepted) { overlay.clear_openvr_movie(); }
+            }
 
             vr::EVRCompositorError e = vr::VRCompositorError_None;
 
@@ -1663,9 +1730,14 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                     src_box.right = m_backbuffer_size[0] / 2;
                 }
 
-                context->CopySubresourceRegion(m_left_eye_tex.Get(), 0, 0, 0, 0, backbuffer.Get(), 0, &src_box);
+                if (movie_accepted) {
+                    constexpr float black[]{0, 0, 0, 1};
+                    context->ClearRenderTargetView(m_left_eye_rtv.Get(), black);
+                } else {
+                    context->CopySubresourceRegion(m_left_eye_tex.Get(), 0, 0, 0, 0, backbuffer.Get(), 0, &src_box);
+                }
 
-                if (m_is_shader_setup) {
+                if (m_is_shader_setup && !movie_accepted) {
                     ID3D11RenderTargetView* views[] = { m_left_eye_rtv.Get() };
                     context->OMSetRenderTargets(1, views, nullptr);
                     //context->ClearRenderTargetView(m_right_eye_rtv.Get(), clear_color);
@@ -1690,7 +1762,10 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             // Copy the back buffer to the right eye texture.
-            if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
+            if (movie_accepted) {
+                constexpr float black[]{0, 0, 0, 1};
+                context->ClearRenderTargetView(m_right_eye_rtv.Get(), black);
+            } else if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
                 D3D11_BOX src_box{};
                 if (!vr->is_extreme_compatibility_mode_enabled()) {
                     if (!is_afr) {
@@ -1739,7 +1814,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 }
             }
 
-            if (m_is_shader_setup) {
+            if (m_is_shader_setup && !movie_accepted) {
                 ID3D11RenderTargetView* views[] = { m_right_eye_rtv.Get() };
                 context->OMSetRenderTargets(1, views, nullptr);
                 invoke_shader(vr->m_frame_count, 1, m_backbuffer_size[0] / 2, m_backbuffer_size[1]);
@@ -1766,6 +1841,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             vr->m_submitted = true;
+            openvr_movie_submitted = movie_accepted;
         }
 
         /*if (runtime->ready() && vr->m_desktop_fix->value()) {
@@ -1972,6 +2048,8 @@ void D3D11Component::on_reset(VR* vr, bool mono_retired) {
         return;
     }
     m_daysgone_ahud_was_active = false;
+    m_daysgone_openvr_ahud_image_source = 0;
+    m_daysgone_openvr_ahud_mode = false;
 
     if (vr != nullptr) {
         if (vr->m_fake_stereo_hook != nullptr) {
@@ -2410,7 +2488,7 @@ bool D3D11Component::ensure_daysgone_ui_key_resources() {
     return true;
 }
 
-void D3D11Component::render_daysgone_ui_key_to_rt(
+bool D3D11Component::render_daysgone_ui_key_to_rt(
     ID3D11Texture2D* render_target,
     TextureContext& srv,
     float threshold,
@@ -2431,12 +2509,12 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
     float footer_src_y,
     float footer_src_h)
 {
-    if (render_target == nullptr || !srv.has_srv()) {
-        return;
+    if (render_target == nullptr || !srv.has_srv() || render_target == srv.tex.Get() || !m_game_batch) {
+        return false;
     }
 
     if (!ensure_daysgone_ui_key_resources()) {
-        return;
+        return false;
     }
 
     auto& hook = g_framework->get_d3d11_hook();
@@ -2449,7 +2527,7 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
 
     TextureContext rtv{render_target};
     if (!rtv.has_rtv()) {
-        return;
+        return false;
     }
 
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -2569,6 +2647,7 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
         m_game_batch->Draw(srv, dest_rect, tint);
     }
     m_game_batch->End();
+    return true;
 }
 
 bool D3D11Component::setup() {
