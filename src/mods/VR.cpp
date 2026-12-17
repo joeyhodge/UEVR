@@ -8963,6 +8963,17 @@ void VR::update_shf_auto_2d_mode(sdk::UGameEngine* engine) {
     }
 }
 
+bool VR::wants_dispatch_openvr_movie() const {
+    return m_compatibility_dispatch_world_locked_movies->value() && is_dispatch_executable() &&
+        is_openvr_native_layer_mode() && !m_disable_overlay && is_hmd_active();
+}
+
+bool VR::wants_dune_openvr_world_off_menu() const {
+    return m_compatibility_dune_openvr_world_off_menu->value() && m_is_d3d12 &&
+        is_dune_awakening_executable_cached() && is_openvr_native_layer_mode() &&
+        is_hmd_active() && is_gui_enabled() && !m_disable_overlay;
+}
+
 void VR::update_dispatch_movie_state(sdk::UGameEngine* engine) {
     if (!is_dispatch_executable()) { return; }
     const auto runtime = get_runtime();
@@ -8970,7 +8981,8 @@ void VR::update_dispatch_movie_state(sdk::UGameEngine* engine) {
         true, m_compatibility_dispatch_world_locked_movies->value(),
         runtime && runtime->is_openxr(), is_using_native_stereo(), is_using_2d_screen(),
         is_using_mono() || is_dibr_rendering_method_selected() || is_stereo_emulation_enabled(),
-        g_framework->is_dx11(), g_framework->is_dx12()}, engine ? engine->get_world() : nullptr);
+        g_framework->is_dx11(), g_framework->is_dx12(), wants_dispatch_openvr_movie()},
+        engine ? engine->get_world() : nullptr);
 }
 
 void VR::update_mixtape_auto_2d_mode(sdk::UGameEngine* engine) {
@@ -17270,6 +17282,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 }
             }
             if (is_dune_awakening_executable_cached()) {
+                m_compatibility_dune_openvr_world_off_menu->draw("Dune OpenVR World-Off Menus (Experimental)");
+                if (m_compatibility_dune_openvr_world_off_menu->value()) {
+                    ImGui::TextWrapped("Steam DX12 Native Stereo only. Uses the validated Slate image when Dune stops drawing the world. Does not enable Mono on OpenVR.");
+                }
                 m_compatibility_dune_true_stereo->draw("Dune: Awakening True Stereo (Experimental)");
                 if (m_compatibility_dune_true_stereo->value()) {
                     ImGui::TextWrapped(

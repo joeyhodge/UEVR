@@ -4,7 +4,8 @@
 #include <vector>
 
 namespace dispatch_movie_tests {
-template<class Expect> void dx12(Expect&& expect, ID3D12Device* device, ID3D12CommandQueue* queue) {
+template<class Expect> void dx12_copy(Expect&& expect, ID3D12Device* device, ID3D12CommandQueue* queue,
+    D3D12_RESOURCE_STATES destination_state) {
     using Microsoft::WRL::ComPtr;
     const auto check=[](HRESULT hr) { if (FAILED(hr)) { throw std::runtime_error("Dispatch DX12 WARP setup/copy failed"); } };
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -21,7 +22,7 @@ template<class Expect> void dx12(Expect&& expect, ID3D12Device* device, ID3D12Co
     D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,width,height,1,3,DXGI_FORMAT_B8G8R8A8_TYPELESS,{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     auto source=make(desc,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
     desc.MipLevels=1; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    auto destination=make(desc,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    auto destination=make(desc,D3D12_HEAP_TYPE_DEFAULT,destination_state);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
     UINT64 size{};
     device->GetCopyableFootprints(&desc,0,1,0,&layout,nullptr,nullptr,&size);
@@ -44,14 +45,17 @@ template<class Expect> void dx12(Expect&& expect, ID3D12Device* device, ID3D12Co
     barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition={source.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,state};
     list->ResourceBarrier(1,&barrier);
-    expect(uevr::dispatch_movie::copy_movie(list.Get(),destination.Get(),source.Get(),state),"Dispatch DX12 full movie top-mip copy");
+    expect(uevr::dispatch_movie::copy_movie(list.Get(),destination.Get(),source.Get(),state,destination_state),
+        "Dispatch DX12 full movie top-mip copy with the runtime's destination state");
     expect(!uevr::dispatch_movie::copy_movie(list.Get(),destination.Get(),source.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET) &&
-        !uevr::dispatch_movie::copy_movie(list.Get(),source.Get(),source.Get(),state),"Dispatch DX12 rejects write-state guesses and self copies");
+        !uevr::dispatch_movie::copy_movie(list.Get(),source.Get(),source.Get(),state) &&
+        !uevr::dispatch_movie::copy_movie(list.Get(),destination.Get(),source.Get(),state,D3D12_RESOURCE_STATE_COMMON),
+        "Dispatch DX12 rejects write-state guesses, unknown overlay states and self copies");
     // Other mips remained COPY_DEST. This all-mip barrier is valid only if the
     // copy helper restored mip zero and never transitioned the remaining mips.
     barrier.Transition={source.Get(),0,state,D3D12_RESOURCE_STATE_COPY_DEST}; list->ResourceBarrier(1,&barrier);
     barrier.Transition={source.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_DEST,state}; list->ResourceBarrier(1,&barrier);
-    barrier.Transition={destination.Get(),0,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE}; list->ResourceBarrier(1,&barrier);
+    barrier.Transition={destination.Get(),0,destination_state,D3D12_RESOURCE_STATE_COPY_SOURCE}; list->ResourceBarrier(1,&barrier);
     from={}; from.pResource=destination.Get(); from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     to={}; to.pResource=readback.Get(); to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint=layout;
     list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
@@ -73,5 +77,10 @@ template<class Expect> void dx12(Expect&& expect, ID3D12Device* device, ID3D12Co
     }
     expect(equal,"Dispatch DX12 preserves all pixels including transparent alpha and every movie border");
     readback->Unmap(0,nullptr);
+}
+
+template<class Expect> void dx12(Expect&& expect, ID3D12Device* device, ID3D12CommandQueue* queue) {
+    dx12_copy(expect, device, queue, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    dx12_copy(expect, device, queue, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 }
