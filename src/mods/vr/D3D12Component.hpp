@@ -32,6 +32,7 @@
 #include "Stalker2NativeD3D12.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "DuneMonoMenu.hpp"
+#include "GalacticRacerOpenVRUI.hpp"
 #include "utility/DiagnosticSnapshot.hpp"
 
 class VR;
@@ -65,6 +66,15 @@ public:
     auto& openxr() { return m_openxr; }
     const auto& openxr() const { return m_openxr; }
     auto& get_openvr_ui_tex() { return m_openvr.ui_tex; }
+
+    struct SwgrOpenVRSlateView {
+        ID3D12Resource* texture{};
+        ID3D12CommandQueue* queue{};
+        uevr::swgr::openvr_ui::Extent size{};
+        uint64_t generation{};
+    };
+    static bool uses_swgr_openvr_slate(const VR* vr);
+    std::optional<SwgrOpenVRSlateView> get_swgr_openvr_slate(const VR* vr) const;
 
     struct HitchFrameSnapshot {
         bool sample_available{};
@@ -371,6 +381,22 @@ private:
 
     ID3D12Resource* m_last_checked_native{nullptr};
     std::atomic_uint64_t m_stupid_never_dies_openvr_ui_resize_pending{};
+
+    bool prepare_swgr_openvr_slate(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue,
+        uevr::swgr::openvr_ui::Extent size);
+    struct {
+        ComPtr<ID3D12Resource> texture;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Device> device;
+        D3D12_RESOURCE_DESC desc{};
+        uevr::swgr::openvr_ui::Source copied{};
+        ComPtr<ID3D12Resource> copy_source;
+        ComPtr<ID3D12DescriptorHeap> copy_source_srv;
+        ComPtr<ID3D12Fence> copy_fence;
+        uint64_t copy_completion{};
+        ComPtr<ID3D12Fence> retire_fence;
+        std::chrono::steady_clock::time_point retry_after{};
+    } m_swgr_openvr_slate;
 
     // Mimicking what OpenXR does.
     struct OpenVR {

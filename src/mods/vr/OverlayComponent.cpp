@@ -5,6 +5,8 @@
 
 #include <glm/gtx/intersect.hpp>
 #include <imgui_internal.h>
+#include <sdk/GalacticRacerRuntime.hpp>
+#include <utility/Logging.hpp>
 
 #include "Framework.hpp"
 #include "../VR.hpp"
@@ -67,6 +69,9 @@ std::optional<std::string> OverlayComponent::on_initialize_openvr() {
     }
 
     if (!create_overlay("Slate", 2.0f, m_slate_overlay_handle)) {
+        m_swgr_openvr_slate_mode = false;
+        m_swgr_openvr_slate_bound = false;
+        m_swgr_openvr_slate_generation = 0;
         auto overlay_error = vr::VROverlay()->SetOverlayInputMethod(m_slate_overlay_handle, vr::VROverlayInputMethod_None);
 
         if (overlay_error != vr::VROverlayError_None) {
@@ -404,6 +409,20 @@ void OverlayComponent::update_input_openvr() {
     }
 }
 
+bool OverlayComponent::clear_swgr_openvr_slate() {
+    if (!m_swgr_openvr_slate_bound) { return true; }
+    auto* overlay = vr::VROverlay();
+    if (!overlay || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid) { return false; }
+    const auto error = overlay->ClearOverlayTexture(m_slate_overlay_handle);
+    if (error != vr::VROverlayError_None) {
+        SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] ClearOverlayTexture rejected: {}",
+            overlay->GetOverlayErrorNameFromEnum(error));
+        return false;
+    }
+    m_swgr_openvr_slate_bound = false;
+    return true;
+}
+
 void OverlayComponent::update_slate_openvr() {
     auto vr = VR::get();
 
@@ -411,8 +430,23 @@ void OverlayComponent::update_slate_openvr() {
         return;
     }
 
+    const auto swgr_mode = D3D12Component::uses_swgr_openvr_slate(vr.get());
+    if (!swgr_mode && m_swgr_openvr_slate_mode && !clear_swgr_openvr_slate()) { return; }
+    m_swgr_openvr_slate_mode = swgr_mode;
+
     if (!vr->is_gui_enabled()) {
-        vr::VROverlay()->ClearOverlayTexture(m_slate_overlay_handle);
+        if (swgr_mode || m_swgr_openvr_slate_bound) { clear_swgr_openvr_slate(); }
+        else { vr::VROverlay()->ClearOverlayTexture(m_slate_overlay_handle); }
+        return;
+    }
+
+    const auto swgr = swgr_mode ? vr->m_d3d12.get_swgr_openvr_slate(vr.get()) : std::nullopt;
+    if (swgr_mode && !swgr) {
+        clear_swgr_openvr_slate();
+        return;
+    }
+    if (swgr_mode && (!vr::VROverlay() || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid)) {
+        SPDLOG_WARNING_EVERY_N_SEC(5, "[SWGR][OpenVR][SlateUI] Runtime did not provide a Slate overlay handle");
         return;
     }
 
@@ -459,6 +493,33 @@ void OverlayComponent::update_slate_openvr() {
     const auto steamvr_matrix = Matrix3x4f{glm::rowMajor4(glm_matrix)};
     vr::VROverlay()->SetOverlayTransformAbsolute(m_slate_overlay_handle, vr::TrackingUniverseStanding, (vr::HmdMatrix34_t*)&steamvr_matrix);
 
+    if (swgr) {
+        auto* overlay = vr::VROverlay();
+        const auto width = uevr::swgr::openvr_ui::overlay_width(swgr->size, m_slate_size->value());
+        if (!width) { clear_swgr_openvr_slate(); return; }
+        const auto size_error = overlay->SetOverlayWidthInMeters(m_slate_overlay_handle, *width);
+        if (size_error != vr::VROverlayError_None) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] SetOverlayWidthInMeters rejected: {}",
+                overlay->GetOverlayErrorNameFromEnum(size_error));
+            clear_swgr_openvr_slate();
+            return;
+        }
+        vr::D3D12TextureData_t data{swgr->texture, swgr->queue, 0};
+        const vr::Texture_t texture{&data, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
+        m_swgr_openvr_slate_bound = true;
+        const auto error = overlay->SetOverlayTexture(m_slate_overlay_handle, &texture);
+        if (error != vr::VROverlayError_None) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] SetOverlayTexture rejected [{}x{} generation={}]: {}",
+                swgr->size.width, swgr->size.height, swgr->generation, overlay->GetOverlayErrorNameFromEnum(error));
+            clear_swgr_openvr_slate();
+        } else if (m_swgr_openvr_slate_generation != swgr->generation) {
+            m_swgr_openvr_slate_generation = swgr->generation;
+            SPDLOG_INFO("[SWGR][OpenVR][SlateUI] Submitted overlay [{}x{} generation={}]",
+                swgr->size.width, swgr->size.height, swgr->generation);
+        }
+        return;
+    }
+
     const auto is_d3d12 = g_framework->get_renderer_type() == Framework::RendererType::D3D12;
     const auto size = is_d3d12 ? g_framework->get_d3d12_rt_size() : g_framework->get_d3d11_rt_size();
     const auto aspect = size.x / size.y;
@@ -484,7 +545,11 @@ void OverlayComponent::update_slate_openvr() {
         };
 
         vr::Texture_t ui_tex{(void*)&overlay_tex, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
-        vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);   
+        const auto error = vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);
+        if (error == vr::VROverlayError_None && sdk::galactic_racer::current_game()) {
+            // Remember the legacy image so a transition into Native can hide it until the copy is ready.
+            m_swgr_openvr_slate_bound = true;
+        }
     }
 }
 
