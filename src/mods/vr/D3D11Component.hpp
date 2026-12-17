@@ -50,6 +50,8 @@ public:
     auto& openxr() { return m_openxr; }
 
     auto& get_ui_tex() { return m_ui_tex; }
+    uintptr_t get_daysgone_openvr_ahud_image_source() const { return m_daysgone_openvr_ahud_image_source; }
+    bool uses_daysgone_openvr_ahud() const { return m_daysgone_openvr_ahud_mode; }
 
     bool clear_tex(ID3D11Resource* rsrc, std::optional<DXGI_FORMAT> format = std::nullopt);
     bool clear_tex(ID3D11Resource* rsrc, float* color, std::optional<DXGI_FORMAT> format = std::nullopt);
@@ -84,7 +86,7 @@ private:
     bool ensure_ui_invert_resources();
     void render_ui_invert_to_rt(ID3D11Texture2D* render_target, TextureContext& srv, float invert_amount);
     bool ensure_daysgone_ui_key_resources();
-    void render_daysgone_ui_key_to_rt(
+    bool render_daysgone_ui_key_to_rt(
         ID3D11Texture2D* render_target,
         TextureContext& srv,
         float threshold,
@@ -235,6 +237,9 @@ private:
     bool m_is_shader_setup{false};
     bool m_last_afr_state{false};
     bool m_daysgone_ahud_was_active{false};
+    uintptr_t m_daysgone_openvr_ahud_image_source{};
+    bool m_daysgone_openvr_ahud_mode{};
+    ComPtr<ID3D11Texture2D> m_openvr_dispatch_movie_tex{};
 
     struct OpenXR {
         OpenXR(D3D11Component* p) : parent(p) {}

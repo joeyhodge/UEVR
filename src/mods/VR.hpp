@@ -540,6 +540,14 @@ public:
                !is_using_afr();
     }
 
+    bool is_openvr_native_layer_mode() const {
+        const auto* runtime = get_runtime();
+        return runtime && runtime->is_openvr() && runtime->loaded && !m_disable_overlay && is_using_native_stereo() &&
+            !is_using_mono() && !is_mono_transition_pending() && !is_dibr_rendering_method_selected() &&
+            !is_using_2d_screen() && !is_stereo_emulation_enabled() && !is_splitscreen_compatibility_enabled();
+    }
+    bool wants_dispatch_openvr_movie() const;
+
     bool is_using_synchronized_afr() const {
         return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED ||
                (m_extreme_compat_mode->value() && m_rendering_method->value() == RenderingMethod::NATIVE_STEREO);
@@ -931,6 +939,8 @@ public:
             is_using_strict_synchronized_afr() &&
             !is_using_2d_screen();
     }
+
+    bool wants_dune_openvr_world_off_menu() const;
 
     bool is_dune_native_dual_view_probe_enabled() const {
         const auto runtime = get_runtime();
@@ -1975,6 +1985,7 @@ private:
     const ModToggle::Ptr m_compatibility_daysgone_gbuffer_safe_mode{ ModToggle::create(generate_name("Compatibility_DaysGoneGBufferSafeMode"), false, true) };
     const ModToggle::Ptr m_compatibility_everspace2_remove_cinematic_bars{ ModToggle::create(generate_name("Compatibility_Everspace2RemoveCinematicBars"), false, true) };
     const ModToggle::Ptr m_compatibility_dune_true_stereo{ ModToggle::create(generate_name("Compatibility_DuneTrueStereo"), false, true) };
+    const ModToggle::Ptr m_compatibility_dune_openvr_world_off_menu{ ModToggle::create(generate_name("Compatibility_DuneOpenVRWorldOffMenu"), false, true) };
     const ModToggle::Ptr m_compatibility_dune_native_dual_view_probe{ ModToggle::create(generate_name("Compatibility_DuneNativeDualViewProbe"), false, true) };
 
     struct Fullscreen16x9CameraCompatState {
@@ -2469,6 +2480,7 @@ public:
             *m_compatibility_daysgone_gbuffer_safe_mode,
             *m_compatibility_everspace2_remove_cinematic_bars,
             *m_compatibility_dune_true_stereo,
+            *m_compatibility_dune_openvr_world_off_menu,
             *m_compatibility_dune_native_dual_view_probe,
             *m_sceneview_compatibility_mode,
             *m_keybind_recenter,

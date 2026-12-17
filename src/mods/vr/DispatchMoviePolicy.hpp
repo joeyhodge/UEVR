@@ -30,8 +30,8 @@ inline bool contract(uint32_t timestamp, uint32_t size,
         std::equal(draw.begin(),draw.end(),draw_code.begin());
 }
 struct Scope {
-    bool dispatch{}, requested{}, openxr{}, native{}, manual_2d{}, mono{}, dx11{}, dx12{};
-    bool enabled() const noexcept { return dispatch && requested && openxr && native && !manual_2d && !mono && (dx11 != dx12); }
+    bool dispatch{}, requested{}, openxr{}, native{}, manual_2d{}, mono{}, dx11{}, dx12{}, openvr{};
+    bool enabled() const noexcept { return dispatch && requested && (openxr != openvr) && native && !manual_2d && !mono && (dx11 != dx12); }
 };
 struct Owner {
     uintptr_t subsystem{}, extension{}, texture{}, world{};

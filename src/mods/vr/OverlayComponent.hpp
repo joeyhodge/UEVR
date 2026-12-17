@@ -42,6 +42,8 @@ public:
     void on_pre_imgui_frame() override;
     void on_post_compositor_submit();
     bool clear_swgr_openvr_slate();
+    bool present_openvr_movie(const vr::Texture_t& texture, uint32_t width, uint32_t height, bool dispatch, bool menu = false);
+    bool clear_openvr_movie();
 
     void on_config_save(utility::Config& cfg) override;
     void on_config_load(const utility::Config& cfg, bool set_defaults)  override;
@@ -118,6 +120,15 @@ private:
     bool m_swgr_openvr_slate_mode{};
     bool m_swgr_openvr_slate_bound{};
     uint64_t m_swgr_openvr_slate_generation{};
+    vr::VROverlayHandle_t m_openvr_movie_handle{};
+    bool m_openvr_movie_bound{};
+    bool m_openvr_movie_visible{};
+    bool m_openvr_panel_replaces_slate{};
+    bool m_daysgone_openvr_ahud_bound{};
+    UILayerPoseBasis m_daysgone_openvr_pose{};
+
+    bool place_openvr_panel(vr::VROverlayHandle_t handle, uint32_t width, uint32_t height, bool follow_view,
+        const UILayerPoseBasis* pose = nullptr, float depth_bias = 0.0f);
 
     bool m_closed_ui{false};
     bool m_just_closed_ui{false};
