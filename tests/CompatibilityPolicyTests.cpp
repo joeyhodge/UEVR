@@ -2667,6 +2667,7 @@ void test_ktjl_hook_contracts() {
 #include "ParadoxDriveRHITests.hpp"
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
+#include "GalacticRacerOpenVRUITests.hpp"
 
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
@@ -2708,6 +2709,7 @@ int main(int argc, char** argv) {
     test_goweday_native_family();
     test_goweday_native_rects();
     test_swgr_render_targets();
+    test_swgr_openvr_ui();
     test_swgr_rhi_command_root();
     test_swgr_panini();
     if (argc == 3 && std::string_view{argv[1]} == "--swgr-panini-image") { test_swgr_panini_image(argv[2]); }
