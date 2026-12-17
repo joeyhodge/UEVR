@@ -41,6 +41,7 @@ public:
 
     void on_pre_imgui_frame() override;
     void on_post_compositor_submit();
+    bool clear_swgr_openvr_slate();
 
     void on_config_save(utility::Config& cfg) override;
     void on_config_load(const utility::Config& cfg, bool set_defaults)  override;
@@ -114,6 +115,9 @@ private:
     vr::VROverlayHandle_t m_overlay_handle{};
     vr::VROverlayHandle_t m_thumbnail_handle{};
     vr::VROverlayHandle_t m_slate_overlay_handle{};
+    bool m_swgr_openvr_slate_mode{};
+    bool m_swgr_openvr_slate_bound{};
+    uint64_t m_swgr_openvr_slate_generation{};
 
     bool m_closed_ui{false};
     bool m_just_closed_ui{false};
