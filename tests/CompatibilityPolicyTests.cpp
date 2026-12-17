@@ -30,6 +30,8 @@
 #include "PhantomBladeZeroUITests.hpp"
 #include "Subnautica2BetaRenderTargetTests.hpp"
 #include "Subnautica2BetaSlateTests.hpp"
+#include "TrollheimRenderTargetTests.hpp"
+#include "DuneOpenVRMenuTests.hpp"
 #include "CVarExistingPriorityTests.hpp"
 #include "B1RendererTests.hpp"
 #include "StellarBladeSlateTests.hpp"
@@ -2760,6 +2762,8 @@ int main(int argc, char** argv) {
     test_sw_zero_company_binary_revisions();
     test_subnautica2_beta_render_target(expect);
     test_subnautica2_beta_slate(expect);
+    test_trollheim_render_target(expect);
+    test_dune_openvr_menu(expect);
 
     if (failures != 0) {
         std::cerr << failures << " compatibility policy test(s) failed\n";

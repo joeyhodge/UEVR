@@ -38,6 +38,7 @@
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
+#include "DuneWorldOffMenuD3D12.hpp"
 #include "PhantomBladeZeroNative.hpp"
 #include "UE58NativeFix.hpp"
 #include "UE59D3D12PresentState.hpp"
@@ -2107,7 +2108,137 @@ bool D3D12Component::prepare_swgr_openvr_slate(VR* vr, ID3D12Device* device, ID3
     return true;
 }
 
+bool D3D12Component::prepare_openvr_black(ID3D12Device* device, ID3D12CommandQueue* queue) {
+    auto& layer = m_openvr_cinematic;
+    if (layer.faulted || !device || !queue) { return false; }
+    if (layer.black.texture) {
+        return layer.device.Get() == device && layer.queue.Get() == queue && layer.black.commands.ready();
+    }
+    if (std::chrono::steady_clock::now() < layer.retry_after) { return false; }
+    layer.retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    ComPtr<ID3D12Device> queue_device;
+    const auto qdesc = queue->GetDesc();
+    if (qdesc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || qdesc.NodeMask > 1 ||
+        FAILED(queue->GetDevice(IID_PPV_ARGS(&queue_device))) || queue_device.Get() != device ||
+        FAILED(device->GetDeviceRemovedReason())) { return false; }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = desc.Height = 64;
+    desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ComPtr<ID3D12Resource> black;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&black))) ||
+        !layer.black.setup(device, black.Get(), desc.Format, std::nullopt, L"OpenVR Cinematic Black Eye")) {
+        layer.black.reset();
+        return false;
+    }
+    layer.device = device;
+    layer.queue = queue;
+    constexpr float black_color[]{0, 0, 0, 1};
+    auto& commands = layer.black.commands;
+    commands.clear_rtv(layer.black, black_color);
+    commands.execute();
+    layer.faulted = commands.poisoned || !commands.waiting_for_fence;
+    if (!layer.faulted) { layer.retry_after = {}; }
+    return !layer.faulted;
+}
+
+bool D3D12Component::submit_openvr_movie(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* source,
+    D3D12_RESOURCE_STATES source_state, uint32_t width, uint32_t height, const uevr::dispatch_movie::Frame* dispatch,
+    const uevr::dune_menu::Observation* menu) {
+    namespace movie = uevr::dispatch_movie;
+    if (!source || !movie::extent(width, height) || !vr->is_openvr_native_layer_mode() ||
+        !prepare_openvr_black(device, queue)) { return false; }
+    const auto source_desc = source->GetDesc();
+    if (!movie::movie_desc(source_desc) || source_desc.Width != width || source_desc.Height != height ||
+        source_desc.SampleDesc.Quality != 0) { return false; }
+
+    auto& overlay = vr->get_overlay_component();
+    auto& layer = m_openvr_cinematic;
+    auto& picture = layer.picture;
+    auto& commands = picture.commands;
+    if ((picture.texture && !commands.try_wait()) || FAILED(device->GetDeviceRemovedReason())) { return false; }
+    layer.source.Reset();
+    const auto old = picture.texture ? picture.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+    if (!picture.texture || layer.retire_fence || old.Width != width || old.Height != height) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < layer.retry_after) { return false; }
+        if (picture.texture) {
+            if (!layer.retire_fence) {
+                // Valve copies the image on this queue. Retire those reads
+                // after unbinding, not merely the earlier UEVR upload.
+                ComPtr<ID3D12Fence> fence;
+                if (!overlay.clear_openvr_movie() ||
+                    FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+                    FAILED(queue->Signal(fence.Get(), 1))) {
+                    layer.retry_after = now + std::chrono::seconds(1);
+                    return false;
+                }
+                layer.retire_fence = std::move(fence);
+            }
+            if (layer.retire_fence->GetCompletedValue() != 1) { return false; }
+            picture.reset();
+            layer.retire_fence.Reset();
+        }
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = width;
+        desc.Height = height;
+        desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (menu) { desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; }
+        ComPtr<ID3D12Resource> texture;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&texture))) ||
+            !picture.setup(device, texture.Get(), std::nullopt, std::nullopt, L"OpenVR Cinematic Overlay")) {
+            picture.reset();
+            layer.retry_after = now + std::chrono::seconds(1);
+            return false;
+        }
+        layer.retry_after = {};
+    }
+    if (layer.retire_fence || !commands.ready() || commands.fence_value >= UINT64_MAX - 1 ||
+        commands.fence->GetCompletedValue() == UINT64_MAX ||
+        (dispatch && !movie::current(*dispatch))) { return false; }
+    const bool copied = menu
+        ? uevr::dune_menu::dx12::copy_ui(commands.cmd_list.Get(), device, source, picture.texture.Get(),
+            source_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, [] {})
+        : movie::copy_movie(commands.cmd_list.Get(), picture.texture.Get(), source, source_state,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!copied) { return false; }
+    layer.source = source;
+    commands.has_commands = true;
+    commands.execute();
+    if (commands.poisoned || !commands.waiting_for_fence) {
+        // A failed signal need not mean that ExecuteCommandLists did no work.
+        layer.faulted = true;
+        return false;
+    }
+    if (dispatch && !movie::current(*dispatch)) { return false; }
+    if (menu) {
+        const auto observed = vr->get_fake_stereo_hook()->get_dune_openvr_menu_observation();
+        if (!observed || !uevr::dune_menu::same_owner(*menu, *observed)) { return false; }
+    }
+    vr::D3D12TextureData_t data{picture.texture.Get(), queue, 0};
+    const vr::Texture_t texture{&data, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
+    return overlay.present_openvr_movie(texture, width, height, dispatch != nullptr, menu != nullptr);
+}
+
 vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
+    const bool wants_dispatch_movie = vr->wants_dispatch_openvr_movie();
+    bool openvr_movie_submitted{};
+    const utility::ScopeGuard retire_openvr_movie{[&] {
+        if (const auto* runtime = vr->get_runtime(); runtime && runtime->is_openvr() && !openvr_movie_submitted) {
+            vr->get_overlay_component().clear_openvr_movie();
+        }
+        if (wants_dispatch_movie) { uevr::dispatch_movie::note_submission(true, openvr_movie_submitted); }
+    }};
     utility::pacing::ScopedEvent pacing_frame{utility::pacing::Stage::d3d12_frame,
         vr->get_frame_count() >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown,
         static_cast<uint32_t>(vr->get_frame_count())};
@@ -2174,6 +2305,46 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
     // get swapchain
     auto swapchain = hook->get_swap_chain();
+
+    if (vr->wants_dune_openvr_world_off_menu()) {
+        const auto& stereo = vr->get_fake_stereo_hook();
+        const auto owner = stereo->get_dune_openvr_menu_observation();
+        const auto* runtime = vr->get_runtime();
+        auto* compositor = vr::VRCompositor();
+        if (owner && device && command_queue && runtime->got_first_poses && runtime->frame_synced && compositor) {
+            auto* manager = stereo->get_render_target_manager();
+            auto* ui = manager->get_ui_target();
+            auto* scene = manager->get_render_target();
+            if (ui && ui != scene) {
+                const auto source = static_cast<ID3D12Resource*>(ui->get_native_resource());
+                const auto* scene_resource = scene ? scene->get_native_resource() : nullptr;
+                if (source && source != scene_resource) {
+                    const auto desc = source->GetDesc();
+                    if (desc.Width <= 8192 && submit_openvr_movie(vr, device, command_queue, source, ENGINE_SRC_COLOR,
+                        static_cast<uint32_t>(desc.Width), desc.Height, nullptr, &*owner)) {
+                        const auto pose = vr->get_runtime<runtimes::OpenVR>()->get_pose_for_submit();
+                        vr::D3D12TextureData_t black{m_openvr_cinematic.black.texture.Get(), command_queue, 0};
+                        const vr::VRTextureWithPose_t texture{&black, vr::TextureType_DirectX12, vr::ColorSpace_Auto, pose};
+                        const auto submit = [&](vr::EVREye eye) {
+                            const auto& b = runtime->view_bounds[eye];
+                            const vr::VRTextureBounds_t bounds{b[0], b[2], b[1], b[3]};
+                            return compositor->Submit(eye, &texture, &bounds, vr::Submit_TextureWithPose);
+                        };
+                        const auto left = submit(vr::Eye_Left);
+                        const auto right = submit(vr::Eye_Right);
+                        vr->get_runtime()->frame_synced = false;
+                        openvr_movie_submitted = left == vr::VRCompositorError_None && right == vr::VRCompositorError_None;
+                        vr->m_submitted = openvr_movie_submitted;
+                        if (openvr_movie_submitted) {
+                            m_last_rendered_frame = vr->m_render_frame_count;
+                            SPDLOG_INFO_ONCE("[Dune][OpenVR] Submitted verified world-off menu without a stale world image");
+                        }
+                        return right != vr::VRCompositorError_None ? right : left;
+                    }
+                }
+            }
+        }
+    }
 
     // get back buffer
     ComPtr<ID3D12Resource> backbuffer{};
@@ -3933,6 +4104,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         m_game_tex.srv_heap != nullptr;
     const auto use_2d_screen =
         is_2d_screen || shf_auto_2d_screen || mixtape_auto_2d_screen || halo_electra_renderer_2d_screen;
+    const bool halo_openvr_movie = halo_electra_renderer_2d_screen && vr->is_openvr_native_layer_mode() &&
+        vr->is_gui_enabled() && !vr->m_disable_overlay;
+    bool halo_openvr_image_recorded{};
+    bool halo_openvr_image_ready{};
     namespace spectator = uevr::desktop_spectator;
     const auto requested_spectator_eye = vr->get_desktop_spectator_eye();
     const auto spectator_native_fix = vr->is_native_stereo_fix_enabled();
@@ -4265,6 +4440,12 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }
 
+            if (halo_openvr_movie) {
+                // Never clear the game's scene for OpenVR. Substitute a
+                // separate black eye only after the movie texture is accepted.
+                halo_openvr_image_recorded = true;
+                return;
+            }
             // Clear the RT so the entire background is black when submitting to the compositor
             commands.clear_rtv(view_game_tex, (float*)&clear_color, view_game_tex_clear_state);
 
@@ -4410,7 +4591,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             }
 
             if (is_right_eye_frame) {
-                if (use_2d_screen) {
+                if (use_2d_screen && !halo_openvr_movie) {
                     commands.copy(m_2d_screen_tex[0].texture.Get(), m_openvr.ui_tex.texture.Get(), ENGINE_SRC_COLOR);
                 } else if (ui_target != nullptr && !pre57_ui_rejected && !stupid_never_dies_ui_copy_blocked) {
                     commands.copy(native_ui_resource(), m_openvr.ui_tex.texture.Get(), ENGINE_SRC_COLOR);
@@ -4421,6 +4602,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
             clear_rt(commands);
             commands.execute();
+            halo_openvr_image_ready = halo_openvr_image_recorded && !commands.poisoned && commands.waiting_for_fence;
         }
     } else if (runtime->is_openxr() && vr->m_openxr->can_run_frame_loop() && ensure_openxr_frame_began("d3d12_first_copy")) {
         utility::pacing::ScopedEvent pacing_ui_copy{utility::pacing::Stage::ui_copy};
@@ -4902,12 +5084,33 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         if (runtime->is_openvr()) {
             auto openvr = vr->get_runtime<runtimes::OpenVR>();
             const auto submit_pose = openvr->get_pose_for_submit();
+            bool movie_accepted = false;
+            if (wants_dispatch_movie) {
+                namespace movie = uevr::dispatch_movie;
+                if (const auto frame = movie::read(); frame && frame->texture12 && movie::current(*frame)) {
+                    const auto state = movie::source_state(*frame, device, command_queue, g_framework->get_d3d12_hook()->get_swap_chain());
+                    if (state) {
+                        movie_accepted = submit_openvr_movie(vr, device, command_queue, frame->texture12.Get(), *state,
+                            frame->width, frame->height, &*frame);
+                    }
+                }
+            } else if (halo_openvr_image_ready && vr->is_halo_electra_cinematic_active()) {
+                auto* texture = m_2d_screen_tex[0].texture.Get();
+                const auto desc = texture->GetDesc();
+                if (desc.Width <= 8192) {
+                    movie_accepted = submit_openvr_movie(vr, device, command_queue, texture, ENGINE_SRC_COLOR,
+                        static_cast<uint32_t>(desc.Width), desc.Height);
+                }
+            }
+            if (!movie_accepted) { vr->get_overlay_component().clear_openvr_movie(); }
+            auto* black = movie_accepted ? m_openvr_cinematic.black.texture.Get() : nullptr;
+            bool left_submitted = false;
 
             if (!is_afr) {
-                m_openvr.copy_left(backbuffer.Get(), scene_source_state);
+                if (!black) { m_openvr.copy_left(backbuffer.Get(), scene_source_state); }
 
                 vr::D3D12TextureData_t left {
-                    m_openvr.get_left().texture.Get(),
+                    black ? black : m_openvr.get_left().texture.Get(),
                     command_queue,
                     0
                 };
@@ -4920,6 +5123,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                                                runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
                 auto e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+                left_submitted = e == vr::VRCompositorError_None;
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
                 if (e != vr::VRCompositorError_None) {
@@ -4928,7 +5132,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }
 
-            if (!is_afr) {
+            // The movie supplies scene color; retain the original eye
+            // textures and their history for the first gameplay frame.
+            if (!black && !is_afr) {
                 if (native_stereo_packet == nullptr || m_scene_capture_tex.texture.Get() == nullptr) {
                     m_openvr.copy_right(backbuffer.Get(), scene_source_state);
                 } else {
@@ -4942,12 +5148,12 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         native_stereo_hook->note_native_stereo_frame_packet_consumed(native_stereo_packet->serial);
                     }
                 }
-            } else {
+            } else if (!black) {
                 m_openvr.copy_left_to_right(backbuffer.Get(), scene_source_state);
             }
 
             vr::D3D12TextureData_t right {
-                m_openvr.get_right().texture.Get(),
+                black ? black : m_openvr.get_right().texture.Get(),
                 command_queue,
                 0
             };
@@ -4968,6 +5174,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 return e;
             } else {
                 vr->m_submitted = true;
+                openvr_movie_submitted = movie_accepted && left_submitted;
             }
 
             ++m_openvr.texture_counter;
