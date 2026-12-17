@@ -21,7 +21,7 @@ inline bool module(const Layout& l, uintptr_t p, size_t n = 8) noexcept {
 
 // No allocation, game calls, writes or unbounded walks. Read witnesses are rechecked
 // before accepting a sample; the native DWORD frame counter is only another witness.
-template <typename Read>
+template <typename Read, size_t Capacity = 300>
 class Snapshot {
 public:
     Snapshot(Read& read) : m_read(read) {}
@@ -52,7 +52,7 @@ public:
     }
 private:
     struct Witness { uintptr_t address{}; size_t size{}; std::array<uint8_t, 64> bytes{}; };
-    std::array<Witness, 300> m_entries{};
+    std::array<Witness, Capacity> m_entries{};
     size_t m_count{};
     Read& m_read;
 };

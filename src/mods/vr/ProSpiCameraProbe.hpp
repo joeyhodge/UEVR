@@ -2,6 +2,7 @@
 #include "ProSpiCameraTrace.hpp"
 #include "ProSpiNativeCameraSource.hpp"
 #include "ProSpiShotIdentity.hpp"
+#include "ProSpiTvPitching.hpp"
 #include <sdk/ObjectIdentity.hpp>
 
 namespace sdk { class UObjectBase; }
@@ -15,6 +16,9 @@ public:
     std::optional<native::Layout> validated_native_layout() noexcept;
     static NativeSource capture_native_view(const native::Layout& layout, uintptr_t pcm) noexcept;
     bool capture_identity(sdk::UObjectBase* world, sdk::UObjectBase* pcm, shot::Identity& identity) noexcept;
+    bool prepare_tv_pitching(const native::Layout& layout) noexcept;
+    tv_pitching::Evidence capture_tv_pitching(const native::Layout& layout, const NativeSource& source,
+        uintptr_t world) const noexcept;
     void post_tick(Recorder& recorder, uint32_t thread) noexcept;
     void reset() noexcept;
 private:
@@ -30,5 +34,6 @@ private:
     bool m_previous_post_cut{};
     native::Layout m_native_layout{};
     bool m_native_attempted{}, m_native_supported{};
+    bool m_tv_attempted{}, m_tv_supported{};
 };
 }

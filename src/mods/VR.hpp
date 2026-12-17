@@ -1826,6 +1826,15 @@ private:
     const ModSlider::Ptr m_match_game_fov_prospi_camera_safety_outfield_y_max{ ModSlider::create(generate_name("MatchGameFOVProSpiCameraSafetyOutfieldYMax"), -20000.0f, 5000.0f, -6000.0f) };
     const ModToggle::Ptr m_match_game_fov_prospi_auto_camera_sequencer{ ModToggle::create(generate_name("MatchGameFOVProSpiAutoCameraSequencer"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_native_focus_guard{ ModToggle::create(generate_name("MatchGameFOVProSpiNativeFocusGuard"), false) };
+    const ModToggle::Ptr m_prospi_tv_pitching_placement{ ModToggle::create(generate_name("ProSpiTVPitchingPlacement"), false) };
+    const ModSliderInt32::Ptr m_prospi_tv_ballpark_dolly{ ModSliderInt32::create(generate_name("ProSpiTVBallparkDollyCm"),
+        uevr::prospi::tv_pitching::dolly_min_cm, uevr::prospi::tv_pitching::dolly_max_cm, uevr::prospi::tv_pitching::ballpark_default.dolly_cm) };
+    const ModSliderInt32::Ptr m_prospi_tv_ballpark_fov{ ModSliderInt32::create(generate_name("ProSpiTVBallparkFOVPercent"),
+        uevr::prospi::tv_pitching::fov_min_percent, uevr::prospi::tv_pitching::fov_max_percent, uevr::prospi::tv_pitching::ballpark_default.fov_percent) };
+    const ModSliderInt32::Ptr m_prospi_tv_overhead_dolly{ ModSliderInt32::create(generate_name("ProSpiTVOverheadDollyCm"),
+        uevr::prospi::tv_pitching::dolly_min_cm, uevr::prospi::tv_pitching::dolly_max_cm, uevr::prospi::tv_pitching::overhead_default.dolly_cm) };
+    const ModSliderInt32::Ptr m_prospi_tv_overhead_fov{ ModSliderInt32::create(generate_name("ProSpiTVOverheadFOVPercent"),
+        uevr::prospi::tv_pitching::fov_min_percent, uevr::prospi::tv_pitching::fov_max_percent, uevr::prospi::tv_pitching::overhead_default.fov_percent) };
     const ModCombo::Ptr m_prospi_subject_framing_ebaseball{ ModCombo::create(
         generate_name("ProSpiSubjectFramingEBaseball"), {"Off", "Observe", "Correct"}, 0, true) };
     const ModCombo::Ptr m_prospi_subject_framing_2025{ ModCombo::create(
@@ -2327,6 +2336,11 @@ public:
             *m_match_game_fov_prospi_native_focus_guard,
             *m_prospi_subject_framing_ebaseball,
             *m_prospi_subject_framing_2025,
+            *m_prospi_tv_pitching_placement,
+            *m_prospi_tv_ballpark_dolly,
+            *m_prospi_tv_ballpark_fov,
+            *m_prospi_tv_overhead_dolly,
+            *m_prospi_tv_overhead_fov,
             *m_prospi_camera_trace_enabled,
             *m_prospi_camera_trace_detail,
             *m_prospi_camera_trace_bad_key,
@@ -2511,6 +2525,7 @@ private:
         const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const;
     void flush_prospi_subject_observation();
     void draw_prospi_subject_framing();
+    void publish_prospi_tv_pitching_tuning();
     std::atomic<int32_t> m_prospi_subject_edition{}; // 0 = pending, -1 = unrecognized.
     std::atomic_bool m_prospi_subject_validate_requested{};
     std::array<std::atomic<int32_t>, 2> m_prospi_subject_modes{};
@@ -2559,6 +2574,10 @@ private:
     uevr::prospi::trace::SamplingPolicy m_prospi_camera_trace_sampling{};
     uevr::prospi::trace::CameraProbe m_prospi_camera_trace_probe{};
     uevr::prospi::trace::CameraProbe m_prospi_native_focus_probe{};
+    mutable std::atomic<uevr::prospi::tv_pitching::Status> m_prospi_tv_pitching_status{};
+    mutable std::atomic<uint32_t> m_prospi_tv_pitching_role{UINT32_MAX};
+    std::atomic<uevr::prospi::tv_pitching::Tuning> m_prospi_tv_ballpark_tuning{uevr::prospi::tv_pitching::ballpark_default};
+    std::atomic<uevr::prospi::tv_pitching::Tuning> m_prospi_tv_overhead_tuning{uevr::prospi::tv_pitching::overhead_default};
     std::atomic<int32_t> m_prospi_native_focus_status{};
     std::atomic<float> m_prospi_native_focus_dolly_before{}, m_prospi_native_focus_dolly_after{};
     std::atomic<float> m_prospi_native_focus_lift_before{}, m_prospi_native_focus_lift_after{};

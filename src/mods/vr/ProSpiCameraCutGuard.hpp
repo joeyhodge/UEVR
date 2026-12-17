@@ -6,6 +6,7 @@
 #include "ProSpiShotIdentity.hpp"
 #include "ProSpiAuthoredTargetGuard.hpp"
 #include "EBaseballFramingRepair.hpp"
+#include "ProSpiTvPitching.hpp"
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,8 @@ struct Snapshot {
     repair::Request framing_repair{};
     bool framing_identity_only{};
     uintptr_t observation_pcm{};
+    bool tv_pitching{};
+    uevr::prospi::tv_pitching::Tunings tv_tunings{};
 };
 
 enum class Status : uint8_t { unchanged, unavailable, stale, discontinuity, authored_focus, identity_changed, authored_window, revalidated };
@@ -48,6 +51,8 @@ struct Decision {
     float dolly{}, lift{};
     trace::NativeSource current_source{};
     repair::Reason repair_reason{};
+    tv_pitching::Status tv_status{};
+    uint32_t tv_role{UINT32_MAX};
 };
 
 inline Decision evaluate(const Snapshot& s, const trace::Pose& input, uint64_t now, const shot::Identity* current = nullptr) noexcept {
@@ -171,8 +176,9 @@ private:
 class ViewCache {
 public:
     std::optional<Decision> read(uint64_t epoch, uint64_t frame, const trace::Pose& input, uint64_t now,
-        bool strict = false, float eye_margin = 0) const noexcept {
-        if (!m_valid || strict != m_strict || epoch != m_epoch || frame != m_frame || now < m_time || now - m_time > 250'000'000 ||
+        bool strict = false, float eye_margin = 0, bool tv_pitching = false) const noexcept {
+        if (!m_valid || strict != m_strict || tv_pitching != m_tv_pitching ||
+            epoch != m_epoch || frame != m_frame || now < m_time || now - m_time > 250'000'000 ||
             input.location != m_input.location || input.rotation != m_input.rotation || !input.valid ||
             !trace::finite(input.location) || !trace::finite(input.rotation)) { return {}; }
         if (strict && (!m_strict || !std::isfinite(input.fov) || input.fov != m_input.fov ||
@@ -183,9 +189,9 @@ public:
         return m_decision;
     }
     void publish(uint64_t epoch, uint64_t frame, const trace::Pose& input, uint64_t now, Decision decision,
-        bool strict = false, float eye_margin = 0) noexcept {
+        bool strict = false, float eye_margin = 0, bool tv_pitching = false) noexcept {
         m_epoch = epoch; m_frame = frame; m_input = input; m_time = now; m_decision = decision;
-        m_strict = strict; m_eye_margin = eye_margin;
+        m_strict = strict; m_eye_margin = eye_margin; m_tv_pitching = tv_pitching;
         m_valid = input.valid && trace::finite(input.location) && trace::finite(input.rotation);
     }
 private:
@@ -193,7 +199,7 @@ private:
     trace::Pose m_input{};
     Decision m_decision{};
     float m_eye_margin{};
-    bool m_valid{}, m_strict{};
+    bool m_valid{}, m_strict{}, m_tv_pitching{};
 };
 
 } // namespace uevr::prospi::cut_guard

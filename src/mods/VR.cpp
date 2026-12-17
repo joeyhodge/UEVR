@@ -13235,8 +13235,36 @@ void VR::update_game_fov() {
         m_game_fov_dolly_offset.store(dolly_offset, std::memory_order_relaxed);
         if (is_prospi && location && rotation && m_match_game_fov_prospi_native_focus_guard->value() &&
             m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3) {
-            identify_prospi_subject_edition(prospi_native_layout);
             const auto source = (ProSpiAutoCameraSource)m_prospi_auto_camera_sequencer_source.load(std::memory_order_relaxed);
+            const bool automatic = !prospi_calibration_applied && !prospi_tv_override_applied && !generic_camera_preset_applied &&
+                !generic_camera_presets_apply_enabled && !camera_cut_stabilizer_enabled &&
+                !m_match_game_fov_prospi_actual_clamp->value() &&
+                (source == ProSpiAutoCameraSource::RuleAssist || source == ProSpiAutoCameraSource::LearnedNearest);
+            bool tv_pitching = false;
+            uevr::prospi::tv_pitching::Tunings tv_tunings{};
+            if (is_ebaseball_pro_spirit && m_prospi_tv_pitching_placement->value()) {
+                using namespace uevr::prospi::tv_pitching;
+                m_prospi_tv_pitching_status.store(Status::off, std::memory_order_relaxed);
+                m_prospi_tv_pitching_role.store(UINT32_MAX, std::memory_order_relaxed);
+                if (automatic && candidate({location->x, location->y, location->z}) &&
+                    supports_prospi_automatic_window(*this) && !m_prospi_cutscene_segment_active &&
+                    !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
+                    m_camera_forward_offset->value() == 0 && m_camera_right_offset->value() == 0 &&
+                    m_camera_up_offset->value() == 0) {
+                    const auto layout = m_prospi_native_focus_probe.validated_native_layout();
+                    if (layout && m_prospi_native_focus_probe.prepare_tv_pitching(*layout)) {
+                        prospi_native_layout = *layout;
+                        prospi_framing_identity_only = prospi_framing_identity_only || !prospi_identity_allowed;
+                        prospi_identity_allowed = true;
+                        tv_pitching = true;
+                        tv_tunings = {m_prospi_tv_ballpark_tuning.load(std::memory_order_relaxed),
+                            m_prospi_tv_overhead_tuning.load(std::memory_order_relaxed)};
+                    } else {
+                        m_prospi_tv_pitching_status.store(Status::unsupported, std::memory_order_relaxed);
+                    }
+                }
+            }
+            identify_prospi_subject_edition(prospi_native_layout);
             uevr::prospi::shot::Identity shot_identity{};
             const auto published_at = uevr::prospi::trace::Recorder::clock_ns();
             if (prospi_identity_allowed && !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
@@ -13258,10 +13286,7 @@ void VR::update_game_fov() {
                     raw_fov, 0.0f, 0.0f, true},
                 .dolly = dolly_offset, .lift = m_prospi_camera_safety_up_offset.load(std::memory_order_relaxed),
                 .time_ns = published_at,
-                .automatic = !prospi_calibration_applied && !prospi_tv_override_applied && !generic_camera_preset_applied &&
-                    !generic_camera_presets_apply_enabled && !camera_cut_stabilizer_enabled &&
-                    !m_match_game_fov_prospi_actual_clamp->value() &&
-                    (source == ProSpiAutoCameraSource::RuleAssist || source == ProSpiAutoCameraSource::LearnedNearest),
+                .automatic = automatic,
                 .view_focus = native_focus_view,
                 .identity = shot_identity, .native_layout = prospi_native_layout,
                 .presentation_request = prospi_presentation_request,
@@ -13270,6 +13295,8 @@ void VR::update_game_fov() {
                 .framing_repair = prospi_framing_repair,
                 .framing_identity_only = prospi_framing_identity_only,
                 .observation_pcm = (uintptr_t)pcm,
+                .tv_pitching = tv_pitching,
+                .tv_tunings = tv_tunings,
             }, prospi_cut_epoch);
         }
         if (trace_camera) { trace_camera->dolly_after = dolly_offset; }
@@ -13315,12 +13342,17 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         m_match_game_fov_prospi_camera_safety_dolly_cap_strength->value() == 1 &&
         !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_actual_clamp->value() &&
         !m_match_game_fov_prospi_cinematic_camera_assist->value();
+    const bool tv_enabled = snapshot && snapshot->tv_pitching && snapshot->automatic && !repair_enabled &&
+        m_prospi_tv_pitching_placement->value() && supports_prospi_automatic_window(*this) &&
+        base_forward == 0 && legacy.right == 0 && base_up == 0 &&
+        !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value();
+    const bool strict_cache = repair_enabled || tv_enabled;
     if (snapshot && !snapshot->automatic && !repair_enabled) {
         m_prospi_current_view_status.store(0, std::memory_order_relaxed);
         m_prospi_framing_repair_status.store(0, std::memory_order_relaxed);
         return observed(legacy);
     }
-    if (snapshot && (!snapshot->framing_identity_only || repair_enabled) &&
+    if (snapshot && (!snapshot->framing_identity_only || strict_cache) &&
         snapshot->publisher_thread == GetCurrentThreadId() && snapshot->identity.valid &&
         decision.status != uevr::prospi::cut_guard::Status::stale &&
         decision.status != uevr::prospi::cut_guard::Status::unavailable &&
@@ -13331,18 +13363,19 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             return radius * get_world_to_meters() * (scaled ? get_world_scale() : 1.0f);
         };
         const auto cache_margin = repair_enabled && !live_stereo_window ? current_eye_margin(true) : 0.0f;
-        if (const auto cached = m_prospi_camera_view_cache.read(snapshot->epoch, frame, input, now, repair_enabled, cache_margin)) {
+        if (const auto cached = m_prospi_camera_view_cache.read(snapshot->epoch, frame, input, now, strict_cache, cache_margin, tv_enabled)) {
             decision = *cached;
         } else {
             uevr::prospi::shot::Identity current{};
             m_prospi_view_identity_probe.capture_identity(reinterpret_cast<sdk::UObjectBase*>(snapshot->identity.world.address),
                 reinterpret_cast<sdk::UObjectBase*>(snapshot->identity.manager.address), current);
             uevr::prospi::trace::NativeSource native{};
-            if (current.valid && snapshot->native_layout.base &&
-                (snapshot->presentation || snapshot->identity.native_camera || snapshot->presentation_request.enabled || repair_enabled)) {
+            const bool legacy_native = snapshot->presentation || snapshot->identity.native_camera ||
+                snapshot->presentation_request.enabled || repair_enabled;
+            if (current.valid && snapshot->native_layout.base && (legacy_native || tv_enabled)) {
                 native = uevr::prospi::trace::CameraProbe::capture_native_view(snapshot->native_layout,
                     snapshot->identity.manager.address);
-                if (uevr::prospi::trace::valid_source(native)) {
+                if (legacy_native && uevr::prospi::trace::valid_source(native)) {
                     current.native_camera = native.object; current.camera_actor = native.camera_actor;
                 }
             }
@@ -13382,22 +13415,45 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             if (!snapshot->framing_identity_only && (!repair_enabled || live_stereo_window)) {
                 legacy_margin = unscaled_margin ? *unscaled_margin : current_eye_margin(false);
             }
-            decision = uevr::prospi::cut_guard::evaluate_current(*snapshot, input, sampled_at, current, native, legacy_margin);
+            static constexpr uevr::prospi::trace::NativeSource no_source{};
+            decision = uevr::prospi::cut_guard::evaluate_current(*snapshot, input, sampled_at, current,
+                legacy_native ? native : no_source, legacy_margin);
             if (repair_enabled) {
                 const auto eye_margin = live_stereo_window ? unscaled_margin.value_or(0.0f) * get_world_scale() : legacy_margin;
                 decision = uevr::prospi::cut_guard::repair_current(*snapshot, input, sampled_at, current, native,
                     eye_margin, decision, m_prospi_framing_repair, stereo);
-            } else {
+            } else if (!snapshot->framing_identity_only) {
                 m_prospi_framing_repair.reset();
+            }
+            if (tv_enabled) {
+                using namespace uevr::prospi::tv_pitching;
+                decision.tv_status = Status::different_view;
+                if (decision.status == uevr::prospi::cut_guard::Status::unchanged && !snapshot->identity.cut && !current.cut &&
+                    uevr::prospi::shot::compare(snapshot->identity, current) == uevr::prospi::shot::Change::unchanged &&
+                    uevr::prospi::trace::source_matches_input(native, input, current.manager.address, sampled_at) &&
+                    uevr::prospi::trace::angle_delta(native.pose.rotation[2], input.rotation[2]) < 0.1f) {
+                    const auto proof = m_prospi_native_focus_probe.capture_tv_pitching(snapshot->native_layout, native, current.world.address);
+                    const auto trim = adjust(proof, native, decision.dolly, decision.lift, snapshot->tv_tunings);
+                    decision.tv_status = trim.status;
+                    decision.tv_role = proof.role;
+                    if (trim.applied()) {
+                        decision.dolly += trim.dolly_delta;
+                        decision.current_source = native;
+                    }
+                }
             }
             if (current.valid && !snapshot->framing_identity_only) {
                 m_prospi_last_view_identity = current; m_prospi_last_view_identity_time = sampled_at;
             }
-            m_prospi_camera_view_cache.publish(snapshot->epoch, frame, input, sampled_at, decision, repair_enabled, cache_margin);
+            m_prospi_camera_view_cache.publish(snapshot->epoch, frame, input, sampled_at, decision, strict_cache, cache_margin, tv_enabled);
         }
     }
     m_prospi_current_view_status.store((int32_t)decision.status, std::memory_order_relaxed);
     m_prospi_framing_repair_status.store((int32_t)decision.repair_reason, std::memory_order_relaxed);
+    if (tv_enabled) {
+        m_prospi_tv_pitching_status.store(decision.tv_status, std::memory_order_relaxed);
+        m_prospi_tv_pitching_role.store(decision.tv_role, std::memory_order_relaxed);
+    }
     return observed({base_forward + decision.dolly, legacy.right,
         base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason});
 }
@@ -13502,6 +13558,19 @@ void VR::flush_prospi_subject_observation() {
         sample.xr_tangents[1][0], sample.xr_tangents[1][1], sample.xr_tangents[1][2], sample.xr_tangents[1][3], a.capture_us);
 }
 
+void VR::publish_prospi_tv_pitching_tuning() {
+    using namespace uevr::prospi::tv_pitching;
+    static_assert(std::atomic<Tuning>::is_always_lock_free);
+    const auto publish = [](ModSliderInt32& dolly, ModSliderInt32& fov, std::atomic<Tuning>& target) {
+        const auto tuning = clamp_tuning({dolly.value(), fov.value()});
+        dolly.value() = tuning.dolly_cm;
+        fov.value() = tuning.fov_percent;
+        if (target.load(std::memory_order_relaxed) != tuning) { target.store(tuning, std::memory_order_relaxed); }
+    };
+    publish(*m_prospi_tv_ballpark_dolly, *m_prospi_tv_ballpark_fov, m_prospi_tv_ballpark_tuning);
+    publish(*m_prospi_tv_overhead_dolly, *m_prospi_tv_overhead_fov, m_prospi_tv_overhead_tuning);
+}
+
 void VR::draw_prospi_subject_framing() {
     using uevr::prospi::subject::Mode;
     if (!g_framework->is_advanced_view_enabled()) { return; }
@@ -13510,6 +13579,22 @@ void VR::draw_prospi_subject_framing() {
         if (edition == 0) { m_prospi_subject_validate_requested.store(true, std::memory_order_relaxed); }
         ImGui::TextWrapped("Subject Framing: %s", edition == 0 ? "waiting for validated camera layout" : "unsupported executable");
         return;
+    }
+    if (edition == (int32_t)uevr::prospi::subject::Edition::ebaseball) {
+        m_prospi_tv_pitching_placement->draw("TV Pitching Placement (Experimental)");
+        if (m_prospi_tv_pitching_placement->value()) {
+            const auto status = m_prospi_tv_pitching_status.load(std::memory_order_relaxed);
+            const auto role = m_prospi_tv_pitching_role.load(std::memory_order_relaxed);
+            ImGui::TextWrapped("%s", uevr::prospi::tv_pitching::status_text(status));
+            if (role != UINT32_MAX) { ImGui::Text("Game camera role: %u", role); }
+            m_prospi_tv_ballpark_dolly->draw("By Ballpark Dolly (cm)");
+            m_prospi_tv_ballpark_fov->draw("By Ballpark FOV (%)");
+            m_prospi_tv_overhead_dolly->draw("Overhead Dolly (cm)");
+            m_prospi_tv_overhead_fov->draw("Overhead FOV (%)");
+            publish_prospi_tv_pitching_tuning();
+            ImGui::TextWrapped("Positive dolly moves closer; FOV below 100%% frames tighter without changing headset optics. "
+                "Only these two stationary TV pitching views in Mode 3 are affected.");
+        }
     }
     auto& option = edition == (int32_t)uevr::prospi::subject::Edition::ebaseball ?
         *m_prospi_subject_framing_ebaseball : *m_prospi_subject_framing_2025;
@@ -14253,6 +14338,17 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
 
     for (IModValue& option : m_options) {
         option.config_load(cfg, set_defaults);
+    }
+    {
+        using namespace uevr::prospi::tv_pitching;
+        const auto load_slider = [&](ModSliderInt32& option, int32_t fallback) {
+            option.value() = set_defaults ? fallback : cfg.get<int32_t>(option.get_config_name()).value_or(fallback);
+        };
+        load_slider(*m_prospi_tv_ballpark_dolly, ballpark_default.dolly_cm);
+        load_slider(*m_prospi_tv_ballpark_fov, ballpark_default.fov_percent);
+        load_slider(*m_prospi_tv_overhead_dolly, overhead_default.dolly_cm);
+        load_slider(*m_prospi_tv_overhead_fov, overhead_default.fov_percent);
+        publish_prospi_tv_pitching_tuning();
     }
     // A profile without this new key must not inherit an enabled experiment
     // from an earlier in-process configuration reload.
