@@ -117,6 +117,7 @@
 #include "SifuMeshCommands.hpp"
 #include "DuneFrameHandoff.hpp"
 #include "DuneFrameHandoffDiscovery.hpp"
+#include "utility/DiagnosticSnapshot.hpp"
 #include "DuneRendererAbi.hpp"
 #include "DuneNativeTransaction.hpp"
 #include "DuneSmartGI.hpp"
