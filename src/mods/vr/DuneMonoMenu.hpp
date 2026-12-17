@@ -34,10 +34,4 @@ struct SceneCutoff {
     void reset() { display_time = 0; }
 };
 
-constexpr bool ui_extent(uint64_t width, uint32_t height, uint16_t array_size, uint16_t mips,
-    uint32_t samples, uint64_t destination_width, uint32_t destination_height) {
-    return width > 0 && width <= 16384 && height > 0 && height <= 16384 &&
-        width == destination_width && height == destination_height && array_size == 1 && mips == 1 && samples == 1;
-}
-
 } // namespace uevr::dune_menu
