@@ -189,6 +189,40 @@ template<class Expect> void run(Expect&& expect) {
         invalid = original;
         invalid.projection[0][0] = std::numeric_limits<float>::quiet_NaN();
         expect(!planar::fill_missing_right_slot(invalid), "invalid projection data is not copied into the right slot");
+
+        // Explicit interleavings for the owner observed after the packet/capture
+        // checks. The render-side views are copies, not the source family/view.
+        const auto callback = [&](const planar::Owner* observed, uint64_t generation,
+                const planar::FamilyPrefix& current_family, planar::EyeFields current_eye, planar::Uniforms& sample) {
+            constexpr uintptr_t render_view = 0xa00000;
+            const planar::ViewPrefix render_prefix{prefix.vtable, 0xb00000, prefix.state};
+            return observed && planar::owns_split_right(*observed, generation, render_view,
+                render_prefix, current_family, render_view, current_eye) && planar::fill_missing_right_slot(sample);
+        };
+        auto current = original;
+        expect(!callback(nullptr, 7, family, right, current) && current.uv[1] == original.uv[1],
+            "first queued callback before publication leaves the engine result alone");
+        expect(callback(&owner, 7, family, right, current), "callback after publication can repair the right singleton");
+
+        current = original;
+        current.projection[0][0] = 1.7f;
+        current.uv[0][2] = 0.4f;
+        expect(callback(&owner, 7, family, right, current) && current.projection[1][0] == 1.7f &&
+            current.uv[1][2] == 0.4f, "queued work may see a prior owner but copies only this invocation's uniforms");
+
+        current = original;
+        auto main_family = family;
+        main_family.target += 8;
+        expect(!callback(&owner, 7, main_family, right, current) &&
+            !callback(&owner, 7, main_family, {0, 0, 0}, current) && current.uv[1] == original.uv[1],
+            "a still-published owner cannot change an ordinary Synced or Mono main view");
+        expect(!callback(nullptr, 7, family, right, current),
+            "queued work starting after a failed transaction cleared publication has no owner");
+        expect(!callback(&owner, 8, family, right, current) && current.uv[1] == original.uv[1],
+            "a held owner cannot authorize a new capture generation even if the addresses match");
+        auto recreated = owner;
+        recreated.generation = 8;
+        expect(callback(&recreated, 8, family, right, current), "a fresh validated capture can resume repair");
     }
     {
         const bool lazy=sdk::ue59::lazy_viewstates(sdk::ue59::Identity::ReviewedSnapshot);
