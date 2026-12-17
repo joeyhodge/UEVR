@@ -161,6 +161,7 @@
 #include "Pre57SlateDiscovery.hpp"
 #include "Pre57SlateCode.hpp"
 #include "Subnautica2BetaSlate.hpp"
+#include "TrollheimRenderTarget.hpp"
 #include "utility/ReadOnlyPointerAccessor.hpp"
 #include "utility/DiagnosticChange.hpp"
 #include "utility/D3D12ResourceInterface.hpp"
@@ -377,6 +378,8 @@ struct UE57FSceneViewFamilyFunctions {
     uintptr_t vtable{};
 };
 
+const uevr::subnautica2_beta::ShippingCodeImage* trollheim_demo_dx12_runtime();
+
 std::optional<UE57FSceneViewFamilyFunctions> resolve_ue57_fsceneviewfamily_functions(uintptr_t expected_vtable) {
     struct ResolverCache {
         std::mutex mutex{};
@@ -411,6 +414,28 @@ std::optional<UE57FSceneViewFamilyFunctions> resolve_ue57_fsceneviewfamily_funct
     cache.attempted = true;
     cache.module = module;
     cache.functions.reset();
+
+    if (const auto* image = trollheim_demo_dx12_runtime()) {
+        namespace t = uevr::trollheim;
+        const auto unwind_matches = [&](uintptr_t rva, size_t size) {
+            const auto entry = utility::find_function_entry(image->base + rva);
+            return entry && entry->BeginAddress == rva && entry->EndAddress == rva + size;
+        };
+        if (reinterpret_cast<uintptr_t>(module) == image->base &&
+            unwind_matches(t::copy_rva, t::copy_size) &&
+            unwind_matches(t::complete_destructor_rva, t::complete_destructor_size) &&
+            unwind_matches(t::scalar_destructor_rva, t::scalar_destructor_size) &&
+            t::family_copy_contract(*image, sdk::discovery::process_memory())) {
+            cache.functions = UE57FSceneViewFamilyFunctions{
+                reinterpret_cast<UE57FSceneViewFamilyFunctions::CopyConstructor>(image->base + t::copy_rva),
+                reinterpret_cast<UE57FSceneViewFamilyFunctions::DeletingDestructor>(image->base + t::scalar_destructor_rva),
+                image->base + t::family_vtable_rva};
+            SPDLOG_INFO("[TrollheimDemo][NativeStereoFix] Verified family copy, destructor and base vtable");
+        } else {
+            SPDLOG_WARN("[TrollheimDemo][NativeStereoFix] Test build family ownership contract did not validate");
+        }
+        return cache.functions;
+    }
 
     if (goweday_ue561_dx12_runtime()) {
         namespace g = uevr::gears_native;
@@ -2397,6 +2422,31 @@ bool subnautica2_beta_dx12_runtime() {
         return path && uevr::subnautica2_beta::target(*path, sdk::get_file_version_info().dwFileVersionMS);
     }();
     return target;
+}
+
+const uevr::subnautica2_beta::ShippingCodeImage* trollheim_demo_dx12_runtime() {
+    if (g_framework == nullptr || !g_framework->is_dx12()) { return nullptr; }
+    using Image = uevr::subnautica2_beta::ShippingCodeImage;
+    static const auto verified = []() -> std::optional<Image> {
+        const auto exe = utility::get_executable();
+        const auto path = utility::get_module_pathw(exe);
+        if (!path || !uevr::subnautica2_beta::executable_name(*path, L"trollheimgnomes-win64-test.exe")) { return {}; }
+        const Image image{reinterpret_cast<uintptr_t>(exe), utility::get_module_size(exe).value_or(0)};
+        const auto memory = sdk::discovery::process_memory();
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!image.contains(image.base, sizeof(dos)) || !memory.load(image.base, dos) ||
+            dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
+            static_cast<size_t>(dos.e_lfanew) > image.size ||
+            !image.contains(image.base + dos.e_lfanew, sizeof(nt)) || !memory.load(image.base + dos.e_lfanew, nt) ||
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage != image.size) { return {}; }
+        const auto version = sdk::get_file_version_info();
+        if (!uevr::trollheim::demo_image(*path, version.dwFileVersionMS, version.dwFileVersionLS,
+            nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp)) { return {}; }
+        return image;
+    }();
+    return verified ? &*verified : nullptr;
 }
 
 struct Subnautica2ShippingRuntime {
@@ -12853,6 +12903,123 @@ private:
 };
 } // namespace breathedge_inventory
 
+namespace dune_openvr_menu {
+utility::diagnostics::Snapshot<uevr::dune_menu::Observation> openvr_observation;
+
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool validated_contract() try {
+    static const bool validated = [] {
+        const auto module = utility::get_executable();
+        const auto path = utility::get_module_pathw(module);
+        const auto version = sdk::get_file_version_info();
+        if (!path || !uevr::games::is_dune_awakening_executable_path(*path) ||
+            uevr::games::is_dune_awakening_gdk_executable_path(*path) ||
+            version.dwFileVersionMS != 0x00050002 || version.dwFileVersionLS != 0x00010000 ||
+            !validated_dune_frame_handoff()) { return false; }
+        const auto draw = sdk::UGameViewportClient::get_draw_function();
+        DWORD64 base{};
+        const auto fn = draw ? RtlLookupFunctionEntry(*draw, &base, nullptr) : nullptr;
+        if (!fn || base != reinterpret_cast<uintptr_t>(module) || base + fn->BeginAddress != *draw ||
+            fn->EndAddress <= fn->BeginAddress || fn->EndAddress - fn->BeginAddress > 0x4000) { return false; }
+        std::vector<uint8_t> code(fn->EndAddress - fn->BeginAddress);
+        if (!read_dune_frame_memory(*draw, code.data(), code.size()) || !uevr::dune_menu::valid_draw(code)) { return false; }
+        const auto prove_field = [&](const auto& bytes) {
+            std::string pattern;
+            for (const auto byte : bytes) {
+                if (!pattern.empty()) { pattern += ' '; }
+                pattern += fmt::format("{:02X}", byte);
+            }
+            const auto found = find_unique_engine_code_pattern(module, pattern);
+            DWORD64 owner_base{};
+            const auto owner = found ? RtlLookupFunctionEntry(*found, &owner_base, nullptr) : nullptr;
+            return owner && owner_base == base && owner->EndAddress > owner->BeginAddress &&
+                owner->EndAddress - owner->BeginAddress <= 0x400 &&
+                *found >= base + owner->BeginAddress && *found + bytes.size() <= base + owner->EndAddress;
+        };
+        return prove_field(uevr::dune_menu::read_code) && prove_field(uevr::dune_menu::write_code);
+    }();
+    return validated;
+} catch (...) { return false; }
+
+bool live(sdk::UObject* object, GhostingUObjectIdentity& identity) {
+    uint32_t flags{};
+    return ghosting_is_live_uobject(object, GhostingUObjectValidationMode::ObjectArray, nullptr, &identity) &&
+        safe_read_value(reinterpret_cast<uintptr_t>(object) + sdk::UObjectBase::get_object_flags_offset(), flags) &&
+        !(flags & (0x10u | 0x20u | 0x200u | 0x8000u | 0x10000u)) && !object->is_pending_kill_or_unreachable();
+}
+
+void sample(void* dispatch, sdk::FViewport* viewport) noexcept try {
+    const auto vr = VR::get();
+    if (!vr || !g_framework || !g_framework->is_game_data_intialized() || !GameThreadWorker::get().is_same_thread() ||
+        !g_framework->is_dx12() || !vr->get_runtime()) { return; }
+    if (!vr->wants_dune_openvr_world_off_menu()) { return; }
+    static const bool candidate = [] {
+        const auto path = utility::get_module_pathw(utility::get_executable());
+        return path && uevr::games::is_dune_awakening_executable_path(*path) &&
+            !uevr::games::is_dune_awakening_gdk_executable_path(*path);
+    }();
+    if (!candidate) { return; }
+    if (!validated_contract()) {
+        SPDLOG_WARN_ONCE("[Dune][OpenVR] World-suppression code contract did not validate; preserving native presentation");
+        return;
+    }
+
+    uevr::dune_menu::Observation value{};
+    value.observed_ns = now_ns();
+    value.generation = vr->get_runtime()->diagnostic_id;
+    value.request = 1;
+    const auto publish = utility::ScopeGuard{[&] { openvr_observation.try_publish(value); }};
+    auto* client = reinterpret_cast<sdk::UObject*>(uevr::dune_menu::canonical_client(reinterpret_cast<uintptr_t>(dispatch)));
+    auto* engine = sdk::UEngine::get();
+    GhostingUObjectIdentity engine_id{}, client_id{}, engine_class_id{}, client_class_id{};
+    if (!viewport || !valid_dune_frame_object(reinterpret_cast<uintptr_t>(viewport)) ||
+        !live(engine, engine_id) || !live(client, client_id)) { return; }
+    auto* engine_class = reinterpret_cast<sdk::UClass*>(engine_id.object_class);
+    auto* client_class = reinterpret_cast<sdk::UClass*>(client_id.object_class);
+    if (!live(engine_class, engine_class_id) || !live(client_class, client_class_id)) { return; }
+
+    // Cache only reflected offsets by live class identity. Read the actual
+    // engine owner and suppression bit anew on every game-thread Draw.
+    struct Layout {
+        GhostingUObjectIdentity engine{}, client{};
+        uint32_t game_viewport{};
+        bool valid{};
+    };
+    static Layout layout;
+    const auto same = [](const auto& a, const auto& b) {
+        return a.object_class == b.object_class && a.serial == b.serial && a.vtable == b.vtable && a.internal_index == b.internal_index;
+    };
+    if (!layout.valid || !same(layout.engine, engine_class_id) || !same(layout.client, client_class_id)) {
+        layout = {};
+        if (client_class->get_full_name() != L"Class /Script/DuneSandbox.DuneGameViewportClient") { return; }
+        const auto field = engine_class->find_property(L"GameViewport");
+        const auto players = client_class->find_property(L"MaxSplitscreenPlayers");
+        const auto property_type = [](auto* property, std::wstring_view name) {
+            if (!property || !is_readable_process_range(reinterpret_cast<uintptr_t>(property), 0x90)) { return false; }
+            auto* type = property->get_class();
+            return type && is_readable_process_range(reinterpret_cast<uintptr_t>(type), 0x20) && type->get_name().to_string() == name;
+        };
+        if (!property_type(field, L"ObjectProperty") || !property_type(players, L"IntProperty") || players->get_offset() != 0x68) { return; }
+        const auto offset = field->get_offset(), size = engine_class->get_properties_size();
+        if (offset < 0x28 || size < 8 || size > 0x10000 || offset > size - 8) { return; }
+        layout = {engine_class_id, client_class_id, static_cast<uint32_t>(offset), true};
+    }
+    sdk::UObject* owned_client{};
+    uint32_t flags{};
+    if (!safe_read_value(reinterpret_cast<uintptr_t>(engine) + layout.game_viewport, owned_client) || owned_client != client ||
+        !safe_read_value(reinterpret_cast<uintptr_t>(client) + uevr::dune_menu::viewport_flags_offset, flags)) { return; }
+    value.viewport = reinterpret_cast<uintptr_t>(viewport);
+    value.client = reinterpret_cast<uintptr_t>(client);
+    value.client_serial = client_id.serial;
+    value.world_disabled = (flags & uevr::dune_menu::disable_world_mask) != 0;
+    SPDLOG_INFO_ONCE("[Dune][WorldOffMenu] Read-only viewport owner, class layout and world-suppression reader validated");
+} catch (...) { openvr_observation.try_clear(); }
+} // namespace dune_openvr_menu
+
 bool ghosting_resolve_view_state_slots(
     uintptr_t header_address,
     sdk::FSceneViewStateInterface* left_state,
@@ -22217,6 +22384,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
 
     auto call_orig = [=]() {
         ZoneScopedN("UGameViewportClient::Draw");
+        utility::ScopeGuard menu_observation{[&] { dune_openvr_menu::sample(draw_dispatch_this, viewport); }};
         {
             breathedge_inventory::DrawScope inventory_world{draw_dispatch_this, viewport};
             if (viewport != nullptr && canvas != nullptr && mib_hud_image_base() != 0 &&
@@ -29340,6 +29508,15 @@ const char* FFakeStereoRenderingHook::get_native_stereo_fix_status_text() const 
 
 bool FFakeStereoRenderingHook::is_native_stereo_fix_operational() const {
     return m_native_stereo_fix_state.load(std::memory_order_acquire) == NativeStereoFixState::Active;
+}
+
+std::optional<uevr::dune_menu::Observation> FFakeStereoRenderingHook::get_dune_openvr_menu_observation() {
+    const auto vr = VR::get();
+    if (!vr || !vr->wants_dune_openvr_world_off_menu()) { return {}; }
+    const auto value = dune_openvr_menu::openvr_observation.try_read().value;
+    if (!value || !uevr::dune_menu::current_openvr(*value, vr->get_runtime()->diagnostic_id,
+        reinterpret_cast<uintptr_t>(get_render_target_manager()->get_viewport()), dune_openvr_menu::now_ns())) { return {}; }
+    return value;
 }
 
 void FFakeStereoRenderingHook::pre_render_dune_frame(
@@ -36955,10 +37132,17 @@ void FFakeStereoRenderingHook::daysgone_bend_taa_temporal_slate_texture_hook(saf
     }
 }
 
-void FFakeStereoRenderingHook::note_daysgone_ahud_overlay_submitted() {
+uintptr_t FFakeStereoRenderingHook::get_daysgone_openvr_ahud_source() const {
+    const auto frame = m_daysgone_slate_consumer_target_frame.load(std::memory_order_acquire);
+    if (frame == 0 || static_cast<uint32_t>(g_frame_count - frame) > 4) { return 0; }
+    return m_daysgone_openvr_ahud_observed_source.load(std::memory_order_relaxed);
+}
+
+void FFakeStereoRenderingHook::note_daysgone_ahud_overlay_submitted(uintptr_t openvr_source) {
     // Use the same render-generation clock as the Bend hooks. This avoids a
     // timer query in either render hot path and keeps suppression fail-open if
     // the extracted layer stops receiving successful submissions.
+    m_daysgone_openvr_ahud_submitted_source.store(openvr_source, std::memory_order_relaxed);
     m_daysgone_ahud_overlay_last_submit_frame.store(g_frame_count, std::memory_order_relaxed);
     m_daysgone_ahud_overlay_ready.store(true, std::memory_order_release);
 }
@@ -36980,9 +37164,10 @@ bool FFakeStereoRenderingHook::try_redirect_daysgone_bend_slate_texture(
     }
 
     auto vr = VR::get();
+    const bool openvr_ahud = vr && vr->is_openvr_native_layer_mode() && vr->is_gui_enabled();
     if (vr == nullptr ||
         vr->get_runtime() == nullptr ||
-        !vr->get_runtime()->is_openxr() ||
+        (!vr->get_runtime()->is_openxr() && !openvr_ahud) ||
         !vr->is_hmd_active() ||
         !vr->is_ahud_compatibility_enabled())
     {
@@ -37055,13 +37240,17 @@ bool FFakeStereoRenderingHook::try_redirect_daysgone_bend_slate_texture(
     m_daysgone_slate_native_ui_target.store(
         reinterpret_cast<uintptr_t>(slate_candidate.native),
         std::memory_order_release);
+    if (openvr_ahud) {
+        m_daysgone_openvr_ahud_observed_source.store(reinterpret_cast<uintptr_t>(slate_candidate.native), std::memory_order_relaxed);
+    }
     m_daysgone_slate_consumer_target_frame.store(g_frame_count, std::memory_order_release);
 
     const auto last_submit_frame = m_daysgone_ahud_overlay_last_submit_frame.load(std::memory_order_relaxed);
     const auto submit_age = static_cast<uint32_t>(g_frame_count - last_submit_frame);
     if (!m_daysgone_ahud_overlay_ready.load(std::memory_order_acquire) ||
         last_submit_frame == 0 ||
-        submit_age > 8)
+        submit_age > 8 || (openvr_ahud &&
+            m_daysgone_openvr_ahud_submitted_source.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(slate_candidate.native)))
     {
         SPDLOG_INFO_EVERY_N_SEC(
             5,
@@ -39565,8 +39754,13 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
 
     FRHITexture2D** slate_texture_cell{};
     const bool beta_slate = subnautica2_beta_dx12_runtime();
-    if (beta_slate) {
+    const auto* trollheim = trollheim_demo_dx12_runtime();
+    const bool reviewed_test_slate = beta_slate || trollheim;
+    if (reviewed_test_slate) {
         namespace beta_ui = uevr::subnautica2_beta::slate;
+        static const bool trollheim_slate_proven = trollheim &&
+            uevr::trollheim::slate_texture_member(*trollheim, sdk::discovery::process_memory());
+        if (trollheim && !trollheim_slate_proven) { return call_orig(); }
         std::array<uint8_t, beta_ui::resource_bytes> bytes{};
         const auto object = reinterpret_cast<uintptr_t>(slate_resource);
         const auto reference = sdk::discovery::read_process(nullptr, object, bytes.data(), bytes.size())
@@ -39589,11 +39783,13 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
             if (layout_proven) { verified_table.store(reference->vtable, std::memory_order_release); }
         }
         if (!reference || !layout_proven || !is_writable_process_range(reference->cell, sizeof(FRHITexture2D*))) {
-            SPDLOG_WARNING_EVERY_N_SEC(10, "[Subnautica2Beta][SlateUI] Texture member/layout/scene ownership is unproven; preserving the original draw");
+            SPDLOG_WARNING_EVERY_N_SEC(10, "[{}][SlateUI] Texture member/layout/scene ownership is unproven; preserving the original draw",
+                beta_slate ? "Subnautica2Beta" : "TrollheimDemo");
             return call_orig();
         }
         slate_texture_cell = reinterpret_cast<FRHITexture2D**>(reference->cell);
-        SPDLOG_INFO_ONCE("[Subnautica2Beta][SlateUI] Verified read-only dimension getters and current scene; redirecting ShaderResource at +0x10, not DestroyState at +0x8");
+        SPDLOG_INFO_ONCE("[{}][SlateUI] Verified read-only dimension getters and current scene; redirecting ShaderResource at +0x10, not DestroyState at +0x8",
+            beta_slate ? "Subnautica2Beta" : "TrollheimDemo");
     } else {
         slate_texture_cell = &slate_resource->get_mutable_resource();
     }
@@ -39957,7 +40153,7 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     };
     utility::ScopeGuard naruto_slate_scope_guard{restore_naruto_slate_scope};
 
-    beta_slate_redirected = beta_slate;
+    beta_slate_redirected = reviewed_test_slate;
     *slate_texture_cell = ui_target;
 
     // To be seen if we need to resort to a MidHook on this function if the parameters
@@ -41539,6 +41735,7 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
     rtm->allocate_texture_called = false;
 
     const auto* subnautica2_shipping = subnautica2_shipping_dx12_runtime();
+    const auto* trollheim = trollheim_demo_dx12_runtime();
     const bool portable_subnautica2 = subnautica2_shipping && !subnautica2_shipping->exact_layout;
     if (portable_subnautica2) {
         rtm->subnautica2_portable_scene_rhi.store(0, std::memory_order_release);
@@ -41682,10 +41879,10 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
     }
 
     uintptr_t portable_scene_rhi{};
-    if ((subnautica2_beta_dx12_runtime() || subnautica2_shipping) && rtm->subnautica2_beta_finalize_output) {
-        const auto address = rtm->subnautica2_beta_finalize_output->address(ctx.rsp, ctx.rbp);
+    if ((subnautica2_beta_dx12_runtime() || subnautica2_shipping || trollheim) && rtm->ue57_scene_finalize_output) {
+        const auto address = rtm->ue57_scene_finalize_output->address(ctx.rsp, ctx.rbp);
         FRHITexture2D* candidate{};
-        if (address && portable_subnautica2) {
+        if (address && (portable_subnautica2 || trollheim)) {
             if (!sdk::discovery::read_process(nullptr, *address, &candidate, sizeof(candidate))) { candidate = nullptr; }
         } else if (address) {
             candidate = recover_texture_from_ref(*address, "validated Finalize output");
@@ -41698,8 +41895,9 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
             sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), rhi_desc.data(), rhi_desc.size()) &&
             uevr::subnautica2_beta::rhi_shape(rhi_desc, vr->get_hmd_width(), vr->get_hmd_height())) {
             Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-            if (portable_subnautica2) {
-                const auto native = uevr::subnautica2_beta::shipping_relocated_native_resource(subnautica2_shipping->image,
+            if (portable_subnautica2 || trollheim) {
+                const auto& image = trollheim ? *trollheim : subnautica2_shipping->image;
+                const auto native = uevr::subnautica2_beta::shipping_relocated_native_resource(image,
                     sdk::discovery::process_memory(), reinterpret_cast<uintptr_t>(candidate));
                 if (native && is_probable_d3d_native_resource(reinterpret_cast<void*>(*native))) {
                     utility::d3d12_resource::query(reinterpret_cast<IUnknown*>(*native), resource.GetAddressOf());
@@ -41718,6 +41916,7 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     desc.Format != DXGI_FORMAT_UNKNOWN && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
                     (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 &&
                     (!portable_subnautica2 || desc.Width == uint64_t(vr->get_hmd_width()) * 2) &&
+                    (!trollheim || is_valid_texture_candidate(candidate, "Trollheim Finalize output")) &&
                     uevr::subnautica2_beta::scene_extent(desc.Width, desc.Height, vr->get_hmd_width(), vr->get_hmd_height())) {
                     const bool changed = texture != candidate;
                     texture = candidate;
@@ -41725,7 +41924,7 @@ void VRRenderTargetManager_Base::texture_hook_callback(safetyhook::Context& ctx,
                     if (portable_subnautica2) { portable_scene_rhi = reinterpret_cast<uintptr_t>(texture); }
                     if (changed) {
                         SPDLOG_INFO("[{}][SceneTarget] Adopted engine-owned scene {:x} [{}x{} fmt={}] from the Finalize output; no RAX guess",
-                            subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
+                            trollheim ? "TrollheimDemo" : subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping",
                             reinterpret_cast<uintptr_t>(texture), desc.Width, desc.Height, static_cast<uint32_t>(desc.Format));
                     }
                 }
@@ -45910,7 +46109,7 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
         struct UE57TextureCreateSequence {
             DirectCallInfo create_initializer{};
             DirectCallInfo finalize{};
-            std::optional<uevr::subnautica2_beta::FinalizeOutput> beta_output;
+            std::optional<uevr::subnautica2_beta::FinalizeOutput> scene_output;
         };
 
         auto find_ue57_texture_create_sequence = [&](uintptr_t start) -> std::optional<UE57TextureCreateSequence> {
@@ -45927,7 +46126,10 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                 {
                     std::optional<uevr::subnautica2_beta::FinalizeOutput> output;
                     const auto* shipping = subnautica2_shipping_dx12_runtime();
-                    if (subnautica2_beta_dx12_runtime() || shipping) {
+                    if (const auto* trollheim = trollheim_demo_dx12_runtime()) {
+                        output = uevr::trollheim::scene_output(*trollheim, sdk::discovery::process_memory(),
+                            calls[i + 1].callsite, calls[i + 1].target);
+                    } else if (subnautica2_beta_dx12_runtime() || shipping) {
                         const auto bytes = calls[i + 1].callsite - finalize_setup_start;
                         std::array<uint8_t, 0x30> setup{};
                         if (bytes <= setup.size() && sdk::discovery::read_process(nullptr, finalize_setup_start, setup.data(), bytes)) {
@@ -45943,7 +46145,7 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                     return UE57TextureCreateSequence{
                         .create_initializer = calls[i],
                         .finalize = calls[i + 1],
-                        .beta_output = output
+                        .scene_output = output
                     };
                 }
             }
@@ -46133,10 +46335,11 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                                 this->texture_extract_func = 0;
                                 this->texture_finalize_callsite = 0;
                                 this->texture_extract_callsite = 0;
-                                this->subnautica2_beta_finalize_output = texture_sequence->beta_output;
-                                if (this->subnautica2_beta_finalize_output) {
+                                this->ue57_scene_finalize_output = texture_sequence->scene_output;
+                                if (this->ue57_scene_finalize_output) {
                                     this->texture_finalize_callsite = texture_sequence->finalize.callsite;
                                     SPDLOG_INFO("[{}][SceneTarget] Validated the engine Finalize output stack contract",
+                                        trollheim_demo_dx12_runtime() ? "TrollheimDemo" :
                                         subnautica2_beta_dx12_runtime() ? "Subnautica2Beta" : "Subnautica2Shipping");
                                 }
 

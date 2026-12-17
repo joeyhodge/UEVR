@@ -26,6 +26,7 @@
 #include "Stalker2NativeD3D12.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "GalacticRacerOpenVRUI.hpp"
+#include "DuneWorldOffMenu.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -296,6 +297,21 @@ private:
         ComPtr<ID3D12Fence> retire_fence;
         std::chrono::steady_clock::time_point retry_after{};
     } m_swgr_openvr_slate;
+
+    bool prepare_openvr_black(ID3D12Device* device, ID3D12CommandQueue* queue);
+    bool submit_openvr_movie(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* source,
+        D3D12_RESOURCE_STATES source_state, uint32_t width, uint32_t height, const uevr::dispatch_movie::Frame* dispatch = nullptr,
+        const uevr::dune_menu::Observation* menu = nullptr);
+    struct {
+        d3d12::TextureContext picture;
+        d3d12::TextureContext black;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Device> device;
+        ComPtr<ID3D12Resource> source;
+        ComPtr<ID3D12Fence> retire_fence;
+        std::chrono::steady_clock::time_point retry_after{};
+        bool faulted{};
+    } m_openvr_cinematic;
 
     // Mimicking what OpenXR does.
     struct OpenVR {

@@ -45,6 +45,7 @@ struct Binding;
 #include "HellraiserCaptureLayout.hpp"
 #include "utility/BufferedRTTextureCall.hpp"
 #include "Subnautica2BetaRenderTarget.hpp"
+#include "DuneWorldOffMenu.hpp"
 #include "StupidNeverDiesUI.hpp"
 #include "NativeFrameDiagnostics.hpp"
 #include "ParadoxDriveRHI.hpp"
@@ -527,7 +528,7 @@ protected:
     uintptr_t texture_finalize_func{0};
     uintptr_t texture_extract_func{0};
     uintptr_t texture_finalize_callsite{0};
-    std::optional<uevr::subnautica2_beta::FinalizeOutput> subnautica2_beta_finalize_output;
+    std::optional<uevr::subnautica2_beta::FinalizeOutput> ue57_scene_finalize_output;
     std::atomic_uintptr_t subnautica2_portable_scene_rhi{};
     uintptr_t texture_extract_callsite{0};
 
@@ -1001,11 +1002,18 @@ public:
             m_daysgone_slate_native_ui_target.load() != 0;
     }
 
-    void note_daysgone_ahud_overlay_submitted();
+    uintptr_t get_daysgone_openvr_ahud_source() const;
+    std::optional<uevr::dune_menu::Observation> get_dune_openvr_menu_observation();
+    void note_daysgone_ahud_overlay_submitted(uintptr_t openvr_source = 0);
 
-    void reset_daysgone_ahud_overlay_readiness() {
+    void invalidate_daysgone_ahud_submission() {
         m_daysgone_ahud_overlay_ready.store(false, std::memory_order_release);
         m_daysgone_ahud_overlay_last_submit_frame.store(0, std::memory_order_relaxed);
+        m_daysgone_openvr_ahud_submitted_source.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_daysgone_ahud_overlay_readiness() {
+        invalidate_daysgone_ahud_submission();
         m_daysgone_slate_consumer_target_frame.store(0, std::memory_order_relaxed);
     }
 
@@ -1826,6 +1834,8 @@ private:
     std::atomic<uint32_t> m_daysgone_slate_consumer_target_frame{0};
     std::atomic_bool m_daysgone_ahud_overlay_ready{false};
     std::atomic<uint32_t> m_daysgone_ahud_overlay_last_submit_frame{0};
+    std::atomic_uintptr_t m_daysgone_openvr_ahud_submitted_source{};
+    std::atomic_uintptr_t m_daysgone_openvr_ahud_observed_source{};
     std::atomic<uint64_t> m_daysgone_bend_taa_composite_seen{0};
     std::atomic<uint64_t> m_daysgone_bend_taa_composite_crop_suppressed{0};
     std::atomic<uint64_t> m_daysgone_bend_taa_slate_consumer_seen{0};
