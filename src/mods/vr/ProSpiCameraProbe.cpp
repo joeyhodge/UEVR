@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include <tracy/Tracy.hpp>
 #include "ProSpiCameraProbe.hpp"
 #include "ProSpiNativeCameraLayout.hpp"
 #include <Windows.h>
@@ -167,6 +168,7 @@ bool CameraProbe::read(Pose& pose, bool& cut_known, bool& cut, uintptr_t& target
 }
 bool CameraProbe::capture(sdk::UObjectBase* pcm, Camera& c) noexcept {
     try {
+        ZoneScopedN("ProSpi/Camera observation");
         if (!sdk::UObjectBase::has_validated_header_layout()) { return false; }
         const auto observed = sdk::observe_uobject(pcm);
         if (!observed || !sdk::is_current_object(observed->identity)) { return false; }
@@ -183,6 +185,7 @@ bool CameraProbe::capture(sdk::UObjectBase* pcm, Camera& c) noexcept {
 bool CameraProbe::capture_identity(sdk::UObjectBase* world, sdk::UObjectBase* pcm, shot::Identity& identity) noexcept {
     identity = {};
     try {
+        ZoneScopedN("ProSpi/Shot identity");
         Camera c{};
         if (!world || !capture(pcm, c) || !m_identity || m_target < 0) { return false; }
         const auto world_object = sdk::observe_uobject(world);

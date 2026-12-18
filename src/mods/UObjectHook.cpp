@@ -2149,6 +2149,7 @@ uint32_t UObjectHook::get_uobject_array_scan_budget(sdk::UGameEngine* engine) {
 }
 
 void UObjectHook::refresh_outerworlds2_objects(sdk::FUObjectArray* array, int32_t object_count, uint32_t max_objects) {
+    ZoneScopedN("UObject/Refresh Outer Worlds 2 objects");
     const auto began = std::chrono::steady_clock::now();
     prune_destroyed_object_tombstones(began);
     uint32_t added{};
@@ -2202,6 +2203,7 @@ void UObjectHook::refresh_outerworlds2_objects(sdk::FUObjectArray* array, int32_
 }
 
 void UObjectHook::refresh_new_objects_from_uobject_array(uint32_t max_objects) {
+    ZoneScopedN("UObject/Refresh tracked objects");
     if ((!should_incrementally_refresh_uobject_array() && !m_force_uobject_array_creation_scan) || max_objects == 0) {
         return;
     }

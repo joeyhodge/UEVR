@@ -64,6 +64,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
     enable_testing()
 endif()
 
+include(cmake/TracyProfiling.cmake)
 add_subdirectory(dependencies/submodules/UESDK)
 
 set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
@@ -128,17 +129,16 @@ FetchContent_Declare(asmjit
 )
 FetchContent_MakeAvailable(asmjit)
 
-set(TRACY_STATIC ON CACHE BOOL "" FORCE)
-set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
-
-message(STATUS "Fetching tracy (897aec5b062664d2485f4f9a213715d2e527e0ca)...")
+message(STATUS "Fetching tracy (460c346d4ffae20469ce628e102ba13aace947e7)...")
 FetchContent_Declare(tracy
 	GIT_REPOSITORY
 		"https://github.com/wolfpld/tracy"
 	GIT_TAG
-		897aec5b062664d2485f4f9a213715d2e527e0ca
+		460c346d4ffae20469ce628e102ba13aace947e7
 )
 FetchContent_MakeAvailable(tracy)
+
+uevr_configure_tracy_client()
 
 set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 
@@ -425,42 +425,133 @@ unset(CMKR_TARGET)
 unset(CMKR_SOURCES)
 
 # Target sdk-test
-set(CMKR_TARGET sdk-test)
-set(sdk-test_SOURCES "")
+if(NOT UEVR_ENABLE_TRACY) # unprofiled-backend
+	set(CMKR_TARGET sdk-test)
+	set(sdk-test_SOURCES "")
 
-list(APPEND sdk-test_SOURCES
-	"side-projects/sdk-test/Main.cpp"
-)
+	list(APPEND sdk-test_SOURCES
+		"side-projects/sdk-test/Main.cpp"
+	)
 
-list(APPEND sdk-test_SOURCES
-	cmake.toml
-)
+	list(APPEND sdk-test_SOURCES
+		cmake.toml
+	)
 
-set(CMKR_SOURCES ${sdk-test_SOURCES})
-add_library(sdk-test SHARED)
+	set(CMKR_SOURCES ${sdk-test_SOURCES})
+	add_library(sdk-test SHARED)
 
-if(sdk-test_SOURCES)
-	target_sources(sdk-test PRIVATE ${sdk-test_SOURCES})
+	if(sdk-test_SOURCES)
+		target_sources(sdk-test PRIVATE ${sdk-test_SOURCES})
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${sdk-test_SOURCES})
+
+	target_compile_features(sdk-test PUBLIC
+		cxx_std_23
+	)
+
+	target_include_directories(sdk-test PUBLIC
+		"shared/"
+		"include/"
+	)
+
+	target_link_libraries(sdk-test PUBLIC
+		kananlib
+		uesdk
+	)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
 endif()
 
-source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${sdk-test_SOURCES})
+# Target tracy-profiling-fixture
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET tracy-profiling-fixture)
+	set(tracy-profiling-fixture_SOURCES "")
 
-target_compile_features(sdk-test PUBLIC
-	cxx_std_23
-)
+	list(APPEND tracy-profiling-fixture_SOURCES
+		"tests/TracyProfilingFixture.cpp"
+	)
 
-target_include_directories(sdk-test PUBLIC
-	"shared/"
-	"include/"
-)
+	list(APPEND tracy-profiling-fixture_SOURCES
+		cmake.toml
+	)
 
-target_link_libraries(sdk-test PUBLIC
-	kananlib
-	uesdk
-)
+	set(CMKR_SOURCES ${tracy-profiling-fixture_SOURCES})
+	add_library(tracy-profiling-fixture SHARED)
 
-unset(CMKR_TARGET)
-unset(CMKR_SOURCES)
+	if(tracy-profiling-fixture_SOURCES)
+		target_sources(tracy-profiling-fixture PRIVATE ${tracy-profiling-fixture_SOURCES})
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${tracy-profiling-fixture_SOURCES})
+
+	target_compile_definitions(tracy-profiling-fixture PUBLIC
+		"UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"
+	)
+
+	target_compile_features(tracy-profiling-fixture PUBLIC
+		cxx_std_23
+	)
+
+	target_include_directories(tracy-profiling-fixture PUBLIC
+		"src/"
+	)
+
+	target_link_libraries(tracy-profiling-fixture PUBLIC
+		TracyClient
+	)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
+# Target tracy-profiling-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET tracy-profiling-tests)
+	set(tracy-profiling-tests_SOURCES "")
+
+	list(APPEND tracy-profiling-tests_SOURCES
+		"tests/TracyProfilingTests.cpp"
+	)
+
+	list(APPEND tracy-profiling-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${tracy-profiling-tests_SOURCES})
+	add_executable(tracy-profiling-tests)
+
+	if(tracy-profiling-tests_SOURCES)
+		target_sources(tracy-profiling-tests PRIVATE ${tracy-profiling-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT tracy-profiling-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${tracy-profiling-tests_SOURCES})
+
+	target_compile_definitions(tracy-profiling-tests PRIVATE
+		"UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"
+	)
+
+	target_compile_features(tracy-profiling-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_link_libraries(tracy-profiling-tests PRIVATE
+		iphlpapi
+	)
+
+	add_dependencies(tracy-profiling-tests tracy-profiling-fixture)
+	add_test(NAME tracy-profiling-tests COMMAND tracy-profiling-tests "$<TARGET_FILE:tracy-profiling-fixture>")
+	set_tests_properties(tracy-profiling-tests PROPERTIES TIMEOUT 30)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
 
 # Target compatibility-policy-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
@@ -2426,6 +2517,7 @@ list(APPEND uevr_SOURCES
 	"src/utility/SceneStateValidation.hpp"
 	"src/utility/SupportDiagnostics.hpp"
 	"src/utility/SupportHealth.hpp"
+	"src/utility/TracyProfiling.hpp"
 	"src/utility/UObjectAllocatorDiscovery.hpp"
 	"src/utility/UObjectArrayBrowser.hpp"
 	"src/utility/UObjectCandidateSnapshot.hpp"

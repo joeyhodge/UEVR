@@ -40,6 +40,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
     enable_testing()
 endif()
 
+include(cmake/TracyProfiling.cmake)
 add_subdirectory(dependencies/submodules/UESDK)
 
 set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
@@ -49,6 +50,7 @@ add_subdirectory(dependencies/vendor/safetyhook)
 
 [conditions]
 compatibility-policy-tests = "UEVR_BUILD_COMPATIBILITY_TESTS"
+unprofiled-backend = "NOT UEVR_ENABLE_TRACY"
 
 [target.spdlog]
 type = "static"
@@ -92,10 +94,9 @@ tag = "2a706fd2ba355808cada31ac1eed8ce28caa6b37"
 
 [fetch-content.tracy]
 git = "https://github.com/wolfpld/tracy"
-tag = "897aec5b062664d2485f4f9a213715d2e527e0ca"
-cmake-before="""
-set(TRACY_STATIC ON CACHE BOOL "" FORCE)
-set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
+tag = "460c346d4ffae20469ce628e102ba13aace947e7"
+cmake-after="""
+uevr_configure_tracy_client()
 """
 
 [fetch-content.directxtk]
@@ -165,6 +166,7 @@ sources = ["examples/example_plugin/**.cpp", "examples/example_plugin/**.c"]
 headers = ["examples/example_plugin/**.hpp", "examples/example_plugin/**.h"]
 
 [target.sdk-test]
+condition = "unprofiled-backend"
 type = "shared"
 sources = ["side-projects/sdk-test/**.cpp", "side-projects/sdk-test/**.c"]
 headers = ["side-projects/sdk-test/**.hpp", "side-projects/sdk-test/**.h"]
@@ -174,6 +176,28 @@ link-libraries = [
     "kananlib",
     "uesdk"
 ]
+
+[target.tracy-profiling-fixture]
+condition = "compatibility-policy-tests"
+type = "shared"
+sources = ["tests/TracyProfilingFixture.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+compile-definitions = ["UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"]
+link-libraries = ["TracyClient"]
+
+[target.tracy-profiling-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/TracyProfilingTests.cpp"]
+compile-features = ["cxx_std_23"]
+compile-definitions = ["UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"]
+link-libraries = ["iphlpapi"]
+cmake-after = """
+add_dependencies(tracy-profiling-tests tracy-profiling-fixture)
+add_test(NAME tracy-profiling-tests COMMAND tracy-profiling-tests "$<TARGET_FILE:tracy-profiling-fixture>")
+set_tests_properties(tracy-profiling-tests PROPERTIES TIMEOUT 30)
+"""
 
 [target.compatibility-policy-tests]
 condition = "compatibility-policy-tests"

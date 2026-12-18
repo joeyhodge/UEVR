@@ -8,7 +8,17 @@
 
 #include "Framework.hpp"
 
+#ifdef TRACY_ENABLE
+#include <utility/TracyProfiling.hpp>
+#endif
+
 void startup_thread(HMODULE poc_module) {
+#ifdef TRACY_ENABLE
+    if (!utility::profiling::start_process_lifetime_profiler(poc_module)) {
+        OutputDebugStringA("UEVR Tracy diagnostic backend: cannot pin module; refusing injection.\n");
+        return;
+    }
+#endif
     g_framework = std::make_unique<Framework>(poc_module);
 }
 
