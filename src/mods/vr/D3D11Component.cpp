@@ -476,7 +476,8 @@ bool D3D11Component::TextureContext::clear_rtv(float* color) {
 bool D3D11Component::ue59_native_fix_mode_supported(VR* vr) {
     if (!sdk::ue59::reviewed_runtime() || vr == nullptr || !vr->is_native_stereo_fix_enabled()) { return false; }
     const auto runtime = vr->get_runtime();
-    return uevr::ue59_native::dx11::mode_supported(runtime != nullptr && runtime->is_openxr(),
+    return uevr::ue59_native::dx11::mode_supported(runtime != nullptr &&
+        (runtime->is_openxr() || (runtime->is_openvr() && runtime->ready() && vr->is_using_native_stereo())),
         !vr->is_using_2d_screen() && !vr->is_stereo_emulation_enabled() &&
         !vr->is_extreme_compatibility_mode_enabled() && !vr->is_splitscreen_compatibility_enabled() &&
         !vr->is_sceneview_compatibility_enabled());
@@ -487,6 +488,53 @@ std::shared_ptr<const uevr::ue59_native::dx11::Binding> D3D11Component::prepare_
     const D3D11_TEXTURE2D_DESC& packed_desc)
 {
     namespace dx11 = uevr::ue59_native::dx11;
+    if (vr->get_runtime()->is_openvr()) {
+        const auto previous = get_ue59_native_fix_binding();
+        const auto unavailable = [&]() -> std::shared_ptr<const dx11::Binding> {
+            if (previous) { m_ue59_native_fix_binding.store(nullptr, std::memory_order_release); }
+            return nullptr;
+        };
+        const auto* runtime = vr->get_runtime();
+        const auto rtm = vr->m_fake_stereo_hook->get_render_target_manager();
+        const auto capture = rtm->get_scene_capture_target_snapshot();
+        const auto viewport = rtm->get_view_family_render_target();
+        if (!runtime->ready() || !capture || !capture->native_resource || !capture->rhi_texture ||
+            !capture->generation || capture->generation != rtm->get_scene_capture_generation() ||
+            !viewport || !scene_rhi || scene_rhi != reinterpret_cast<uintptr_t>(rtm->get_render_target()) ||
+            !device || !packed || !m_left_eye_tex || !m_right_eye_tex) { return unavailable(); }
+        dx11::Binding::Identity identity{capture->generation, reinterpret_cast<uintptr_t>(viewport), scene_rhi,
+            reinterpret_cast<uintptr_t>(packed), reinterpret_cast<uintptr_t>(capture->native_resource.Get()),
+            reinterpret_cast<uintptr_t>(device), 0, runtime->diagnostic_id,
+            reinterpret_cast<uintptr_t>(m_left_eye_tex.Get()), reinterpret_cast<uintptr_t>(m_right_eye_tex.Get())};
+        if (previous && previous->identity == identity) { return previous; }
+        ComPtr<ID3D11Texture2D> right;
+        D3D11_TEXTURE2D_DESC capture_desc{}, left_desc{}, right_desc{};
+        if (FAILED(capture->native_resource.As(&right)) || !right) { return unavailable(); }
+        right->GetDesc(&capture_desc);
+        m_left_eye_tex->GetDesc(&left_desc);
+        m_right_eye_tex->GetDesc(&right_desc);
+        if (right.Get() == packed || m_left_eye_tex.Get() == m_right_eye_tex.Get() ||
+            m_left_eye_tex.Get() == packed || m_right_eye_tex.Get() == packed ||
+            m_left_eye_tex.Get() == right.Get() || m_right_eye_tex.Get() == right.Get() ||
+            !dx11::source_pair_matches(packed_desc, capture_desc, capture->width, capture->height) ||
+            !dx11::eye_destination_matches(packed_desc, left_desc) || !dx11::eye_destination_matches(packed_desc, right_desc) ||
+            packed_desc.Width != m_backbuffer_size[0] || packed_desc.Height != m_backbuffer_size[1] ||
+            !dx11::belongs_to_device(packed, device) || !dx11::belongs_to_device(right.Get(), device) ||
+            !dx11::belongs_to_device(m_left_eye_tex.Get(), device) || !dx11::belongs_to_device(m_right_eye_tex.Get(), device)) {
+            return unavailable();
+        }
+        if (capture != rtm->get_scene_capture_target_snapshot() ||
+            capture->generation != rtm->get_scene_capture_generation() || viewport != rtm->get_view_family_render_target() ||
+            scene_rhi != reinterpret_cast<uintptr_t>(rtm->get_render_target()) || vr->get_runtime() != runtime) {
+            return unavailable();
+        }
+        auto binding = std::make_shared<const dx11::Binding>(dx11::Binding{identity,
+            ComPtr<ID3D11Texture2D>{packed}, std::move(right), m_left_eye_tex, m_right_eye_tex});
+        m_ue59_native_fix_binding.store(binding, std::memory_order_release);
+        SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.9][NativeStereoFix][D3D11][OpenVR] Validated separate compositor eyes; generation={} eye={}x{}",
+            capture->generation, capture->width, capture->height);
+        return binding;
+    }
     constexpr auto index = (uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE;
     std::scoped_lock lock{m_openxr.mtx};
     const auto previous = get_ue59_native_fix_binding();
@@ -754,12 +802,15 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
     const bool ue59_dx11_packet = native_stereo_packet && native_stereo_packet->ue59_dx11_binding;
     const bool ue59_dx11_split = ue59_dx11_runtime && ffsr &&
         (ue59_dx11_packet || ffsr->ue59_dx11_split_pending(vr->m_render_frame_count));
+    bool ue59_openvr_pair_submitted = false;
     if (ue59_dx11_split && !ue59_dx11_mode) {
         // A mode toggle can overtake a split render. Wait for a normal packed
         // draw before handing the texture to the new presentation mode.
         if (runtime->is_openxr() && runtime->ready()) {
             vr->m_openxr->close_synced_frame_without_layers("UE5.9 DX11 Native Fix mode transition");
             vr->m_openxr->needs_pose_update = true;
+        } else if (runtime->is_openvr()) {
+            runtime->frame_synced = false;
         }
         vr->m_submitted = false;
         return vr::VRCompositorError_None;
@@ -1625,6 +1676,30 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             vr::EVRCompositorError e = vr::VRCompositorError_None;
+            bool ue59_openvr_pair = false;
+            if (ue59_dx11_split && !movie_accepted) {
+                const auto rtm = ffsr->get_render_target_manager();
+                const auto capture = rtm->get_scene_capture_target_snapshot();
+                ue59_openvr_pair = !is_afr && ue59_dx11_mode && ue59_dx11_packet && ue59_dx11_binding &&
+                    ue59_dx11_binding == native_stereo_packet->ue59_dx11_binding &&
+                    ue59_dx11_binding == get_ue59_native_fix_binding() &&
+                    ue59_dx11_binding->matches_runtime(true, runtime->diagnostic_id) &&
+                    capture && capture == native_stereo_packet->capture &&
+                    ue59_dx11_binding->matches_capture(rtm->get_scene_capture_generation(),
+                        reinterpret_cast<uintptr_t>(rtm->get_view_family_render_target()),
+                        reinterpret_cast<uintptr_t>(rtm->get_render_target()),
+                        reinterpret_cast<uintptr_t>(capture->native_resource.Get())) &&
+                    ue59_dx11_binding->packed.Get() == backbuffer.Get() &&
+                    uevr::ue59_native::dx11::copy_pair_to_eyes(context.Get(), *ue59_dx11_binding,
+                        m_left_eye_tex.Get(), m_right_eye_tex.Get());
+                if (!ue59_openvr_pair) {
+                    runtime->frame_synced = false;
+                    vr->m_submitted = false;
+                    SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.9][NativeStereoFix][D3D11][OpenVR] Withheld incomplete split eye pair");
+                    return vr::VRCompositorError_None;
+                }
+                record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::copy_recorded);
+            }
 
             if (!is_afr) {
                 D3D11_BOX src_box{};
@@ -1643,7 +1718,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 if (movie_accepted) {
                     constexpr float black[]{0, 0, 0, 1};
                     context->ClearRenderTargetView(m_left_eye_rtv.Get(), black);
-                } else {
+                } else if (!ue59_openvr_pair) {
                     context->CopySubresourceRegion(m_left_eye_tex.Get(), 0, 0, 0, 0, backbuffer.Get(), 0, &src_box);
                 }
 
@@ -1675,6 +1750,8 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             if (movie_accepted) {
                 constexpr float black[]{0, 0, 0, 1};
                 context->ClearRenderTargetView(m_right_eye_rtv.Get(), black);
+            } else if (ue59_openvr_pair) {
+                // The two validated eye copies were recorded before either Submit.
             } else if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
                 D3D11_BOX src_box{};
                 if (!vr->is_extreme_compatibility_mode_enabled()) {
@@ -1751,6 +1828,10 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             vr->m_submitted = true;
+            if (ue59_openvr_pair && get_ue59_native_fix_binding() == ue59_dx11_binding) {
+                ffsr->note_native_stereo_frame_packet_consumed(native_stereo_packet->serial, ue59_dx11_binding.get());
+                ue59_openvr_pair_submitted = true;
+            }
             openvr_movie_submitted = movie_accepted;
         }
 
@@ -1814,6 +1895,15 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const bool source_looks_mono =
                 !is_actually_afr && !native_fix && aspect_matches(full_aspect) && !aspect_matches(full_aspect * 0.5f);
             bool current_right_capture = false;
+            bool submitted_right = false;
+            if (requested == spectator::Eye::right && packed_native && native_fix &&
+                ue59_openvr_pair_submitted && m_right_eye_srv && m_right_eye_tex) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+                m_right_eye_srv->GetDesc(&srv_desc);
+                submitted_right = srv_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
+                current_right_capture = submitted_right;
+            }
             if (requested == spectator::Eye::right && packed_native && native_fix &&
                 scene_capture_packet_ready && native_stereo_packet != nullptr &&
                 m_scene_capture_tex_ref.has_texture() && m_scene_capture_tex_ref.has_srv() &&
@@ -1840,11 +1930,15 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
 
             const auto separate_right = source == spectator::Source::native_fix_right;
             const auto eye = spectator::source_rect(
-                separate_right ? m_scene_capture_width : game_desc.Width,
-                separate_right ? m_scene_capture_height : game_desc.Height, source);
+                separate_right ? (submitted_right ? vr->get_hmd_width() : m_scene_capture_width) : game_desc.Width,
+                separate_right ? (submitted_right ? vr->get_hmd_height() : m_scene_capture_height) : game_desc.Height, source);
             if (const auto cropped = eye ? spectator::center_crop(*eye, m_real_backbuffer_size[0], m_real_backbuffer_size[1]) : std::nullopt) {
                 const RECT source_rect{(LONG)cropped->left, (LONG)cropped->top, (LONG)cropped->right, (LONG)cropped->bottom};
-                m_backbuffer_batch->Draw(separate_right ? m_scene_capture_tex_ref : m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
+                if (separate_right && submitted_right) {
+                    m_backbuffer_batch->Draw(m_right_eye_srv.Get(), dest_rect, &source_rect, DirectX::Colors::White);
+                } else {
+                    m_backbuffer_batch->Draw(separate_right ? m_scene_capture_tex_ref : m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
+                }
                 if (separate_right) {
                     SPDLOG_INFO_ONCE("[D3D11][spectator] Mirroring the validated Native Fix right-eye capture");
                 }

@@ -37,6 +37,7 @@ public:
     void on_pre_imgui_frame() override;
     void on_post_compositor_submit();
     bool clear_swgr_openvr_slate();
+    bool clear_guarded_openvr_slate();
     bool present_openvr_movie(const vr::Texture_t& texture, uint32_t width, uint32_t height, bool dispatch, bool menu = false);
     bool clear_openvr_movie();
 
@@ -97,6 +98,7 @@ private:
     vr::VROverlayHandle_t m_slate_overlay_handle{};
     bool m_swgr_openvr_slate_mode{};
     bool m_swgr_openvr_slate_bound{};
+    bool m_guarded_openvr_slate_bound{};
     uint64_t m_swgr_openvr_slate_generation{};
     vr::VROverlayHandle_t m_openvr_movie_handle{};
     bool m_openvr_movie_bound{};

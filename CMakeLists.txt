@@ -1197,6 +1197,57 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target openvr-parity-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET openvr-parity-tests)
+	set(openvr-parity-tests_SOURCES "")
+
+	list(APPEND openvr-parity-tests_SOURCES
+		"tests/OpenVRParityTests.cpp"
+	)
+
+	list(APPEND openvr-parity-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${openvr-parity-tests_SOURCES})
+	add_executable(openvr-parity-tests)
+
+	if(openvr-parity-tests_SOURCES)
+		target_sources(openvr-parity-tests PRIVATE ${openvr-parity-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT openvr-parity-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${openvr-parity-tests_SOURCES})
+
+	target_compile_features(openvr-parity-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(openvr-parity-tests PRIVATE
+		"src/"
+		"dependencies/openvr/headers"
+	)
+
+	target_link_libraries(openvr-parity-tests PRIVATE
+		d3d11
+		d3d12
+		dxgi
+		DirectXTK12
+		nlohmann_json
+	)
+
+	add_test(NAME openvr-parity-tests COMMAND openvr-parity-tests)
+	set_tests_properties(openvr-parity-tests PROPERTIES TIMEOUT 60)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target stalker2-native-policy-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	set(CMKR_TARGET stalker2-native-policy-tests)
@@ -1802,6 +1853,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/pluginloader/FRHITexture2DFunctions.hpp"
 	"src/mods/pluginloader/FRenderTargetPoolHook.hpp"
 	"src/mods/pluginloader/FUObjectArrayFunctions.hpp"
+	"src/mods/pluginloader/ModCapabilities.hpp"
 	"src/mods/pluginloader/UScriptStructFunctions.hpp"
 	"src/mods/uobjecthook/SDKDumper.hpp"
 	"src/mods/vr/B1RendererEntry.hpp"
@@ -1815,6 +1867,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/ControllerTouchBindings.hpp"
 	"src/mods/vr/D3D11Component.hpp"
 	"src/mods/vr/D3D12Component.hpp"
+	"src/mods/vr/DesktopSpectator.hpp"
 	"src/mods/vr/DispatchMovie.hpp"
 	"src/mods/vr/DispatchMovieD3D11.hpp"
 	"src/mods/vr/DispatchMovieD3D12.hpp"
@@ -1826,6 +1879,8 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/DuneRendererAbi.hpp"
 	"src/mods/vr/DuneSmartGI.hpp"
 	"src/mods/vr/DuneSmartGIContract.hpp"
+	"src/mods/vr/DuneWorldOffMenu.hpp"
+	"src/mods/vr/DuneWorldOffMenuD3D12.hpp"
 	"src/mods/vr/FFakeStereoRenderingHook.hpp"
 	"src/mods/vr/FinchAimPose.hpp"
 	"src/mods/vr/FinchMenuView.hpp"
@@ -1838,6 +1893,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/GalacticRacerLetterboxingPolicy.hpp"
 	"src/mods/vr/GalacticRacerNativeFix.hpp"
 	"src/mods/vr/GalacticRacerNativeFixCode.hpp"
+	"src/mods/vr/GalacticRacerOpenVRUI.hpp"
 	"src/mods/vr/GalacticRacerOwnedTexture.hpp"
 	"src/mods/vr/GalacticRacerPanini.hpp"
 	"src/mods/vr/GalacticRacerPaniniPolicy.hpp"
@@ -1868,13 +1924,21 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/KtjLRendererEntry.hpp"
 	"src/mods/vr/KtjLShadowGather.hpp"
 	"src/mods/vr/KtjLShadowGatherHook.hpp"
+	"src/mods/vr/MibChaseHud.hpp"
 	"src/mods/vr/NativeFrameDiagnostics.hpp"
 	"src/mods/vr/NativeFrameDiagnosticsJson.hpp"
 	"src/mods/vr/NativeOpenXRArrayD3D12.hpp"
 	"src/mods/vr/NativeOpenXRArrayPolicy.hpp"
 	"src/mods/vr/NativeOpenXRAsyncWorker.hpp"
+	"src/mods/vr/NativeOpenXRSubmitGuard.hpp"
 	"src/mods/vr/NativeOpenXRWaitOnly.hpp"
+	"src/mods/vr/NativeStereoCopyExtent.hpp"
+	"src/mods/vr/OpenVRPoseIdentity.hpp"
+	"src/mods/vr/OpenVRResourcePolicy.hpp"
+	"src/mods/vr/OpenVRSlateConversionD3D12.hpp"
 	"src/mods/vr/OverlayComponent.hpp"
+	"src/mods/vr/ParadoxDriveRHI.hpp"
+	"src/mods/vr/ParadoxDriveRHIContracts.hpp"
 	"src/mods/vr/PhantomBladeZeroNative.hpp"
 	"src/mods/vr/PhantomBladeZeroUI.hpp"
 	"src/mods/vr/Pre57SlateCode.hpp"
@@ -1896,16 +1960,22 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/StupidNeverDiesUI.hpp"
 	"src/mods/vr/Subnautica2BetaRenderTarget.hpp"
 	"src/mods/vr/Subnautica2BetaSlate.hpp"
+	"src/mods/vr/TrollheimRenderTarget.hpp"
+	"src/mods/vr/UE426RendererExtent.hpp"
 	"src/mods/vr/UE521ViewExtension.hpp"
 	"src/mods/vr/UE521ViewExtensionCode.hpp"
 	"src/mods/vr/UE57SlateSymbols.hpp"
+	"src/mods/vr/UE584Development.hpp"
+	"src/mods/vr/UE584DevelopmentContracts.hpp"
 	"src/mods/vr/UE58NativeContracts.hpp"
 	"src/mods/vr/UE58NativeFix.hpp"
 	"src/mods/vr/UE58OwnedUITexture.hpp"
 	"src/mods/vr/UE58UIInitialization.hpp"
+	"src/mods/vr/UE59D3D12PresentState.hpp"
 	"src/mods/vr/UE59NativeContracts.hpp"
 	"src/mods/vr/UE59NativeD3D11.hpp"
 	"src/mods/vr/UE59NativeFix.hpp"
+	"src/mods/vr/UE59PlanarReflection.hpp"
 	"src/mods/vr/UE59Slate.hpp"
 	"src/mods/vr/UE59ViewExtension.hpp"
 	"src/mods/vr/d3d12/ComPtr.hpp"
@@ -1929,6 +1999,7 @@ list(APPEND uevr_SOURCES
 	"src/utility/BuildIdentity.hpp"
 	"src/utility/D3D12ResourceInterface.hpp"
 	"src/utility/DiagnosticChange.hpp"
+	"src/utility/DiagnosticSnapshot.hpp"
 	"src/utility/FrameworkInitialization.hpp"
 	"src/utility/GpuRetirement.hpp"
 	"src/utility/HiFiRushHookMemory.hpp"
@@ -1954,7 +2025,9 @@ list(APPEND uevr_SOURCES
 	"src/utility/UObjectCandidateSnapshot.hpp"
 	"src/utility/UObjectMetadataFilter.hpp"
 	"src/utility/UObjectScanBudget.hpp"
+	"src/utility/ValidationThreshold.hpp"
 	"src/utility/VirtualSlotValidation.hpp"
+	"src/utility/VtableExecutableValidation.hpp"
 	"src/uevr-imgui/imgui_impl_dx11.h"
 	"src/uevr-imgui/imgui_impl_dx12.h"
 	"src/uevr-imgui/imgui_impl_win32.h"

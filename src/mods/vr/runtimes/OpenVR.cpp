@@ -129,6 +129,9 @@ VRRuntime::Error OpenVR::update_poses(bool from_view_extensions, uint32_t frame_
 
     const auto& hmd_pose = this->render_poses[vr::k_unTrackedDeviceIndex_Hmd].mDeviceToAbsoluteTracking;
     this->pose_queue[frame_count % this->pose_queue.size()] = hmd_pose;
+    const auto& tracked = this->render_poses[vr::k_unTrackedDeviceIndex_Hmd];
+    pose_tags.publish(frame_count, tracked.bPoseIsValid && tracked.bDeviceIsConnected &&
+        this->got_first_valid_poses);
     
     if (should_enqueue) {
         enqueue_render_poses_unsafe(frame_count); // because we've already locked the mutexes.
@@ -139,7 +142,11 @@ VRRuntime::Error OpenVR::update_poses(bool from_view_extensions, uint32_t frame_
 }
 
 VRRuntime::Error OpenVR::update_render_target_size() {
-    this->hmd->GetRecommendedRenderTargetSize(&this->w, &this->h);
+    uint32_t width{}, height{};
+    this->hmd->GetRecommendedRenderTargetSize(&width, &height);
+    std::unique_lock lock{eyes_mtx};
+    this->w = width;
+    this->h = height;
 
     return VRRuntime::Error::SUCCESS;
 }
@@ -185,6 +192,8 @@ VRRuntime::Error OpenVR::consume_events(std::function<void(void*)> callback) {
             case vr::VREvent_StandingZeroPoseReset: {
                 spdlog::info("VR: VREvent_SeatedZeroPoseReset");
                 this->wants_reset_origin = true;
+                std::unique_lock lock{pose_mtx};
+                pose_tags.reset();
             } break;
 
             case vr::VREvent_DashboardActivated: {
@@ -358,5 +367,61 @@ vr::HmdMatrix34_t OpenVR::get_pose_for_submit() {
 
     return out;
 }
+
+std::optional<uevr::openvr_pose::Snapshot> OpenVR::exact_pose_unsafe(uint32_t frame) const {
+    if (!pose_tags.contains(frame)) { return {}; }
+    uevr::openvr_pose::Snapshot result{get_hmd_pose(frame), diagnostic_id, pose_tags.epoch, frame};
+    return result.valid() ? std::optional{result} : std::nullopt;
+}
+
+std::optional<uevr::openvr_pose::Snapshot> OpenVR::exact_pose(uint32_t frame) {
+    std::shared_lock lock{pose_mtx, std::try_to_lock};
+    return lock ? exact_pose_unsafe(frame) : std::nullopt;
+}
+
+static void read_stereo_optics(const OpenVR& runtime, uevr::openvr_pose::StereoSnapshot& result) {
+    result.width = runtime.get_width();
+    result.height = runtime.get_height();
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& b = runtime.view_bounds[i];
+        const auto& p = runtime.projections[i];
+        result.bounds[i] = {b[0], b[2], b[1], b[3]};
+        result.lens[i] = {p[0][0], p[1][1], p[2][0], p[2][1]};
+        if (p[2][3] != 1.0f) { result.lens[i][0] = 0; }
+    }
+}
+
+std::optional<uevr::openvr_pose::StereoSnapshot> OpenVR::stereo_snapshot_unsafe(uint32_t frame) const {
+    const auto pose = exact_pose_unsafe(frame);
+    std::shared_lock optics{eyes_mtx, std::try_to_lock};
+    if (!pose || !optics) { return {}; }
+    uevr::openvr_pose::StereoSnapshot result{};
+    result.pose = *pose;
+    read_stereo_optics(*this, result);
+    return result.valid() ? std::optional{result} : std::nullopt;
+}
+
+bool OpenVR::snapshot_current(const uevr::openvr_pose::StereoSnapshot& snapshot) const {
+    std::shared_lock pose{pose_mtx, std::try_to_lock};
+    std::shared_lock optics{eyes_mtx, std::defer_lock};
+    if (!pose || snapshot.pose.runtime != diagnostic_id || snapshot.pose.epoch != pose_tags.epoch ||
+        !ready() || !snapshot.valid() || !optics.try_lock()) { return false; }
+    uevr::openvr_pose::StereoSnapshot current{};
+    read_stereo_optics(*this, current);
+    return current.same_optics(snapshot);
+}
+
+bool OpenVR::enqueue_exact_render_poses(uint32_t frame, uint64_t epoch) {
+    std::unique_lock lock{pose_mtx, std::try_to_lock};
+    if (!lock || pose_tags.epoch != epoch || !exact_pose_unsafe(frame)) { return false; }
+    enqueue_render_poses_unsafe(frame);
+    return true;
+}
+
+void OpenVR::clone_render_pose_unsafe(uint32_t from, uint32_t to) {
+    pose_queue[to % pose_queue.size()] = pose_queue[from % pose_queue.size()];
+    pose_tags.clone(from, to);
+}
+
 }
 
