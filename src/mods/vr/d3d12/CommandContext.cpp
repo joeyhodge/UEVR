@@ -677,7 +677,7 @@ bool CommandContext::references_retired() {
         [&] { return this->fence->GetCompletedValue(); });
 }
 
-void CommandContext::execute() {
+void CommandContext::execute(ID3D12CommandQueue* verified_queue) {
     std::scoped_lock _{this->mtx};
 
     if (this->poisoned || !this->ready()) {
@@ -702,7 +702,7 @@ void CommandContext::execute() {
 
         this->close_failure_count = 0;
         
-        auto command_queue = g_framework->get_d3d12_hook()->get_command_queue();
+        auto command_queue = verified_queue ? verified_queue : g_framework->get_d3d12_hook()->get_command_queue();
         if (command_queue == nullptr) {
             this->poisoned = true;
             spdlog::error("[VR] Cannot execute command list without a command queue. ({})", utility::narrow(this->internal_name));

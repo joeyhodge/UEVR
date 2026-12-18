@@ -23,6 +23,7 @@ void OverlayComponent::on_reset() {
 }
 
 std::optional<std::string> OverlayComponent::on_initialize_openvr() {
+    m_guarded_openvr_slate_bound = false;
     m_overlay_data = {};
     m_openvr_movie_handle = vr::k_ulOverlayHandleInvalid;
     m_openvr_movie_bound = false;
@@ -430,6 +431,15 @@ bool OverlayComponent::clear_swgr_openvr_slate() {
     return true;
 }
 
+bool OverlayComponent::clear_guarded_openvr_slate() {
+    if (!m_guarded_openvr_slate_bound) { return true; }
+    auto* overlay = vr::VROverlay();
+    if (!overlay || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid ||
+        overlay->ClearOverlayTexture(m_slate_overlay_handle) != vr::VROverlayError_None) { return false; }
+    m_guarded_openvr_slate_bound = false;
+    return true;
+}
+
 bool OverlayComponent::clear_openvr_movie() {
     if (!m_openvr_movie_bound && !m_openvr_movie_visible) { return true; }
     auto* overlay = vr::VROverlay();
@@ -541,6 +551,10 @@ void OverlayComponent::update_slate_openvr() {
     }
 
     const auto is_d3d11 = g_framework->get_renderer_type() == Framework::RendererType::D3D11;
+    if (!is_d3d11 && !swgr_mode && vr->m_d3d12.openvr_ui_suppressed()) {
+        clear_guarded_openvr_slate();
+        return;
+    }
 
     // TODO: do the sizing / scaling calculations below need to take into account non-standard VRTextureBounds_t
     // when we force a symmetrical eye projection matrix?
@@ -612,7 +626,13 @@ void OverlayComponent::update_slate_openvr() {
 
     const auto is_d3d12 = g_framework->get_renderer_type() == Framework::RendererType::D3D12;
     const auto size = is_d3d12 ? g_framework->get_d3d12_rt_size() : g_framework->get_d3d11_rt_size();
-    const auto aspect = size.x / size.y;
+    auto aspect = size.x / size.y;
+    if (is_d3d12 && vr->m_d3d12.openvr_ui_uses_verified_extent()) {
+        if (const auto& texture = vr->m_d3d12.get_openvr_ui_tex().texture; texture) {
+            const auto desc = texture->GetDesc();
+            if (desc.Width && desc.Height) { aspect = static_cast<float>(desc.Width) / desc.Height; }
+        }
+    }
     const auto width_meters = m_slate_size->value() * aspect;
     vr::VROverlay()->SetOverlayWidthInMeters(m_slate_overlay_handle, width_meters);
 
@@ -628,14 +648,26 @@ void OverlayComponent::update_slate_openvr() {
             return;
         }
 
+        auto* queue = g_framework->get_d3d12_hook()->get_command_queue();
+        if (vr->m_d3d12.openvr_ui_uses_verified_extent() &&
+            (!queue || vr->m_d3d12.openvr_ui_verified_queue() != queue)) {
+            clear_guarded_openvr_slate();
+            return;
+        }
         vr::D3D12TextureData_t overlay_tex {
             vr->m_d3d12.get_openvr_ui_tex().texture.Get(),
-            g_framework->get_d3d12_hook()->get_command_queue(),
+            queue,
             0
         };
 
         vr::Texture_t ui_tex{(void*)&overlay_tex, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
+        m_guarded_openvr_slate_bound = true;
         const auto error = vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);
+        if (error != vr::VROverlayError_None && vr->m_d3d12.openvr_ui_uses_verified_extent()) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[OpenVR][SlateUI] Overlay rejected verified image: {}", static_cast<int>(error));
+            clear_guarded_openvr_slate();
+            return;
+        }
         if (error == vr::VROverlayError_None && sdk::galactic_racer::current_game()) {
             // Remember the legacy image so a transition into Native can hide it until the copy is ready.
             m_swgr_openvr_slate_bound = true;

@@ -426,6 +426,18 @@ add_test(NAME native-openxr-array-tests COMMAND native-openxr-array-tests "${CMA
 set_tests_properties(native-openxr-array-tests PROPERTIES TIMEOUT 30)
 """
 
+[target.openvr-parity-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/OpenVRParityTests.cpp"]
+include-directories = ["src/", "dependencies/openvr/headers"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d11", "d3d12", "dxgi", "DirectXTK12", "nlohmann_json"]
+cmake-after = """
+add_test(NAME openvr-parity-tests COMMAND openvr-parity-tests)
+set_tests_properties(openvr-parity-tests PROPERTIES TIMEOUT 60)
+"""
+
 [target.stalker2-native-policy-tests]
 condition = "compatibility-policy-tests"
 type = "executable"

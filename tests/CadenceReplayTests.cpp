@@ -308,6 +308,20 @@ int test_native_frame_adapters() {
                     code.substr(pos, 200).find("native_stereo_packet->serial, native_stereo_packet->ue59_dx11_binding.get()") != std::string::npos,
                     "DX11 split-pair consumption acknowledges the submitted packet and current binding after XR projection");
                 ++deferred_pair_copies;
+            } else if (std::string(backend) == "D3D11" &&
+                       before.find("if (ue59_openvr_pair && get_ue59_native_fix_binding() == ue59_dx11_binding)") != std::string::npos) {
+                expect(before.find("Stage::submit_result") != std::string::npos &&
+                    before.find("if (e != vr::VRCompositorError_None)") != std::string::npos &&
+                    code.substr(pos, 200).find("native_stereo_packet->serial, ue59_dx11_binding.get()") != std::string::npos,
+                    "DX11 OpenVR split consumption requires a successful right submit and current binding");
+                ++deferred_pair_copies;
+            } else if (std::string(backend) == "D3D12" &&
+                       before.find("if (verified_capture && left_submitted && native_stereo_hook)") != std::string::npos) {
+                expect(before.find("Stage::submit_result") != std::string::npos &&
+                    before.find("if (e != vr::VRCompositorError_None)") != std::string::npos &&
+                    code.substr(pos, 100).find("native_stereo_packet->serial") != std::string::npos,
+                    "verified OpenVR pair consumption requires both submits to succeed");
+                ++deferred_pair_copies;
             } else {
                 expect(before.find("record_native_frame_stage(*native_stereo_packet, native_frame_ticket") != std::string::npos &&
                     before.find("Stage::copy_recorded") != std::string::npos,
@@ -327,9 +341,13 @@ int test_native_frame_adapters() {
             }
         }
         expect(copies == (std::string(backend) == "D3D11" ? 2 : 3) &&
-            deferred_pair_copies == (std::string(backend) == "D3D11" ? 1 : 2) &&
+            deferred_pair_copies == (std::string(backend) == "D3D11" ? 2 : 3) &&
             submits == (std::string(backend) == "D3D11" ? 4 : 5),
             "expected backend copy/submit coverage (update fixture for new paths)");
+        const auto submit_adapter = code.find("const auto record_native_submit =");
+        expect(submit_adapter != std::string::npos &&
+            code.substr(submit_adapter, 700).find("record_native_frame_stage(*native_stereo_packet, native_frame_ticket") != std::string::npos,
+            "new OpenVR copy and submit events retain the selected packet and ticket");
         if (std::string(backend) == "D3D11") {
             const auto copy = code.find("bool D3D11Component::OpenXR::copy(");
             expect(copy != std::string::npos && code.substr(copy).find("pre_commands(ctx.textures[texture_index].texture);") != std::string::npos,
@@ -345,6 +363,18 @@ int test_native_frame_adapters() {
                     pair.find("Stage::copy_recorded") != std::string::npos &&
                     pair.find("if (released && recorded) { packed_stereo.color_swapchain = chain->second.handle; }") != std::string::npos,
                     "DX11 split-pair diagnostics retain the selection ticket and require both copies plus swapchain release");
+            }
+            const auto openvr_pair = code.find("if (ue59_dx11_split && !movie_accepted) {");
+            const auto left_submit = code.find("vr::VRCompositor()->Submit(vr::Eye_Left", openvr_pair);
+            if (openvr_pair != std::string::npos && left_submit != std::string::npos) {
+                const auto pair = code.substr(openvr_pair, left_submit - openvr_pair);
+                expect(pair.find("ue59_native::dx11::copy_pair_to_eyes(") != std::string::npos &&
+                    pair.find("record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::copy_recorded)") != std::string::npos &&
+                    pair.find("if (!ue59_openvr_pair) {") != std::string::npos &&
+                    pair.find("return vr::VRCompositorError_None;") != std::string::npos,
+                    "DX11 OpenVR validates both destinations and records copies before either eye submits");
+            } else {
+                expect(false, "DX11 OpenVR pair boundaries found");
             }
         } else {
             expect(code.find("native_stereo_packet,\n        native_frame_ticket,") != std::string::npos &&
@@ -366,6 +396,16 @@ int test_native_frame_adapters() {
                     pair.find("record_native_frame_stage(*source_packet, native_frame_ticket") != std::string::npos &&
                     pair.find("Stage::copy_recorded") != std::string::npos,
                     "fresh and cached pair copies correlate the retained packet and consumer ticket");
+            }
+            const auto openvr_pair = code.find("if (openvr_verified_scene && !black) {");
+            const auto left_submit = code.find("vr::VRCompositor()->Submit(vr::Eye_Left", openvr_pair);
+            if (openvr_pair != std::string::npos && left_submit != std::string::npos) {
+                const auto pair = code.substr(openvr_pair, left_submit - openvr_pair);
+                expect(pair.find("if (!m_openvr.copy_verified(device, command_queue, left, right)) { return openvr_withhold_scene(); }") != std::string::npos &&
+                    pair.find("record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::copy_recorded") != std::string::npos,
+                    "DX12 OpenVR validates the entire pair or withholds it before submitting either eye");
+            } else {
+                expect(false, "DX12 OpenVR pair boundaries found");
             }
         }
     }
@@ -423,15 +463,31 @@ int test_native_openxr_submit_guard() {
     };
     const auto dx12 = source("src/mods/vr/D3D12Component.cpp");
     const auto scope = dx12.find("const bool probe_native_fix_submit_guard");
-    const auto candidate = dx12.find("probe_native_fix_submit_guard ? &stale_native_capture : nullptr", scope);
-    expect(scope != std::string::npos && candidate != std::string::npos, "only the opted-in D3D12 selector probes stale capture");
-    if (scope != std::string::npos && candidate != std::string::npos) {
-        const auto eligibility = dx12.substr(scope, candidate - scope);
+    const auto openvr_scope = dx12.find("const bool openvr_native_submit_guard", scope);
+    const auto candidate = dx12.find("(probe_native_fix_submit_guard || openvr_native_submit_guard) ? &stale_native_capture : nullptr", openvr_scope);
+    expect(scope != std::string::npos && openvr_scope != std::string::npos && candidate != std::string::npos,
+        "only explicitly scoped runtime policies probe stale capture");
+    if (scope != std::string::npos && openvr_scope != std::string::npos && candidate != std::string::npos) {
+        const auto eligibility = dx12.substr(scope, openvr_scope - scope);
         for (const auto flag : {"openxr_runtime != nullptr", "guard_native_fix_stereo_submit.load", "vr->is_using_native_stereo()",
             "!vr->is_using_mono()", "!vr->is_dibr_rendering_method_selected()", "!stalker_requested",
             "!vr->m_native_stereo_fix_texture_array_submit->value()", "!vr->m_native_openxr_wait_only->value()"}) {
             expect(eligibility.find(flag) != std::string::npos, "guard eligibility does not include other rendering and pacing modes");
         }
+        const auto openvr_eligibility = dx12.substr(openvr_scope, candidate - openvr_scope);
+        for (const auto flag : {"runtime->is_openvr()", "vr->is_native_stereo_fix_enabled()", "vr->is_using_native_stereo()",
+            "!is_actually_afr", "!vr->is_using_2d_screen()", "!stalker_openvr_requested",
+            "sdk::ue59::reviewed_runtime()", "is_dune_awakening_current_game()", "is_pbz_ue574_dx12_current_game()",
+            "is_paradox_drive_ue58_dx12_current_game()"}) {
+            expect(openvr_eligibility.find(flag) != std::string::npos, "OpenVR stale-capture handling stays in its reviewed Native Fix scope");
+        }
+        const auto openvr_withhold = dx12.find("if (openvr_native_submit_guard && !native_stereo_packet", candidate);
+        const auto mark_openvr_serial = dx12.find("m_last_openvr_native_fix_guarded_serial = stale_native_capture.serial;", openvr_withhold);
+        const auto copy_openvr_pair = dx12.find("m_openvr.copy_verified(device, command_queue, left, right)", mark_openvr_serial);
+        expect(openvr_withhold != std::string::npos && mark_openvr_serial != std::string::npos &&
+            copy_openvr_pair != std::string::npos &&
+            dx12.find("return openvr_withhold_scene();", mark_openvr_serial) < copy_openvr_pair,
+            "OpenVR withholding precedes recording the pair and uses a separate guarded serial");
     }
     const auto guard_start = dx12.find("omit_native_fix_scene = stale_native_capture.may_withhold(");
     const auto guard_end = dx12.find("!omit_native_fix_scene && scene_depth_tex", guard_start);
