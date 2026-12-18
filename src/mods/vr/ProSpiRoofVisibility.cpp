@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include <tracy/Tracy.hpp>
 #include "ProSpiRoofVisibility.hpp"
 #include "ProSpiRoofVisibilityPolicy.hpp"
 #include "ProSpiRoofVisibilityCode.hpp"
@@ -720,6 +721,7 @@ void VisibilityGuard::update(sdk::UObjectBase* viewport, bool enabled) noexcept 
     if (!enabled && !m_impl) { return; }
     if (!sdk::UObjectBase::has_validated_header_layout()) { m_status.store(Status::waiting); return; }
     try {
+        ZoneScopedN("ProSpi/Stadium visibility");
         if (!m_impl) { m_impl = std::make_shared<Impl>(); }
         const auto previous = status();
         m_impl->update(viewport, enabled);

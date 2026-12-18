@@ -6855,6 +6855,7 @@ void VR::clear_prospi_balanced_player_visibility_cache() {
 }
 
 void VR::update_prospi_player_visibility_guard(sdk::UGameEngine* engine) {
+    ZoneScopedN("ProSpi/Player preservation");
     auto mode = ProSpiPlayerVisibilityMode::OFF;
     if (is_prospi_executable() && get_runtime()->loaded && is_hmd_active() && !m_disable_vr && !is_using_2d_screen()) {
         // Preserve the existing config key and behavior as the explicit heavy
@@ -9522,6 +9523,7 @@ void VR::update_prospi_camera_trace_control() {
 }
 
 void VR::update_game_fov() {
+    ZoneScopedN("ProSpi/Update game FOV and cut framing");
     uint64_t prospi_cut_epoch{};
     if (m_match_game_fov_prospi_native_focus_guard->value() &&
         m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3 && is_prospi_executable()) {
@@ -13272,6 +13274,7 @@ bool VR::uses_prospi_camera_cut_guard() const {
 }
 
 VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame) const {
+    ZoneScopedN("ProSpi/Resolve eye camera offsets");
     const CameraViewOffsets legacy{get_camera_forward_offset(), get_camera_right_offset(), get_camera_up_offset()};
     if (!uses_prospi_camera_cut_guard()) {
         m_prospi_current_view_status.store(0, std::memory_order_relaxed);
@@ -13701,6 +13704,7 @@ const char* VR::mono_unavailable_reason() const {
 }
 
 bool VR::service_mono_transition_present() {
+    ZoneScopedN("Mono/Present transition");
     auto& selection = m_rendering_method->selection();
     if (!m_rendering_method->is_available(selection.active()) && !selection.pending()) {
         set_mono_status("Unsupported rendering method ID; preserved in profile, select a supported method");
@@ -13735,6 +13739,7 @@ bool VR::service_mono_transition_present() {
 }
 
 void VR::service_mono_transition_game_thread() {
+    ZoneScopedN("Mono/Game-thread transition");
     auto& selection = m_rendering_method->selection();
     if (!selection.pending()) { return; }
     if (selection.requested() == RenderingMethod::MONO && mono_unavailable_reason() != nullptr) { return; }
@@ -15389,6 +15394,7 @@ void VR::on_present() {
 
 void VR::on_post_present() {
     utility::pacing::ScopedEvent pacing_post_present{utility::pacing::Stage::post_present};
+    FrameMark;
     FrameMarkNamed("Present");
     ZoneScopedN(__FUNCTION__);
 
