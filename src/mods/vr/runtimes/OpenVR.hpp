@@ -4,6 +4,7 @@
 #include <openvr.h>
 
 #include "VRRuntime.hpp"
+#include "../OpenVRPoseIdentity.hpp"
 
 namespace runtimes {
 struct OpenVR final : public VRRuntime {
@@ -53,9 +54,16 @@ struct OpenVR final : public VRRuntime {
     }
 
     vr::HmdMatrix34_t get_pose_for_submit();
+    std::optional<uevr::openvr_pose::Snapshot> exact_pose(uint32_t frame);
+    std::optional<uevr::openvr_pose::Snapshot> exact_pose_unsafe(uint32_t frame) const;
+    std::optional<uevr::openvr_pose::StereoSnapshot> stereo_snapshot_unsafe(uint32_t frame) const;
+    bool snapshot_current(const uevr::openvr_pose::StereoSnapshot& snapshot) const;
+    bool enqueue_exact_render_poses(uint32_t frame, uint64_t epoch);
+    void clone_render_pose_unsafe(uint32_t from, uint32_t to);
 
     void on_device_reset() override {
         std::unique_lock _{ this->pose_mtx };
+        pose_tags.reset();
     }
 
     bool is_depth_allowed() const override {
@@ -79,6 +87,7 @@ struct OpenVR final : public VRRuntime {
     std::chrono::system_clock::time_point last_hmd_active_time{};
 
     std::array<vr::HmdMatrix34_t, 6> pose_queue{};
+    uevr::openvr_pose::Tags<6> pose_tags{};
 
     vr::VRActionHandle_t pose_action{vr::k_ulInvalidActionHandle};
     vr::VRActionHandle_t grip_pose_action{vr::k_ulInvalidActionHandle};

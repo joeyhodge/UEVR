@@ -24,6 +24,7 @@
 #include "DispatchMovieOpenXR.hpp"
 #include "DesktopSpectator.hpp"
 #include "Stalker2NativeD3D12.hpp"
+#include "OpenVRPoseIdentity.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "GalacticRacerOpenVRUI.hpp"
 #include "DuneWorldOffMenu.hpp"
@@ -58,6 +59,9 @@ public:
     auto& openxr() { return m_openxr; }
     const auto& openxr() const { return m_openxr; }
     auto& get_openvr_ui_tex() { return m_openvr.ui_tex; }
+    bool openvr_ui_suppressed() const { return m_openvr_ui_suppressed.load(std::memory_order_acquire); }
+    bool openvr_ui_uses_verified_extent() const { return m_openvr_ui_verified_extent.load(std::memory_order_acquire); }
+    ID3D12CommandQueue* openvr_ui_verified_queue() const { return m_openvr_slate_queue.Get(); }
 
     struct SwgrOpenVRSlateView {
         ID3D12Resource* texture{};
@@ -139,6 +143,10 @@ private:
         DXGI_FORMAT view_format);
     void mark_ue58_converted_ui_slot_consumed(uint32_t slot_index);
     void wait_for_ue58_slate_ui_consumers();
+    bool record_openvr_slate_conversion(ID3D12Device* device, ID3D12Resource* source,
+        d3d12::CommandContext& commands, float invert_alpha);
+    bool openvr_slate_consumers_retired();
+    bool retire_openvr_guarded_slate(VR* vr);
     void clear_backbuffer();
     bool ensure_2d_screen_textures(ID3D12Device* device, const D3D12_RESOURCE_DESC& base_desc);
     bool ensure_halo_electra_quad_source_texture(ID3D12Device* device, uint64_t width, uint32_t height);
@@ -163,7 +171,7 @@ private:
     bool ensure_dune_hmd_mono_scene_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& source_desc);
     d3d12::TextureContext* render_dune_hmd_mono_scene_texture(
         ID3D12Device* device,
-        D3D12_RESOURCE_STATES source_state);
+        D3D12_RESOURCE_STATES source_state, bool packed_source = false);
 
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
@@ -220,6 +228,14 @@ private:
     uevr::stalker2_native::PairCache m_stalker2_pair_cache{};
     bool m_stalker2_pair_was_enabled{};
     uint64_t m_stalker2_established_epoch{};
+    struct StalkerOpenVRPair {
+        uevr::stalker2_native::PairValidity validity{};
+        uevr::openvr_pose::StereoSnapshot optics{};
+        std::shared_ptr<const void> packet;
+        size_t slot{};
+    } m_stalker2_openvr_pair{};
+    bool m_stalker2_openvr_was_enabled{};
+    uint64_t m_stalker2_openvr_established_epoch{};
 
     d3d12::TextureContext m_game_ui_tex{};
     static constexpr uint32_t UE58_CONVERTED_UI_SLOT_COUNT = 3;
@@ -250,6 +266,7 @@ private:
     d3d12::TextureContext m_scene_capture_tex{};
     uint64_t m_scene_capture_generation{};
     uint64_t m_last_native_fix_guarded_serial{};
+    uint64_t m_last_openvr_native_fix_guarded_serial{};
     uint32_t m_scene_capture_width{};
     uint32_t m_scene_capture_height{};
     d3d12::TextureContext m_shf_mono_scene_tex{};
@@ -268,6 +285,8 @@ private:
     uint64_t m_dune_hmd_mono_scene_width{};
     uint32_t m_dune_hmd_mono_scene_height{};
     DXGI_FORMAT m_dune_hmd_mono_scene_format{DXGI_FORMAT_UNKNOWN};
+    ComPtr<ID3D12Resource> m_openvr_dune_expand_source;
+    ComPtr<ID3D12DescriptorHeap> m_openvr_dune_expand_srv;
     std::array<d3d12::TextureContext, 2> m_2d_screen_tex{};
     std::vector<std::unique_ptr<d3d12::TextureContext>> m_backbuffer_textures{};
     bool m_skip_spectator_view_for_volatile_external_rt{};
@@ -281,6 +300,15 @@ private:
 
     ID3D12Resource* m_last_checked_native{nullptr};
     std::atomic_uint64_t m_stupid_never_dies_openvr_ui_resize_pending{};
+    // Converted Slate and its SRV are consumed only by the OpenVR UI command list.
+    d3d12::TextureContext m_openvr_slate_source{};
+    d3d12::TextureContext m_openvr_converted_ui{};
+    bool m_openvr_guarded_slate_used{};
+    ComPtr<ID3D12CommandQueue> m_openvr_slate_queue;
+    ComPtr<ID3D12Fence> m_openvr_slate_retire_fence;
+    std::atomic_bool m_openvr_ui_suppressed{};
+    std::atomic_bool m_openvr_ui_verified_extent{};
+    std::atomic_uint64_t m_openvr_ui_resize_pending{};
 
     bool prepare_swgr_openvr_slate(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue,
         uevr::swgr::openvr_ui::Extent size);
@@ -316,6 +344,25 @@ private:
     // Mimicking what OpenXR does.
     struct OpenVR {
         OpenVR(D3D12Component* p) : parent{p} {}
+
+        struct EyeInput {
+            ID3D12Resource* source{};
+            D3D12_RESOURCE_STATES state{};
+            bool packed{};
+            bool second_half{};
+        };
+        bool copy_verified(ID3D12Device* device, ID3D12CommandQueue* queue,
+            const EyeInput& left, const EyeInput& right);
+        bool bind_verified_queue(ID3D12Device* device, ID3D12CommandQueue* queue);
+        bool retire_verified_copies();
+        void reset_verified_copies();
+        struct ReadLease {
+            ComPtr<ID3D12Resource> first;
+            ComPtr<ID3D12Resource> second;
+        };
+        std::array<ReadLease, 3> verified_left_reads{}, verified_right_reads{};
+        ComPtr<ID3D12CommandQueue> verified_queue;
+        ComPtr<ID3D12Fence> verified_retire_fence;
         
         d3d12::TextureContext& get_left() {
             auto& ctx = this->left_eye_tex[this->texture_counter % left_eye_tex.size()];

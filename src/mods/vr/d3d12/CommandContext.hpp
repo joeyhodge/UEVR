@@ -48,7 +48,8 @@ struct CommandContext {
     void clear_rtv(ID3D12Resource* dst, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const float* color, 
         D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     void clear_rtv(TextureContext& tex, const float* color, D3D12_RESOURCE_STATES dst_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    void execute();
+    // Verified adapters can submit to the same retained queue they validated.
+    void execute(ID3D12CommandQueue* verified_queue = nullptr);
 
     bool ready() const {
         return !this->poisoned && this->cmd_list != nullptr && this->cmd_allocator != nullptr && this->fence != nullptr;
