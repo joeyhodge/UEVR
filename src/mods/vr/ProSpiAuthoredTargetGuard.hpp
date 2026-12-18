@@ -219,6 +219,36 @@ inline StereoWindow common_openxr_window(const std::array<std::array<float, 4>, 
     return out;
 }
 
+struct OpenVREyeWindow {
+    std::array<float, 4> raw;    // left, right, top, bottom (Y down)
+    std::array<float, 4> bounds; // uMin, uMax, vMin, vMax
+    float m00{}, m11{}, m20{}, m21{};
+};
+
+inline StereoWindow common_openvr_window(const std::array<OpenVREyeWindow, 2>& eyes,
+    float rotation_slack = 0) noexcept {
+    std::array<std::array<float, 4>, 2> windows{};
+    for (size_t i = 0; i < eyes.size(); ++i) {
+        const auto& eye = eyes[i];
+        const auto [left, right, top, bottom] = eye.raw;
+        const auto [umin, umax, vmin, vmax] = eye.bounds;
+        if (!(-left >= 0.2f && -left <= 5 && right >= 0.2f && right <= 5 &&
+            -top >= 0.2f && -top <= 5 && bottom >= 0.2f && bottom <= 5) ||
+            !(umin >= 0 && umax <= 1 && umin < umax && vmin >= 0 && vmax <= 1 && vmin < vmax) ||
+            !std::isfinite(eye.m00) || !std::isfinite(eye.m11) || eye.m00 <= 0 || eye.m11 <= 0 ||
+            !std::isfinite(eye.m20) || !std::isfinite(eye.m21)) { return {}; }
+        // SteamVR consumes a cropped rendered projection, not the entire
+        // overscan image. Require a window visible in both that image and the lens.
+        const auto xmin = ((2 * umin - 1) - eye.m20) / eye.m00;
+        const auto xmax = ((2 * umax - 1) - eye.m20) / eye.m00;
+        const auto ymin = ((1 - 2 * vmax) - eye.m21) / eye.m11;
+        const auto ymax = ((1 - 2 * vmin) - eye.m21) / eye.m11;
+        windows[i] = {(std::max)(left, xmin), (std::min)(right, xmax),
+            (std::min)({-top, bottom, ymax}), (std::max)({top, -bottom, ymin})};
+    }
+    return common_openxr_window(windows, rotation_slack);
+}
+
 // Called only after crossing_candidate validates the request geometry.
 inline std::optional<AuthoredProjection> project_authored_target(const Request& r,
     const trace::NativeSource& source, AuthoredScope scope, StereoWindow stereo = {}) noexcept {

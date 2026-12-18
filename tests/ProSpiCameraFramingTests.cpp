@@ -870,6 +870,18 @@ void automatic_window_repairs(const Json& fixture) {
     auto invalid_eyes = eyes;
     invalid_eyes[1][3] = -invalid_eyes[1][3];
     require(!fg::common_openxr_window(invalid_eyes).valid(), "Nonperspective or invalid optics must not authorize a pullback");
+    fg::OpenVREyeWindow eye{{-1, 1, -1, 1}, {0, 1, 0, 1}, 1, 1, 0, 0};
+    const auto full = fg::common_openvr_window({eye, eye});
+    require(full.valid() && full.half_width == 1 && full.half_height == 1, "OpenVR raw Y-down lens normalized");
+    auto cropped = eye;
+    cropped.bounds = {.2f, .8f, .1f, .9f};
+    const auto common = fg::common_openvr_window({eye, cropped});
+    require(common.valid() && std::abs(common.half_width - .6f) < .001f &&
+        std::abs(common.half_height - .8f) < .001f, "OpenVR framing stays within both submitted texture bounds");
+    cropped.bounds = {.6f, 1, 0, 1};
+    require(!fg::common_openvr_window({eye, cropped}).valid(), "Unproven center overlap cannot move a game camera");
+    require(fg::common_openvr_window({eye, eye}, .01f).half_width < full.half_width,
+        "Canted OpenVR eye rotation narrows the conservative common window");
 
     size_t crossed{}, below{}, controls{};
     for (const auto& row : fixture.at("samples")) {

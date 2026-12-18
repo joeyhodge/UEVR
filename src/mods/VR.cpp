@@ -9525,7 +9525,8 @@ void VR::update_prospi_camera_trace_control() {
 
 static bool supports_prospi_automatic_window(const VR& vr) {
     const auto runtime = vr.get_runtime();
-    return g_framework && g_framework->is_dx12() && runtime && runtime->is_openxr() &&
+    return g_framework && g_framework->is_dx12() && runtime &&
+        (runtime->is_openxr() || (runtime->is_openvr() && runtime->ready())) &&
         vr.is_using_native_stereo() && vr.is_hmd_active() && !vr.is_mono_transition_pending() &&
         !vr.is_using_2d_screen() && !vr.is_stereo_emulation_enabled() &&
         !vr.is_splitscreen_compatibility_enabled() && !vr.is_sceneview_compatibility_enabled();
@@ -13438,6 +13439,45 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                                 {left.x, left.y, left.z, left.w}, {right.x, right.y, right.z, right.w}}}, slack);
                         }
                     }
+                } else if (runtime && runtime->is_openvr()) {
+                    std::shared_lock pose{runtime->pose_mtx, std::try_to_lock};
+                    std::shared_lock eyes{runtime->eyes_mtx, std::defer_lock};
+                    if (pose && eyes.try_lock()) {
+                        std::array<uevr::prospi::focus_guard::OpenVREyeWindow, 2> windows{};
+                        float margin{}, slack{};
+                        bool valid = true;
+                        for (size_t i = 0; i < windows.size(); ++i) {
+                            const auto& eye = runtime->eyes[i];
+                            vr::HmdMatrix34_t transform{};
+                            for (size_t row = 0; row < 3; ++row) {
+                                for (size_t column = 0; column < 4; ++column) {
+                                    transform.m[row][column] = eye[column][row];
+                                }
+                            }
+                            const auto& projection = runtime->projections[i];
+                            const auto offset = glm::length(glm::vec3{eye[3]});
+                            if (!uevr::openvr_pose::valid_matrix(transform) || !std::isfinite(offset) ||
+                                offset > 1.0f || projection[2][3] != 1.0f) {
+                                valid = false; break;
+                            }
+                            const auto& raw = runtime->raw_projections[i];
+                            auto& window = windows[i];
+                            window.raw = {raw.x, raw.y, raw.z, raw.w};
+                            std::copy_n(runtime->view_bounds[i], 4, window.bounds.begin());
+                            window.m00 = projection[0][0]; window.m11 = projection[1][1];
+                            window.m20 = projection[2][0]; window.m21 = projection[2][1];
+                            margin = (std::max)(margin, offset);
+                            const auto trace = eye[0][0] + eye[1][1] + eye[2][2];
+                            slack = (std::max)(slack, std::sqrt((std::max)(0.0f, 3.0f - trace)) + 0.0005f);
+                        }
+                        if (valid) {
+                            const auto scale = get_world_to_meters();
+                            stereo = uevr::prospi::focus_guard::common_openvr_window(windows, slack);
+                            if (stereo.valid() && std::isfinite(scale) && scale > 0.0f) {
+                                unscaled_margin = margin * scale;
+                            } else { stereo = {}; }
+                        }
+                    }
                 }
             }
             auto legacy_margin = cache_margin;
@@ -13536,7 +13576,7 @@ void VR::observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uin
         .offset_status = (int32_t)offsets.status, .automatic = snapshot.automatic, .matched = matches(source),
     };
     // Raw runtime optics are diagnostic; they do not prove either rendered view.
-    if (const auto runtime = get_runtime(); runtime && runtime->is_openxr()) {
+    if (const auto runtime = get_runtime(); runtime && (runtime->is_openxr() || runtime->is_openvr())) {
         std::shared_lock pose{runtime->pose_mtx, std::try_to_lock};
         if (pose) {
             std::shared_lock eyes{runtime->eyes_mtx, std::try_to_lock};
@@ -13544,7 +13584,9 @@ void VR::observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uin
                 sample.optics = true;
                 for (size_t i = 0; i < sample.xr_tangents.size(); ++i) {
                     const auto& t = runtime->raw_projections[i];
-                    sample.xr_tangents[i] = {t.x, t.y, t.z, t.w};
+                    sample.xr_tangents[i] = runtime->is_openvr()
+                        ? std::array<float, 4>{t.x, t.y, -t.z, -t.w}
+                        : std::array<float, 4>{t.x, t.y, t.z, t.w};
                     sample.optics &= std::all_of(sample.xr_tangents[i].begin(), sample.xr_tangents[i].end(),
                         [](float v) { return std::isfinite(v) && std::abs(v) <= 20.0f; }) && t.x != t.y && t.z != t.w;
                 }
