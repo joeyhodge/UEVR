@@ -502,7 +502,10 @@ int test_native_openxr_submit_guard() {
     const auto end_frame = xr.find("XrResult OpenXR::end_frame(");
     const auto generate_projection = xr.find("if (!omit_native_fix_scene && packed_scene_matches()", end_frame);
     const auto keep_ui = xr.find("layers.assign(quad_layers.begin(), quad_layers.end());", generate_projection);
-    const auto xr_end_frame = xr.find("xrEndFrame(this->session, &frame_end_info);", keep_ui);
+    // The profiling build wraps this exact call in a scoped CPU timing zone.
+    const auto xr_end_frame = std::min(
+        xr.find("xrEndFrame(this->session, &frame_end_info);", keep_ui),
+        xr.find("UEVR_TRACY_CALL(\"OpenXR/xrEndFrame\", xrEndFrame(this->session, &frame_end_info));", keep_ui));
     expect(end_frame < generate_projection && generate_projection < keep_ui && keep_ui < xr_end_frame &&
         xr_end_frame != std::string::npos && xr.find("clear_frame_synced(\"end_frame_complete\");", xr_end_frame) != std::string::npos,
         "guard passes independent UI to the normal XR frame end, not a skipped frame or an empty-frame override");

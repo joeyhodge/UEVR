@@ -7802,6 +7802,7 @@ bool ue58_dx12_has_proven_native_accessor(uintptr_t rhi) {
 std::optional<Microsoft::WRL::ComPtr<ID3D12Resource>> ue58_dx12_validate_native_texture(
     FRHITexture2D* texture, FRHITexture2D* scene, uint32_t width, uint32_t height)
 try {
+    ZoneScopedN("Slate/Validate DX12 texture");
     namespace layout = uevr::ue58_owned_ui;
     const auto rhi = reinterpret_cast<uintptr_t>(texture);
     const auto scene_rhi = reinterpret_cast<uintptr_t>(scene);
@@ -15364,7 +15365,7 @@ void FFakeStereoRenderingHook::attempt_hook_game_engine_tick(uintptr_t return_ad
 
 void* FFakeStereoRenderingHook::engine_tick_hook(sdk::UGameEngine* engine, float delta, bool idle) {
     ZoneScopedN("UGameEngine::Tick Hook");
-    FrameMarkStart("UGameEngine::Tick");
+    FrameMarkNamed("UGameEngine::Tick");
 
     sdk::UEngine::set_runtime_engine(engine);
 
@@ -15374,7 +15375,6 @@ void* FFakeStereoRenderingHook::engine_tick_hook(sdk::UGameEngine* engine, float
 
     utility::ScopeGuard _{[]() {
         g_hook->m_in_engine_tick = false;
-        FrameMarkEnd("UGameEngine::Tick");
     }};
     
     static bool once = true;
@@ -23885,6 +23885,7 @@ bool FFakeStereoRenderingHook::is_in_viewport_client_draw() const {
 }
 
 bool FFakeStereoRenderingHook::bind_ghosting_fix_owner(GhostingFixPair& pair, const char* log_label) {
+    ZoneScopedN("Ghost Fix/Resolve owner");
     GhostingFixOwnerCandidate candidate{};
     GhostingOwnerResolveDiagnostic object_array_diagnostic{};
     GhostingOwnerResolveDiagnostic object_hook_diagnostic{};
@@ -24095,6 +24096,7 @@ bool FFakeStereoRenderingHook::validate_ghosting_fix_owner(
     const GhostingFixPair& pair,
     const char** failure_stage)
 {
+    ZoneScopedN("Ghost Fix/Validate owner");
     if (failure_stage != nullptr) {
         *failure_stage = nullptr;
     }
@@ -24307,6 +24309,7 @@ bool FFakeStereoRenderingHook::refresh_ghosting_fix_owner(GhostingFixPair& pair,
 
 // FSceneView constructor hook
 sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView* view, sdk::FSceneViewInitOptions* init_options, void* a3, void* a4) {
+    ZoneScopedN("Scene view/Constructor hook");
     SPDLOG_INFO_ONCE("Called FSceneView constructor for the first time");
 
     auto& vr = VR::get();
@@ -27570,6 +27573,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     };
 
     if (use_ue58_linked_singleton_transaction) {
+        ZoneScopedN("Native Fix/Linked singleton transaction");
         const auto fail_closed = [&](const char* reason) {
             g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed, reason);
             SPDLOG_WARNING_EVERY_N_SEC(
@@ -27764,6 +27768,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     }
 
     if (ue58_native_linked_runtime()) {
+        ZoneScopedN("Native Fix/UE5.8+ linked transaction");
         namespace n = uevr::ue58_native;
         const auto fail_closed = [&](const char* reason) {
             views.data[0] = original_first;
@@ -28009,6 +28014,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         (is_ue_5_7_or_newer() && !is_ue_5_8_or_newer()) || goweday_linked || subnautica2_shipping_linked;
 
     if (use_ue57_linked_family_transaction) {
+        ZoneScopedN("Native Fix/UE5.7 linked transaction");
         const bool swgr_linked = swgr_ue574_dx12_runtime();
         const bool pbz_linked = pbz_ue574_dx12_runtime();
         uevr::swgr_native::RectOverride swgr_right_rects{};
@@ -29174,6 +29180,7 @@ void FFakeStereoRenderingHook::invalidate_native_stereo_frame_packet(
 void FFakeStereoRenderingHook::publish_native_stereo_frame_packet(
     std::shared_ptr<const NativeStereoFramePacket> packet)
 {
+    ZoneScopedN("Native Fix/Publish eye packet");
     if (packet == nullptr || packet->capture == nullptr) {
         invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed, "invalid producer packet");
         return;
@@ -29216,6 +29223,7 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
     uevr::native_frame::Backend backend, uevr::native_frame::Ticket* diagnostic_ticket,
     uevr::openxr_submit_guard::StaleCapture* stale_capture_for_submit_guard) const
 {
+    ZoneScopedN("Native Fix/Validate submit packet");
     namespace frame_diag = uevr::native_frame;
     if (stale_capture_for_submit_guard != nullptr) { *stale_capture_for_submit_guard = {}; }
     const auto token = m_native_frame_diagnostics.control();
@@ -38751,6 +38759,7 @@ void FFakeStereoRenderingHook::nascar25_render_texture(FFakeStereoRendering* ste
 void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, void* a2, void* a3,
                                                                 void* a4, void* params, void* unk1, void* unk2)
 {
+    ZoneScopedN("Slate/Draw window render thread");
 #ifdef FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
     SPDLOG_INFO("SlateRHIRenderer::DrawWindow_RenderThread called!");
 #else
@@ -42109,6 +42118,7 @@ bool VRRenderTargetManager_Base::publish_scene_capture_target_snapshot(
     const uevr::hellraiser_capture::Resource* womansim_owned_resource,
     const uevr::subnautica2_beta::proton_capture::Resource* subnautica2_proton_resource)
 {
+    ZoneScopedN("Native Fix/Publish capture target");
     if (owner_texture == nullptr || rhi_texture == nullptr ||
         generation == 0 || generation != scene_capture_generation.load(std::memory_order_acquire))
     {
@@ -43041,6 +43051,7 @@ bool VRRenderTargetManager_Base::try_get_sw_zero_company_pinned_ui_resource(
 
 bool VRRenderTargetManager_Base::try_get_pre57_slate_ui_native(
     FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native) {
+    ZoneScopedN("Slate/Validate pre-5.7 texture");
     native.Reset();
     if ((!is_ue_5_5_dx12_backend() && !is_ue_5_6_dx12_backend()) ||
         !supports_ue55_dedicated_ui_target_for_current_game()) {
@@ -44496,6 +44507,7 @@ void VRRenderTargetManager_Base::prepare_nascar_native_target(uintptr_t instance
 }
 
 bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_owner_generation) try {
+    ZoneScopedN("Native Fix/Create capture");
     if (uevr::nascar::is_target()) { return false; }
     if (womansim_ue561_owned_capture_image() && ue561_owned_capture_title() != UE561OwnedCaptureTitle::womansim) {
         return false;
