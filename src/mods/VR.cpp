@@ -7472,6 +7472,7 @@ const char* VR::mono_unavailable_reason() const {
 }
 
 bool VR::service_mono_transition_present() {
+    ZoneScopedN("Mono/Present transition");
     auto& selection = m_rendering_method->selection();
     if (!m_rendering_method->is_available(selection.active()) && !selection.pending()) {
         set_mono_status("Unsupported rendering method ID; preserved in profile, select a supported method");
@@ -7506,6 +7507,7 @@ bool VR::service_mono_transition_present() {
 }
 
 void VR::service_mono_transition_game_thread() {
+    ZoneScopedN("Mono/Game-thread transition");
     auto& selection = m_rendering_method->selection();
     if (!selection.pending()) { return; }
     if (selection.requested() == RenderingMethod::MONO && mono_unavailable_reason() != nullptr) { return; }
@@ -8658,6 +8660,7 @@ void VR::on_present() {
 
 void VR::on_post_present() {
     utility::pacing::ScopedEvent pacing_post_present{utility::pacing::Stage::post_present};
+    FrameMark;
     FrameMarkNamed("Present");
     ZoneScopedN(__FUNCTION__);
 

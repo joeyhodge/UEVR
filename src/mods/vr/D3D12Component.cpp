@@ -7,6 +7,7 @@
 #include <utility/ScopeGuard.hpp>
 #include <utility/Logging.hpp>
 #include <utility/PacingRecorder.hpp>
+#include <utility/TracyProfiling.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1354,6 +1355,7 @@ bool D3D12Component::OpenVR::bind_verified_queue(ID3D12Device* device, ID3D12Com
 
 bool D3D12Component::OpenVR::copy_verified(ID3D12Device* device, ID3D12CommandQueue* queue,
     const EyeInput& left, const EyeInput& right) {
+    ZoneScopedN("D3D12/OpenVR verified copy");
     namespace policy = uevr::openvr_resources;
     if ((!left.source && !right.source) || !bind_verified_queue(device, queue)) { return false; }
     auto& left_dst = get_left();
@@ -2098,6 +2100,7 @@ bool D3D12Component::capture_dibr_ui_alpha_snapshot(
     d3d12::CommandContext& commands,
     ID3D12Resource* submitted_ui_texture)
 {
+    ZoneScopedN("DIBR/Capture UI alpha");
     if (device == nullptr || submitted_ui_texture == nullptr) {
         return false;
     }
@@ -2198,6 +2201,7 @@ bool D3D12Component::run_dibr_preview(
     ID3D12Resource* scene_depth,
     D3D12_RESOURCE_STATES scene_depth_state)
 {
+    ZoneScopedN("DIBR/Record synthesis");
     if (vr == nullptr || !vr->is_dibr_preview_active() || device == nullptr || scene_color == nullptr || m_game_batch == nullptr) {
         SPDLOG_INFO_EVERY_N_SEC(
             2,
@@ -2586,6 +2590,7 @@ d3d12::TextureContext* D3D12Component::render_dune_hmd_mono_scene_texture(
     ID3D12Device* device,
     D3D12_RESOURCE_STATES source_state, bool packed_source)
 {
+    ZoneScopedN("Mono/Render scene texture");
     if (!is_dune_awakening_current_game() ||
         m_game_batch == nullptr ||
         m_game_tex.texture.Get() == nullptr ||
@@ -2712,6 +2717,7 @@ d3d12::TextureContext* D3D12Component::render_dune_hmd_mono_scene_texture(
 }
 
 bool D3D12Component::copy_dune_mono_menu_ui(VR* vr) {
+    ZoneScopedN("Mono/Copy world-off menu");
     const auto xr = vr->get_openxr_runtime();
     auto* manager = vr->get_fake_stereo_hook()->get_render_target_manager();
     auto* ui = manager->get_ui_target();
@@ -2863,6 +2869,7 @@ std::optional<D3D12Component::SwgrOpenVRSlateView> D3D12Component::get_swgr_open
 
 bool D3D12Component::prepare_swgr_openvr_slate(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue,
     uevr::swgr::openvr_ui::Extent size) {
+    ZoneScopedN("D3D12/OpenVR Slate preparation");
     namespace ui = uevr::swgr::openvr_ui;
     auto& slate = m_swgr_openvr_slate;
     if (!device || !queue) { return false; }
@@ -2963,6 +2970,7 @@ bool D3D12Component::prepare_openvr_black(ID3D12Device* device, ID3D12CommandQue
 bool D3D12Component::submit_openvr_movie(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* source,
     D3D12_RESOURCE_STATES source_state, uint32_t width, uint32_t height, const uevr::dispatch_movie::Frame* dispatch,
     const uevr::dune_menu::Observation* menu) {
+    ZoneScopedN("D3D12/OpenVR movie submit");
     namespace movie = uevr::dispatch_movie;
     if (!source || !movie::extent(width, height) || !vr->is_openvr_native_layer_mode() ||
         !prepare_openvr_black(device, queue)) { return false; }
@@ -3044,6 +3052,7 @@ bool D3D12Component::submit_openvr_movie(VR* vr, ID3D12Device* device, ID3D12Com
 }
 
 vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
+    ZoneScopedN("D3D12/Frame");
     const bool wants_dispatch_movie = vr->wants_dispatch_openvr_movie();
     bool openvr_movie_submitted{};
     const utility::ScopeGuard retire_openvr_movie{[&] {
@@ -3222,7 +3231,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         const auto submit = [&](vr::EVREye eye) {
                             const auto& b = runtime->view_bounds[eye];
                             const vr::VRTextureBounds_t bounds{b[0], b[2], b[1], b[3]};
-                            return compositor->Submit(eye, &texture, &bounds, vr::Submit_TextureWithPose);
+                            return UEVR_TRACY_CALL("D3D12/OpenVR Submit", compositor->Submit(eye, &texture, &bounds, vr::Submit_TextureWithPose));
                         };
                         const auto left = submit(vr::Eye_Left);
                         const auto right = submit(vr::Eye_Right);
@@ -5587,6 +5596,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     };
 
     if (runtime->is_openvr() && m_openvr.ui_tex.texture.Get() != nullptr) {
+        ZoneScopedN("D3D12/UI composition");
         utility::pacing::ScopedEvent pacing_ui_copy{utility::pacing::Stage::ui_copy};
         const auto ui_copy_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
@@ -5726,6 +5736,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             halo_openvr_image_ready = halo_openvr_image_recorded && !commands.poisoned && commands.waiting_for_fence;
         }
     } else if (runtime->is_openxr() && vr->m_openxr->can_run_frame_loop() && ensure_openxr_frame_began("d3d12_first_copy")) {
+        ZoneScopedN("D3D12/UI composition");
         utility::pacing::ScopedEvent pacing_ui_copy{utility::pacing::Stage::ui_copy};
         const auto ui_copy_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
@@ -6088,6 +6099,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
         // OpenXR texture
         if (runtime->is_openxr() && vr->m_openxr->can_run_frame_loop() && allow_openxr_scene_copy("dune_d3d12_left_scene_copy")) {
+            ZoneScopedN("D3D12/Scene copy");
             utility::pacing::ScopedEvent pacing_scene_copy{utility::pacing::Stage::scene_copy};
             const auto swapchain_copy_start = collect_frame_timing
                 ? std::chrono::steady_clock::now()
@@ -6156,7 +6168,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             const auto left_bounds = vr::VRTextureBounds_t{runtime->view_bounds[0][0], runtime->view_bounds[0][2],
                                                            runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-            auto e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            auto e = UEVR_TRACY_CALL("D3D12/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
             if (e != vr::VRCompositorError_None) {
@@ -6172,6 +6184,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
         // OpenXR texture
         if (runtime->is_openxr() && vr->m_openxr->can_run_frame_loop() && allow_openxr_scene_copy("dune_d3d12_right_scene_copy")) {
+            ZoneScopedN("D3D12/Scene copy");
             utility::pacing::ScopedEvent pacing_scene_copy{utility::pacing::Stage::scene_copy};
             const auto swapchain_copy_start = collect_frame_timing
                 ? std::chrono::steady_clock::now()
@@ -6509,7 +6522,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 };
                 const auto left_bounds = submit_bounds[0];
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-                auto e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+                auto e = UEVR_TRACY_CALL("D3D12/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
                 left_submitted = e == vr::VRCompositorError_None;
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
@@ -6557,7 +6570,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             };
             const auto right_bounds = submit_bounds[1];
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 1);
-            auto e = vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            auto e = UEVR_TRACY_CALL("D3D12/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 1);
             runtime->frame_synced = false;
 
@@ -7093,6 +7106,7 @@ void D3D12Component::draw_spectator_view(
     d3d12::TextureContext* ui_tex_override,
     bool ui_only)
 {
+    ZoneScopedN("D3D12/Spectator view");
     if (command_list == nullptr) {
         SPDLOG_INFO_EVERY_N_SEC(5, "[D3D12][spectator] disabled: command list is null");
         return;
@@ -7416,6 +7430,7 @@ bool D3D12Component::draw_spectator_view(
     d3d12::TextureContext* ui_tex_override,
     std::optional<D3D12_RESOURCE_STATES> scene_state)
 {
+    ZoneScopedN("D3D12/Spectator view");
     if (!commands.ready() || commands.waiting_for_fence) {
         SPDLOG_INFO_EVERY_N_SEC(5, "[D3D12][spectator] disabled: command context not ready");
         return false;
@@ -7840,6 +7855,7 @@ void D3D12Component::clear_backbuffer() {
 }
 
 void D3D12Component::on_post_present(VR* vr) {
+    ZoneScopedN("D3D12/Post present");
     if (vr->is_mono_transition_quiescing()) { return; }
     if (vr->is_mono_transition_waiting() || m_mono_block_post_present) {
         // A rejected scene must not suppress backbuffer clearing indefinitely.
@@ -8448,8 +8464,8 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
                 XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
                 uint32_t index{};
-                xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index);
-                xrWaitSwapchainImage(swapchain.handle, &wait_info);
+                UEVR_TRACY_CALL("D3D12/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index));
+                UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
 
                 auto& texture_ctx = ctx.texture_contexts[index];
                 texture_ctx->texture = ctx.textures[index].texture;
@@ -8461,7 +8477,7 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
                         texture_ctx->commands.clear_rtv(ctx.textures[index].texture, texture_ctx->get_rtv(), clear_color, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         texture_ctx->commands.execute();
                         if (!texture_ctx->commands.wait(INFINITE)) {
-                            xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                            UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
                             return "Failed to retire static swapchain image clear.";
                         }
                     } else {
@@ -8472,7 +8488,7 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
                 texture_ctx->texture.Reset();
                 texture_ctx->rtv_heap.reset();
 
-                xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
             }
         }
 
@@ -8860,6 +8876,7 @@ bool D3D12Component::OpenXR::retire_dispatch_movie(bool drain) {
 }
 
 bool D3D12Component::OpenXR::copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame) {
+    ZoneScopedN("D3D12/OpenXR movie copy");
     std::scoped_lock lock{mtx};
     auto& runtime=*VR::get()->m_openxr;
     constexpr auto index=static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::DISPATCH_MOVIE);
@@ -9037,6 +9054,7 @@ void D3D12Component::OpenXR::retire_native_array_sources() {
 }
 
 void D3D12Component::OpenXR::wait_for_all_copies(bool drain_native_array) {
+    ZoneScopedN("D3D12/OpenXR drain copies");
     std::scoped_lock lock{mtx};
     constexpr auto array_index = static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::NATIVE_STEREO_ARRAY);
     for (auto& [index, context] : contexts) {
@@ -9117,7 +9135,7 @@ bool D3D12Component::OpenXR::wait_native_array_image(runtimes::OpenXR& runtime, 
     if (!wait.pending()) { return false; }
     XrSwapchainImageWaitInfo info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     info.timeout = timeout;
-    const auto result = xrWaitSwapchainImage(chain->second.handle, &info);
+    const auto result = UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(chain->second.handle, &info));
     const bool available = result == XR_SUCCESS || result == XR_SESSION_LOSS_PENDING;
     if (!available && result != XR_TIMEOUT_EXPIRED) {
         SPDLOG_WARNING_EVERY_N_SEC(2, "[OpenXR][native] Array image wait deferred: {}", runtime.get_result_string(result));
@@ -9127,6 +9145,7 @@ bool D3D12Component::OpenXR::wait_native_array_image(runtimes::OpenXR& runtime, 
 
 bool D3D12Component::OpenXR::pre_acquire_native_array(runtimes::OpenXR& runtime,
     uevr::native_array::FrameKey frame, uint64_t generation) {
+    ZoneScopedN("D3D12/Native array pre-acquire");
     // Never wait for a copy lock while owning the frame lock (or vice versa).
     // The render path remains responsible if this opportunistic handoff loses.
     std::unique_lock copies{mtx, std::try_to_lock};
@@ -9154,7 +9173,7 @@ bool D3D12Component::OpenXR::pre_acquire_native_array(runtimes::OpenXR& runtime,
     XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
 
     uint32_t texture_index{};
-    auto result = xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index);
+    auto result = UEVR_TRACY_CALL("D3D12/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index));
 
     if (result != XR_SUCCESS && result != XR_SESSION_LOSS_PENDING) {
         if (result != XR_ERROR_CALL_ORDER_INVALID) {
@@ -9178,6 +9197,7 @@ bool D3D12Component::OpenXR::pre_acquire_native_array(runtimes::OpenXR& runtime,
 }
 
 void D3D12Component::OpenXR::release_acquired(uint32_t swapchain_idx) {
+    ZoneScopedN("D3D12/OpenXR release acquired");
     std::scoped_lock _{this->mtx};
 
     auto vr = VR::get();
@@ -9215,7 +9235,7 @@ void D3D12Component::OpenXR::release_acquired(uint32_t swapchain_idx) {
             [&] { return texture_index < ctx.texture_contexts.size() && ctx.texture_contexts[texture_index] &&
                 ctx.texture_contexts[texture_index]->commands.references_retired(); },
             [&] {
-                const auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                const auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
                 const bool released = result == XR_SUCCESS || result == XR_SESSION_LOSS_PENDING;
                 if (!released) {
                     SPDLOG_WARNING_EVERY_N_SEC(2, "[OpenXR][native] Array release deferred: {}", vr->m_openxr->get_result_string(result));
@@ -9229,13 +9249,13 @@ void D3D12Component::OpenXR::release_acquired(uint32_t swapchain_idx) {
             [&] {
                 XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
                 wait.timeout = 0;
-                const auto result = xrWaitSwapchainImage(swapchain.handle, &wait);
+                const auto result = UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait));
                 return ctx.retained_ui_wait.waited(result == XR_SUCCESS || result == XR_SESSION_LOSS_PENDING);
             },
             [&] { return texture_index < ctx.texture_contexts.size() && ctx.texture_contexts[texture_index] &&
                 ctx.texture_contexts[texture_index]->commands.references_retired(); },
             [&] {
-                const auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                const auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
                 return result == XR_SUCCESS || result == XR_SESSION_LOSS_PENDING;
             });
         if (!released) { return; }
@@ -9245,7 +9265,7 @@ void D3D12Component::OpenXR::release_acquired(uint32_t swapchain_idx) {
             ctx.texture_contexts[texture_index]->commands.wait(INFINITE);
         }
 
-        auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+        auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
 
         if (result == XR_ERROR_RUNTIME_FAILURE) {
             for (auto& texture_ctx : ctx.texture_contexts) {
@@ -9254,7 +9274,7 @@ void D3D12Component::OpenXR::release_acquired(uint32_t swapchain_idx) {
                 }
             }
 
-            result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+            result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
         }
 
         if (result != XR_SUCCESS) {
@@ -9324,7 +9344,7 @@ void D3D12Component::OpenXR::retire_framework_ui_delayed_release(bool force_wait
             texture_index);
 
         XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        const auto result = xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info);
+        const auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info));
 
         if (result == XR_SUCCESS && ctx.num_textures_acquired > 0) {
             ctx.num_textures_acquired--;
@@ -9372,7 +9392,7 @@ void D3D12Component::OpenXR::retire_framework_ui_delayed_release(bool force_wait
     if (!texture_ctx->commands.poisoned) { process_ui_alpha(framework_ui_idx, texture_index); }
     else { framework_ui_alpha.begin_frame(); ui_composition.invalidate(true); }
     XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    auto result = xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info);
+    auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info));
 
     if (result == XR_ERROR_RUNTIME_FAILURE) {
         SPDLOG_WARNING_EVERY_N_SEC(
@@ -9385,7 +9405,7 @@ void D3D12Component::OpenXR::retire_framework_ui_delayed_release(bool force_wait
             }
         }
 
-        result = xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info);
+        result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain_it->second.handle, &release_info));
     }
 
     if (result != XR_SUCCESS) {
@@ -9417,6 +9437,7 @@ void D3D12Component::OpenXR::copy_framework_ui_ue58(
     uint64_t source_generation,
     D3D12_RESOURCE_STATES src_state)
 {
+    ZoneScopedN("D3D12/Framework UI copy");
     constexpr auto framework_ui_idx = (uint32_t)runtimes::OpenXR::SwapchainIndex::FRAMEWORK_UI;
 
     if (!is_ue58_runtime_cached()) {
@@ -9493,7 +9514,7 @@ void D3D12Component::OpenXR::copy_framework_ui_ue58(
 
     uint32_t texture_index{};
     XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    auto result = xrAcquireSwapchainImage(swapchain_it->second.handle, &acquire_info, &texture_index);
+    auto result = UEVR_TRACY_CALL("D3D12/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain_it->second.handle, &acquire_info, &texture_index));
 
     if (result != XR_SUCCESS) {
         spdlog::error("[UE5.8][FrameworkUI] xrAcquireSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -9505,7 +9526,7 @@ void D3D12Component::OpenXR::copy_framework_ui_ue58(
 
     XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wait_info.timeout = XR_INFINITE_DURATION;
-    result = xrWaitSwapchainImage(swapchain_it->second.handle, &wait_info);
+    result = UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain_it->second.handle, &wait_info));
 
     if (result != XR_SUCCESS) {
         spdlog::error("[UE5.8][FrameworkUI] xrWaitSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -9567,6 +9588,7 @@ bool D3D12Component::OpenXR::copy(
     std::shared_ptr<uevr::stalker2_native::PairFrame> retained_stalker_pair,
     const NativeArraySources* retained_native_sources)
 {
+    ZoneScopedN("D3D12/OpenXR swapchain copy");
     std::scoped_lock _{this->mtx};
 
     auto vr = VR::get();
@@ -9681,7 +9703,7 @@ bool D3D12Component::OpenXR::copy(
         }
 
         XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        auto result = xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index);
+        auto result = UEVR_TRACY_CALL("D3D12/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index));
 
         if (mono_ui_copy && result == XR_SESSION_LOSS_PENDING) { result = XR_SUCCESS; }
         if (mono_ui_copy && result != XR_SUCCESS) {
@@ -9708,7 +9730,7 @@ bool D3D12Component::OpenXR::copy(
             }
 
             texture_index = 0;
-            result = xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index);
+            result = UEVR_TRACY_CALL("D3D12/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index));
         }
 
         if (result != XR_SUCCESS && !(retained_native_sources && result == XR_SESSION_LOSS_PENDING)) {
@@ -9727,7 +9749,7 @@ bool D3D12Component::OpenXR::copy(
         } else {
             XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wait_info.timeout = XR_INFINITE_DURATION;
-            result = xrWaitSwapchainImage(swapchain.handle, &wait_info);
+            result = UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
 
             if (mono_ui_copy) {
                 const bool waited = result == XR_SUCCESS || result == XR_SESSION_LOSS_PENDING;
@@ -9885,7 +9907,7 @@ bool D3D12Component::OpenXR::copy(
         }
     }
     XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+    auto result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
 
     if (mono_ui_copy && result == XR_SESSION_LOSS_PENDING) { result = XR_SUCCESS; }
     if (mono_ui_copy && result != XR_SUCCESS) {
@@ -9914,7 +9936,7 @@ bool D3D12Component::OpenXR::copy(
         if (!retained_native_sources) {
             XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wait_info.timeout = XR_INFINITE_DURATION;
-            result = xrWaitSwapchainImage(swapchain.handle, &wait_info);
+            result = UEVR_TRACY_CALL("D3D12/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
 
             if (result != XR_SUCCESS) {
                 spdlog::error("[VR] xrWaitSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -9927,7 +9949,7 @@ bool D3D12Component::OpenXR::copy(
             }
         }
 
-        result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+        result = UEVR_TRACY_CALL("D3D12/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
     }
 
     if (result != XR_SUCCESS) {

@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef TRACY_ENABLE
+#include <tracy/Tracy.hpp>
+#endif
+
 #include <spdlog/sinks/base_sink.h>
 #include "utility/Logging.hpp"
 #include "utility/SupportDiagnostics.hpp"
@@ -642,6 +646,12 @@ void test_uobject_allocator_discovery() {
 }
 
 int main() {
+#ifdef TRACY_ENABLE
+    tracy::StartupProfiler();
+    struct StopProfiler {
+        ~StopProfiler() { tracy::ShutdownProfiler(); }
+    } stop_profiler;
+#endif
     dispatch_movie_tests::run(expect);
     pacing_recorder_tests::run(expect);
     support_health_tests::run(expect);

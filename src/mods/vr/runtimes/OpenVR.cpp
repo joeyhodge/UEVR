@@ -3,9 +3,11 @@
 #include "OpenVR.hpp"
 #include "../SteamFrameInput.hpp"
 #include "utility/PacingRecorder.hpp"
+#include <utility/TracyProfiling.hpp>
 
 namespace runtimes {
 VRRuntime::Error OpenVR::synchronize_frame(std::optional<uint32_t> frame_count, SyncFrameCallsite callsite) {
+    ZoneScopedN("OpenVR/Frame synchronization");
     (void)callsite;
 
     if (this->got_first_poses && !this->is_hmd_active) {
@@ -22,7 +24,7 @@ VRRuntime::Error OpenVR::synchronize_frame(std::optional<uint32_t> frame_count, 
         frame_count ? utility::pacing::Domain::engine : utility::pacing::Domain::unknown, frame_count.value_or(0)};
     pacing_wait.data().callsite = static_cast<uint32_t>(callsite);
     pacing_wait.data().runtime_id = diagnostic_id;
-    auto ret = vr::VRCompositor()->WaitGetPoses(this->real_render_poses.data(), vr::k_unMaxTrackedDeviceCount, this->real_game_poses.data(), vr::k_unMaxTrackedDeviceCount);
+    auto ret = UEVR_TRACY_CALL("OpenVR/WaitGetPoses", vr::VRCompositor()->WaitGetPoses(this->real_render_poses.data(), vr::k_unMaxTrackedDeviceCount, this->real_game_poses.data(), vr::k_unMaxTrackedDeviceCount));
     pacing_wait.finish(static_cast<int32_t>(ret));
 
     if (ret == vr::VRCompositorError_None) {
@@ -35,6 +37,7 @@ VRRuntime::Error OpenVR::synchronize_frame(std::optional<uint32_t> frame_count, 
 }
 
 VRRuntime::Error OpenVR::update_poses(bool from_view_extensions, uint32_t frame_count) {
+    ZoneScopedN("OpenVR/Update poses");
     if (!this->ready()) {
         return VRRuntime::Error::SUCCESS;
     }

@@ -19,6 +19,7 @@ namespace pixel_shader1 {
 #include <utility/ScopeGuard.hpp>
 #include <utility/Logging.hpp>
 #include <utility/PacingRecorder.hpp>
+#include <utility/TracyProfiling.hpp>
 #include <utility/Module.hpp>
 #include <sdk/UE59Compatibility.hpp>
 
@@ -611,6 +612,7 @@ std::shared_ptr<const uevr::ue59_native::dx11::Binding> D3D11Component::prepare_
 }
 
 vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
+    ZoneScopedN("D3D11/Frame");
     const bool wants_openvr_movie = vr->wants_dispatch_openvr_movie();
     bool openvr_movie_submitted{};
     const utility::ScopeGuard retire_openvr_movie{[&] {
@@ -1464,7 +1466,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const auto left_bounds = vr::VRTextureBounds_t{runtime->view_bounds[0][0], runtime->view_bounds[0][2],
                                                            runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-            const auto e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            const auto e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
             if (e != vr::VRCompositorError_None) {
@@ -1826,7 +1828,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 const auto left_bounds = vr::VRTextureBounds_t{runtime->view_bounds[0][0], runtime->view_bounds[0][2],
                                                                runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-                e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+                e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
                 if (e != vr::VRCompositorError_None) {
@@ -1905,7 +1907,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const auto right_bounds = vr::VRTextureBounds_t{runtime->view_bounds[1][0], runtime->view_bounds[1][2],
                                                             runtime->view_bounds[1][1], runtime->view_bounds[1][3]};
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 1);
-            e = vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 1);
             runtime->frame_synced = false;
 
@@ -2079,6 +2081,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
 }
 
 void D3D11Component::on_post_present(VR* vr) {
+    ZoneScopedN("D3D11/Post present");
     if (vr->is_mono_transition_quiescing()) { return; }
     if ((vr->is_mono_transition_waiting() || m_mono_block_post_present) &&
         !uevr::mono::clear_waiting_backbuffer(vr->is_using_mono(), vr->is_mono_transition_quiescing(),
@@ -2234,6 +2237,7 @@ bool D3D11Component::clear_tex(ID3D11Resource* tex, float* color, std::optional<
 }
 
 void D3D11Component::copy_tex(ID3D11Resource* src, ID3D11Resource* dst) {
+    ZoneScopedN("D3D11/Texture copy");
     auto& hook = g_framework->get_d3d11_hook();
     auto device = hook->get_device();
 
@@ -2244,6 +2248,7 @@ void D3D11Component::copy_tex(ID3D11Resource* src, ID3D11Resource* dst) {
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv, float w, float h) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     auto& hook = g_framework->get_d3d11_hook();
     auto device = hook->get_device();
 
@@ -2281,6 +2286,7 @@ void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, Textur
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     // get src and dest descs
     D3D11_TEXTURE2D_DESC src_desc{};
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -2331,6 +2337,7 @@ void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, Textur
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv, const RECT& src_rect) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     // get src and dest descs
     D3D11_TEXTURE2D_DESC src_desc{};
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -3449,10 +3456,10 @@ std::optional<std::string> D3D11Component::OpenXR::create_swapchains() {
                 XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
                 uint32_t index{};
-                xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index);
-                xrWaitSwapchainImage(swapchain.handle, &wait_info);
+                UEVR_TRACY_CALL("D3D11/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index));
+                UEVR_TRACY_CALL("D3D11/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
                 this->parent->clear_tex(ctx.textures[index].texture);
-                xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                UEVR_TRACY_CALL("D3D11/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
             }
         }
 
@@ -3650,6 +3657,7 @@ bool D3D11Component::OpenXR::ensure_dispatch_movie(uint32_t width, uint32_t heig
 }
 
 bool D3D11Component::OpenXR::copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame) {
+    ZoneScopedN("D3D11/OpenXR movie copy");
     std::scoped_lock lock{mtx};
     auto& runtime=*VR::get()->m_openxr;
     constexpr auto index=static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::DISPATCH_MOVIE);
@@ -3757,6 +3765,7 @@ void D3D11Component::OpenXR::destroy_swapchains() {
 
 bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resource, D3D11_BOX* src_box,
     std::function<void(ID3D11Texture2D*)> pre_commands, ID3D11Texture2D* retained_mono_source) {
+    ZoneScopedN("D3D11/OpenXR swapchain copy");
     std::scoped_lock _{this->mtx};
 
     auto vr = VR::get();
@@ -3797,7 +3806,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
 
     uint32_t texture_index{};
     LOG_VERBOSE("Acquiring swapchain image for {}", swapchain_idx);
-    auto result = xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index);
+    auto result = UEVR_TRACY_CALL("D3D11/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index));
 
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrAcquireSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -3809,7 +3818,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
         wait_info.timeout = XR_INFINITE_DURATION;
 
         LOG_VERBOSE("Waiting on swapchain image for {}", swapchain_idx);
-        result = xrWaitSwapchainImage(swapchain.handle, &wait_info);
+        result = UEVR_TRACY_CALL("D3D11/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
 
         if (result != XR_SUCCESS) {
             spdlog::error("[VR] xrWaitSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -3846,7 +3855,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
             XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
             LOG_VERBOSE("Releasing swapchain image for {}", swapchain_idx);
-            auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+            auto result = UEVR_TRACY_CALL("D3D11/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
 
             if (result != XR_SUCCESS) {
                 spdlog::error("[VR] xrReleaseSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
