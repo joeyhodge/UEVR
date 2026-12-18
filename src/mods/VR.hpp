@@ -739,8 +739,10 @@ public:
     bool is_native_stereo_array_ready() const;
 
     bool is_stalker2_native_fix_experiment_enabled() const;
+    bool is_stalker2_openvr_pair_experiment_enabled() const;
     bool is_stalker2_sharpen_priority_enabled() const {
-        return m_stalker2_sharpen_priority->value() && is_stalker2_native_fix_experiment_enabled();
+        return m_stalker2_sharpen_priority->value() &&
+            (is_stalker2_native_fix_experiment_enabled() || is_stalker2_openvr_pair_experiment_enabled());
     }
 
     bool is_native_stereo_fix_async_openxr_wait_enabled() const {
@@ -934,7 +936,9 @@ public:
             m_is_d3d12 &&
             runtime != nullptr &&
             runtime->ready() &&
-            runtime->is_openxr() &&
+            (runtime->is_openxr() || (runtime->is_openvr() &&
+                !is_extreme_compatibility_mode_enabled() && !is_splitscreen_compatibility_enabled() &&
+                !is_stereo_emulation_enabled() && !is_sceneview_compatibility_enabled())) &&
             is_hmd_active() &&
             is_using_strict_synchronized_afr() &&
             !is_using_2d_screen();
@@ -948,7 +952,9 @@ public:
             m_is_d3d12 &&
             runtime != nullptr &&
             runtime->ready() &&
-            runtime->is_openxr() &&
+            (runtime->is_openxr() || (runtime->is_openvr() &&
+                !is_extreme_compatibility_mode_enabled() && !is_splitscreen_compatibility_enabled() &&
+                !is_stereo_emulation_enabled() && !is_sceneview_compatibility_enabled())) &&
             is_hmd_active() &&
             m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
             !is_using_afr() &&

@@ -3961,6 +3961,23 @@ bool VR::is_stalker2_native_fix_experiment_enabled() const {
         is_using_2d_screen()}.enabled();
 }
 
+bool VR::is_stalker2_openvr_pair_experiment_enabled() const {
+    const auto* runtime = get_runtime();
+    if (!runtime || !runtime->is_openvr() || !runtime->ready() ||
+        !m_stalker2_native_pair_experiment->value() || !is_native_stereo_fix_enabled() ||
+        !g_framework || !g_framework->is_dx12() || !is_using_native_stereo() || is_using_2d_screen() ||
+        is_extreme_compatibility_mode_enabled() || is_stereo_emulation_enabled() ||
+        is_splitscreen_compatibility_enabled() || is_sceneview_compatibility_enabled()) { return false; }
+    static const bool target = [] {
+        const auto path = utility::get_module_pathw(utility::get_executable());
+        return path && uevr::stalker2_native::is_executable(*path) &&
+            uevr::games::should_use_stalker2_ue55_native_fix_capture_layout(*path,
+                sdk::search_for_version(utility::get_executable()).value_or(L"0.00"),
+                sdk::get_file_version_info().dwFileVersionMS, true, true);
+    }();
+    return target;
+}
+
 bool VR::is_native_stereo_fix_texture_array_submit_enabled() const {
     const auto* runtime = get_runtime();
     // Config loads before the first on_frame assignment to m_is_d3d12.
@@ -14127,9 +14144,12 @@ void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
                 m_openxr->pipeline_states[now_frame].frame_count = now_frame;
             }
         } else {
-            const auto last_frame = (frame_count - 1) % m_openvr->pose_queue.size();
-            const auto now_frame = frame_count % m_openvr->pose_queue.size();
-            m_openvr->pose_queue[now_frame] = m_openvr->pose_queue[last_frame];
+            std::unique_lock lock{m_openvr->pose_mtx};
+            m_openvr->clone_render_pose_unsafe(frame_count - 1, frame_count);
+            if (is_dead_island_2_ue425_executable_cached() && is_using_strict_synchronized_afr() &&
+                m_openvr->pose_tags.contains(frame_count)) {
+                m_openvr->internal_frame_count = frame_count;
+            }
         }
 
         // Forcefully disable motion blur because it freaks out with AFR
@@ -16219,7 +16239,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             m_native_stereo_fix_preserve_secondary_pass->draw("Preserve Secondary Pass on UE5.5+");
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");
-                ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix and OpenXR double-wide only. Requires a validated render/RHI transaction; otherwise retains the existing path. Owned pair reuse is bounded to three frames/100 ms and costs additional GPU memory/bandwidth.");
+                ImGui::TextWrapped("Default off. UE5.5 DX12 Native Fix. Requires a validated render/RHI transaction. OpenXR uses its owned double-wide pair; OpenVR retains the verified eye textures and their matching pose. Pair reuse is bounded to three frames/100 ms.");
                 m_stalker2_sharpen_priority->draw("Experimental Stalker 2 Sharpening Priority");
                 ImGui::TextWrapped("Only frozen r.Tonemapper.Sharpen: after three verified mismatches, use its observed game priority without raising it to Console. No other CVar or game is affected. Stops when unfrozen or either experiment/Native Fix is disabled.");
             }
@@ -17611,8 +17631,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 m_compatibility_dune_true_stereo->draw("Dune: Awakening True Stereo (Experimental)");
                 if (m_compatibility_dune_true_stereo->value()) {
                     ImGui::TextWrapped(
-                        "Dune only: applies per-eye position and OpenXR lens terms while preserving the game's depth projection through its verified "
-                        "view-extension callbacks. Requires DX12 + OpenXR + Synchronized Sequential. Other modes "
+                        "Dune only: applies per-eye position and runtime lens terms while preserving the game's depth projection through its verified "
+                        "view-extension callbacks. Requires DX12 and Synchronized Sequential on OpenXR or OpenVR. Other modes "
                         "and unsafe frames fall back to the existing head-tracked mono path.");
                 }
 

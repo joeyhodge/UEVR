@@ -50,6 +50,7 @@ struct Binding;
 #include "NativeFrameDiagnostics.hpp"
 #include "ParadoxDriveRHI.hpp"
 #include "Stalker2NativePolicy.hpp"
+#include "OpenVRPoseIdentity.hpp"
 #include "UE57SlateSymbols.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 
@@ -921,6 +922,7 @@ public:
         uint32_t right_pass{};
         uevr::stalker2_native::Key stalker_key{};
         std::array<XrView, 2> stalker_views{};
+        std::optional<uevr::openvr_pose::StereoSnapshot> stalker_openvr_pose;
         bool stalker_pose_valid{};
         uint32_t stalker_pose_frame{};
         // Observation only; never used to accept a packet or retime a frame.

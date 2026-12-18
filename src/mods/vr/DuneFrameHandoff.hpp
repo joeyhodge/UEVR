@@ -44,8 +44,8 @@ bool validate_binary(uintptr_t base, uint32_t timestamp, uint32_t size, Read&& r
         matches(graph_list_store_rva, graph_list_store) && matches(command_link_rva, command_link);
 }
 
-constexpr bool enabled(bool validated, bool dx12, bool openxr, bool native, bool native_fix) {
-    return validated && dx12 && openxr && native && native_fix;
+constexpr bool enabled(bool validated, bool dx12, bool supported_runtime, bool native, bool native_fix) {
+    return validated && dx12 && supported_runtime && native && native_fix;
 }
 
 constexpr bool mono_enabled(bool validated, bool dx12, bool openxr, bool mono, bool transition_pending) {
@@ -171,6 +171,7 @@ struct PendingFrame {
     uint32_t frame{};
     uint64_t generation{};
     std::optional<MonoTicket> mono{};
+    uint64_t openvr_runtime{}, openvr_pose_epoch{};
 };
 
 // Caller serializes access. Never evict a pending command or relabel its frame.
