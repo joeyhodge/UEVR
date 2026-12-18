@@ -10239,13 +10239,21 @@ bool validated_dune_frame_handoff() {
     return validated;
 }
 
+bool dune_openvr_native_scope(const VR& vr, const VRRuntime& runtime) {
+    return runtime.is_openvr() && runtime.ready() && vr.is_hmd_active() && vr.is_using_native_stereo() &&
+        !vr.is_using_2d_screen() && !vr.is_extreme_compatibility_mode_enabled() &&
+        !vr.is_splitscreen_compatibility_enabled() && !vr.is_stereo_emulation_enabled() &&
+        !vr.is_sceneview_compatibility_enabled();
+}
+
 bool dune_frame_handoff_enabled() {
     auto& vr = VR::get();
     const auto* runtime = vr != nullptr ? vr->get_runtime() : nullptr;
     return g_hook != nullptr && g_framework != nullptr && vr != nullptr &&
         runtime != nullptr &&
         uevr::dune_frame::enabled(validated_dune_frame_handoff(), g_framework->is_dx12(),
-            runtime->is_openxr(), vr->is_using_native_stereo(), vr->is_native_stereo_fix_enabled());
+            runtime->is_openxr() || dune_openvr_native_scope(*vr, *runtime),
+            vr->is_using_native_stereo(), vr->is_native_stereo_fix_enabled());
 }
 
 #if __has_include("MonoRenderingPolicy.hpp")
@@ -10265,7 +10273,8 @@ bool dune_native_transaction_runtime() {
     const auto& vr = VR::get();
     const auto* runtime = vr != nullptr ? vr->get_runtime() : nullptr;
     if (g_framework == nullptr || runtime == nullptr || !g_framework->is_dx12() ||
-        !runtime->is_openxr() || !vr->is_using_native_stereo() || !vr->is_native_stereo_fix_enabled()) { return false; }
+        (!runtime->is_openxr() && !dune_openvr_native_scope(*vr, *runtime)) ||
+        !vr->is_using_native_stereo() || !vr->is_native_stereo_fix_enabled()) { return false; }
     static const bool matches = [] {
         const auto path = utility::get_module_pathw(utility::get_executable());
         const auto version = sdk::get_file_version_info();
@@ -10335,7 +10344,8 @@ void* dune_smartgi_getter_hook(void* output, void* graph, void* scene_info, void
     const auto* runtime = vr != nullptr ? vr->get_runtime() : nullptr;
     if (g_framework == nullptr || runtime == nullptr || result != output ||
         !s::enabled(g_dune_smartgi_ready.load(std::memory_order_acquire), g_framework->is_dx12(),
-            runtime->is_openxr(), vr->is_hmd_active(), vr->is_using_native_stereo())) { return result; }
+            runtime->is_openxr() || dune_openvr_native_scope(*vr, *runtime),
+            vr->is_hmd_active(), vr->is_using_native_stereo())) { return result; }
     int32_t count{};
     const auto address = reinterpret_cast<uintptr_t>(output);
     if (!s::pointer(address) || !read_dune_frame_memory(address + offsetof(s::ClipmapInfo, count), &count, sizeof(count)) ||
@@ -10435,6 +10445,7 @@ struct DuneFrameCommands {
     static inline std::mutex publish_mutex{};
     static inline uint64_t published_generation{};
     static inline uint32_t published_frame{};
+    static inline uint64_t published_openvr_runtime{}, published_openvr_pose_epoch{};
     static inline uevr::dune_frame::MonoPublication mono_publication{};
 
     static std::optional<uevr::dune_frame::MonoTicket> observe_mono(uevr::dune_frame::MonoScope scope) {
@@ -10482,12 +10493,27 @@ struct DuneFrameCommands {
             return;
 #endif
         }
-        if (!dune_frame_handoff_enabled() || !uevr::dune_frame::should_publish(
+        if (!dune_frame_handoff_enabled()) { return; }
+        auto* runtime = VR::get()->get_runtime();
+        const bool new_openvr_owner = runtime->is_openvr() &&
+            (published_openvr_runtime != frame->openvr_runtime ||
+             published_openvr_pose_epoch != frame->openvr_pose_epoch);
+        if (!uevr::dune_frame::should_publish(
                 g_hook->get_render_target_manager()->get_scene_capture_generation(),
-                frame->generation, frame->frame, published_generation, published_frame)) { return; }
-        VR::get()->get_runtime()->enqueue_render_poses(frame->frame);
+                frame->generation, frame->frame, new_openvr_owner ? 0 : published_generation, published_frame)) { return; }
+        if (runtime->is_openvr()) {
+            if (runtime->diagnostic_id != frame->openvr_runtime ||
+                !static_cast<runtimes::OpenVR*>(runtime)->enqueue_exact_render_poses(frame->frame, frame->openvr_pose_epoch)) {
+                return;
+            }
+        } else {
+            if (frame->openvr_runtime) { return; }
+            runtime->enqueue_render_poses(frame->frame);
+        }
         published_generation = frame->generation;
         published_frame = frame->frame;
+        published_openvr_runtime = frame->openvr_runtime;
+        published_openvr_pose_epoch = frame->openvr_pose_epoch;
         g_hook->note_successful_command_list_hijack();
         SPDLOG_INFO_ONCE("[Dune][FrameHandoff] Validated RHI command executed; render frame identity is advancing");
     }
@@ -10506,13 +10532,14 @@ struct DuneFrameCommands {
     }
 
     static bool enqueue(uintptr_t graph, uint32_t frame, uint64_t generation,
-        std::optional<uevr::dune_frame::MonoTicket> mono = std::nullopt) {
+        std::optional<uevr::dune_frame::MonoTicket> mono = std::nullopt,
+        uint64_t openvr_runtime = 0, uint64_t openvr_pose_epoch = 0) {
         std::scoped_lock lock{mutex};
         const auto command = uevr::dune_frame::read_tail(graph, read_dune_frame_memory, valid_command);
         if (!command || pending.contains(*command)) { return false; }
         uintptr_t original{};
         if (!read_dune_frame_memory(*command, &original, sizeof(original)) ||
-            !pending.reserve({*command, original, frame, generation, mono})) { return false; }
+            !pending.reserve({*command, original, frame, generation, mono, openvr_runtime, openvr_pose_epoch})) { return false; }
         const auto previous = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(*command),
             vtable.data(), reinterpret_cast<void*>(original));
         if (previous != reinterpret_cast<void*>(original)) {
@@ -27086,7 +27113,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     if (native_stereo_fix_enabled) {
         if (ue59_dx11_fix && !vrmod::D3D11Component::ue59_native_fix_mode_supported(vr.get())) {
             g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed,
-                "UE5.9 DX11 linked eyes require standard Native stereo output on OpenXR");
+                "UE5.9 DX11 linked eyes require standard Native stereo output and a supported runtime");
             call_original();
             return;
         }
@@ -27148,14 +27175,16 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
         const auto expected_viewport = rtm->get_view_family_render_target();
         if (ue59_dx11_fix) {
+            const auto* active_runtime = vr->get_runtime();
             ue59_dx11_binding = vr->d3d11().get_ue59_native_fix_binding();
             if (ue59_dx11_binding == nullptr ||
+                !active_runtime || !ue59_dx11_binding->matches_runtime(active_runtime->is_openvr(), active_runtime->diagnostic_id) ||
                 !ue59_dx11_binding->matches_capture(native_capture_snapshot->generation,
                     reinterpret_cast<uintptr_t>(expected_viewport),
                     reinterpret_cast<uintptr_t>(rtm->get_render_target()),
                     reinterpret_cast<uintptr_t>(native_capture_snapshot->native_resource.Get()))) {
                 g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::WaitingForTarget,
-                    "UE5.9 DX11 packed scene, capture or OpenXR destination has not been proven");
+                    "UE5.9 DX11 packed scene, capture or compositor destination has not been proven");
                 call_original();
                 return;
             }
@@ -27889,11 +27918,13 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         return;
     }
 
-    const bool stalker_experiment = vr->is_stalker2_native_fix_experiment_enabled();
+    const bool stalker_openvr_experiment = vr->is_stalker2_openvr_pair_experiment_enabled();
+    const bool stalker_experiment = vr->is_stalker2_native_fix_experiment_enabled() || stalker_openvr_experiment;
     g_hook->sync_stalker2_native_experiment(stalker_experiment);
     const auto stalker_epoch = stalker_experiment ? g_hook->stalker2_native_epoch() : 0;
     std::optional<uint32_t> stalker_primary_frame{}, stalker_secondary_frame{};
     std::array<XrView, 2> stalker_pose{};
+    std::optional<uevr::openvr_pose::StereoSnapshot> stalker_openvr_pose;
     uint32_t stalker_pose_frame{};
     bool stalker_pose_valid{};
     const auto stalker_family_frame = [&]() -> std::optional<uint32_t> {
@@ -27928,6 +27959,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             packet->stalker_key = uevr::stalker2_native::make_key(stalker_epoch,
                 *stalker_primary_frame, *stalker_secondary_frame, g_hook->get_frame_delay_compensation());
             packet->stalker_views = stalker_pose;
+            packet->stalker_openvr_pose = stalker_openvr_pose;
             packet->stalker_pose_valid = stalker_pose_valid;
             packet->stalker_pose_frame = stalker_pose_frame;
         }
@@ -28808,9 +28840,11 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         g_framework->is_dx12();
 
     const bool use_dune_singleton_transaction = dune_native_transaction_runtime();
+    const bool dune_openvr_pose_ready = !use_dune_singleton_transaction || !runtime->is_openvr() ||
+        static_cast<runtimes::OpenVR*>(runtime)->exact_pose(runtime->internal_frame_count).has_value();
     uevr::dune_native::SingletonPrimary dune_singleton{read_dune_frame_memory, write_dune_native_pass};
     if (use_dune_singleton_transaction &&
-        (!vr->is_native_stereo_fix_same_pass_enabled() || !validated_dune_frame_handoff() ||
+        (!dune_openvr_pose_ready || !vr->is_native_stereo_fix_same_pass_enabled() || !validated_dune_frame_handoff() ||
          !validated_dune_native_view_layout() ||
          !is_writable_process_range(reinterpret_cast<uintptr_t>(native_right_view) + uevr::dune_native::pass_offset, sizeof(uint32_t)) ||
          !dune_singleton.prepare(true, reinterpret_cast<uintptr_t>(view_family),
@@ -28858,9 +28892,21 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         }
 
         std::unique_lock lock{openvr->pose_mtx};
-        const auto last_frame = runtime_frame_count % openvr->pose_queue.size();
-        const auto now_frame = (runtime_frame_count + 1) % openvr->pose_queue.size();
-        openvr->pose_queue[now_frame] = openvr->pose_queue[last_frame];
+        if (use_dune_singleton_transaction && !openvr->exact_pose_unsafe(runtime_frame_count)) {
+            lock.unlock();
+            g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::WaitingForTarget,
+                "Dune OpenVR pose assignment was replaced before the renderer transaction");
+            call_original();
+            return;
+        }
+        if (stalker_openvr_experiment) {
+            stalker_openvr_pose = openvr->stereo_snapshot_unsafe(runtime_frame_count);
+            if (stalker_openvr_pose) {
+                stalker_pose_frame = runtime_frame_count;
+                stalker_pose_valid = true;
+            }
+        }
+        openvr->clone_render_pose_unsafe(runtime_frame_count, runtime_frame_count + 1);
     }
 
     sdk::finch::RightRectOverride finch_right_rects{};
@@ -29891,7 +29937,7 @@ void FFakeStereoRenderingHook::sync_stalker2_native_experiment(bool enabled) {
 
 void FFakeStereoRenderingHook::note_stalker2_rhi_handoff(uint32_t frame) {
     if (m_stalker2_native_experiment.load(std::memory_order_acquire) &&
-        VR::get()->is_stalker2_native_fix_experiment_enabled()) {
+        (VR::get()->is_stalker2_native_fix_experiment_enabled() || VR::get()->is_stalker2_openvr_pair_experiment_enabled())) {
         m_stalker2_native_packets.note_handoff(frame, GetCurrentThreadId());
     }
 }
@@ -29919,7 +29965,7 @@ uevr::native_frame::Ticket FFakeStereoRenderingHook::observe_stalker2_native_pai
     event.submit_render = ticket.submit_render;
     event.consumer_clock = ticket.consumer_clock;
     event.backend = diag::Backend::d3d12;
-    event.runtime = diag::Runtime::openxr;
+    event.runtime = packet.stalker_openvr_pose ? diag::Runtime::openvr : diag::Runtime::openxr;
     event.stage = diag::Stage::selection;
     event.reason = reused ? diag::Reason::cached_pair : diag::Reason::exact_transaction;
     event.packet_accepted = true;
@@ -29936,8 +29982,13 @@ FFakeStereoRenderingHook::get_stalker2_native_packet(uint32_t frame, uevr::nativ
     const auto handoff = m_stalker2_native_packets.handoff();
     const auto rtm = const_cast<FFakeStereoRenderingHook*>(this)->get_render_target_manager();
     const auto current = rtm ? rtm->get_scene_capture_target_snapshot() : nullptr;
+    const auto* runtime = VR::get()->get_runtime();
+    const bool pose_matches_runtime = packet && runtime &&
+        (runtime->is_openvr() ? packet->stalker_openvr_pose &&
+            static_cast<const runtimes::OpenVR*>(runtime)->snapshot_current(*packet->stalker_openvr_pose)
+            : !packet->stalker_openvr_pose);
     const bool valid = packet && packet->serial != 0 && packet->scene && packet->main_target &&
-        packet->capture && current && packet->stalker_pose_valid &&
+        packet->capture && current && packet->stalker_pose_valid && pose_matches_runtime &&
         packet->stalker_key.epoch == handoff.epoch && handoff.thread == GetCurrentThreadId() && handoff.frame == frame &&
         packet->capture_generation != m_native_stereo_rejected_capture_generation.load(std::memory_order_acquire) &&
         packet->capture_generation == current->generation && packet->capture->generation == current->generation &&
@@ -29961,7 +30012,7 @@ FFakeStereoRenderingHook::get_stalker2_native_packet(uint32_t frame, uevr::nativ
         event.reason = uevr::native_frame::Reason::transaction_miss;
         event.submit_render = std::bit_cast<int32_t>(frame);
         event.backend = uevr::native_frame::Backend::d3d12;
-        event.runtime = uevr::native_frame::Runtime::openxr;
+        event.runtime = runtime && runtime->is_openvr() ? uevr::native_frame::Runtime::openvr : uevr::native_frame::Runtime::openxr;
         event.current_generation = current ? current->generation : 0;
         event.resource_checks_ran = true;
         event.current_rhi = current ? reinterpret_cast<uintptr_t>(current->rhi_texture) : 0;
@@ -30147,18 +30198,29 @@ void FFakeStereoRenderingHook::pre_render_dune_frame(
     static thread_local std::optional<uevr::dune_frame::FamilyFrame> last_frame{};
     static thread_local uint64_t last_generation{};
     static thread_local std::optional<uevr::dune_frame::MonoTicket> last_mono_ticket{};
-    if (last_frame == candidate && last_generation == generation && last_mono_ticket == mono_ticket) { return; }
+    static thread_local uint64_t last_openvr_runtime{}, last_openvr_pose_epoch{};
     // Mono consumes the pose/projection of this exact family, not an artificially
     // shifted legacy stereo frame. Native Fix retains its existing compensation.
     const auto frame = mono ? candidate->frame : candidate->frame + g_hook->get_frame_delay_compensation();
+    uint64_t openvr_runtime{}, openvr_pose_epoch{};
+    if (auto* runtime = VR::get()->get_runtime(); runtime->is_openvr()) {
+        const auto pose = static_cast<runtimes::OpenVR*>(runtime)->exact_pose(frame);
+        if (!pose) { return; }
+        openvr_runtime = pose->runtime;
+        openvr_pose_epoch = pose->epoch;
+    }
+    if (last_frame == candidate && last_generation == generation && last_mono_ticket == mono_ticket &&
+        last_openvr_runtime == openvr_runtime && last_openvr_pose_epoch == openvr_pose_epoch) { return; }
     if (!DuneFrameCommands::enqueue(reinterpret_cast<uintptr_t>(graph),
-            frame, generation, mono_ticket)) {
+            frame, generation, mono_ticket, openvr_runtime, openvr_pose_epoch)) {
         SPDLOG_WARN_ONCE("[Dune][FrameHandoff] No validated unowned RHI tail command; retaining poses without a speculative scan");
         return;
     }
     last_frame = candidate;
     last_generation = generation;
     last_mono_ticket = mono_ticket;
+    last_openvr_runtime = openvr_runtime;
+    last_openvr_pose_epoch = openvr_pose_epoch;
     g_hook->note_prerender_viewfamily_seen();
 }
 
