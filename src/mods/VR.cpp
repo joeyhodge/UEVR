@@ -8579,6 +8579,7 @@ void VR::on_present() {
 
 void VR::on_post_present() {
     utility::pacing::ScopedEvent pacing_post_present{utility::pacing::Stage::post_present};
+    FrameMark;
     FrameMarkNamed("Present");
     ZoneScopedN(__FUNCTION__);
 
