@@ -48,6 +48,7 @@ void run(Require require) {
     write(controller, base + controller_vtable);
     write(controller + 8, match);
     write(controller + 0x288, scene);
+    write(match + 0x40, 0u);
     write(match + 0xd0, 0u);
     write(match + 0x8694, 7u);
     write(controller + 0x320, 0u);
@@ -146,6 +147,14 @@ void run(Require require) {
         if (r.preset == Preset::overhead) { require(delta.dolly_delta == 400, "overhead trim"); }
         else if (r.preset != Preset::ballpark) { require(delta.dolly_delta == 0, "good preset was changed"); }
     }
+    for (uint32_t stadium = 0; stadium <= std::size(ballpark_cases); ++stadium) {
+        write(match + 0x40, stadium);
+        sample = source(ballpark_rig(stadium));
+        const auto proof = get();
+        require(candidate(sample.pose.location) && proof.status == Status::unchanged && proof.view == Preset::ballpark,
+            "direct pitching did not recognize a compiled stadium case");
+    }
+    write(match + 0x40, 0u);
 
     constexpr uintptr_t wrapper = 0x200d00000, alternate = 0x200e00000, input = 0x200f00000;
     const std::array wrapped{controller, controller, alternate, match, scene};
@@ -224,6 +233,82 @@ void run(Require require) {
         const auto expected = r.preset == Preset::ballpark ? -60.0f : r.preset == Preset::overhead ? 400.0f : 0.0f;
         require(placed.dolly_delta == expected, "regular wrapper changed a trim's amount or scope");
     }
+
+    // December 19 live failure: the selected child really was case 4, but
+    // this stadium's camera did not resemble the one previously hardcoded.
+    write(match + 0x40, 2u);
+    write(controller + 0x10, 4u);
+    sample = source(ballpark_rig(2));
+    const std::array alternate_packet{-114.759132385f, 48.430297852f, -1099.965332031f, 1.0f,
+        16.690971375f, 5.405204773f, 57.563232422f, 1.0f, 0.03314333409f};
+    write(controller + 0x50, alternate_packet);
+    require(candidate(sample.pose.location), "live stadium-2 By Ballpark was filtered before owner validation");
+    const auto alternate_proof = get();
+    require(alternate_proof.status == Status::unchanged && alternate_proof.view == Preset::ballpark && alternate_proof.role == 0,
+        "live stadium-2 By Ballpark owner was rejected");
+    constexpr float alternate_baseline = 9195.96f, alternate_lift = 30.09f;
+    Tunings alternate_tuning{{-250, 100}, {1600, 70}};
+    require(adjust(alternate_proof, sample, alternate_baseline, alternate_lift, alternate_tuning).dolly_delta == -250,
+        "By Ballpark dolly slider did not move the live stadium-2 camera");
+    alternate_tuning.ballpark = {0, 85};
+    require(adjust(alternate_proof, sample, alternate_baseline, alternate_lift, alternate_tuning).dolly_delta > 0,
+        "By Ballpark tighter FOV did not move toward the authored focus");
+    alternate_tuning.ballpark = {0, 115};
+    require(adjust(alternate_proof, sample, alternate_baseline, alternate_lift, alternate_tuning).dolly_delta < 0,
+        "By Ballpark wider FOV did not move back from the authored focus");
+    write(match + 0x40, 1u);
+    require(!adjust(get(), sample, alternate_baseline, alternate_lift, alternate_tuning).applied(),
+        "another stadium's authored packet authorized the slider");
+    write(match + 0x40, 2u);
+    write(controller + 0x10, 6u);
+    require(!adjust(get(), sample, alternate_baseline, alternate_lift, alternate_tuning).applied(),
+        "a stale stadium pose overrode the selected Normal preset");
+    write(controller + 0x10, 0x104u);
+    require(!adjust(get(), sample, alternate_baseline, alternate_lift, alternate_tuning).applied(),
+        "an unrelated selector aliased a byte-sized preset");
+    write(controller + 0x10, 4u);
+    bool first_stadium_read = true;
+    const auto changed_stadium = [&](uintptr_t address, void* data, size_t size) {
+        if (!read(address, data, size)) { return false; }
+        if (address == match + 0x40 && size == sizeof(uint32_t) && !std::exchange(first_stadium_read, false)) {
+            const uint32_t changed = 1;
+            std::memcpy(data, &changed, sizeof(changed));
+        }
+        return true;
+    };
+    require(observe(changed_stadium, layout, sample, world, live).status == Status::different_view,
+        "stadium replacement was not rechecked");
+    write(subsystem + 0x65, uint8_t{1});
+    require(!adjust(get(), sample, alternate_baseline, alternate_lift, alternate_tuning).applied(),
+        "stadium-specific TV placement moved a replay");
+    write(subsystem + 0x65, uint8_t{0});
+    write(controller + 0x320, 2u);
+    require(!adjust(get(), sample, alternate_baseline, alternate_lift, alternate_tuning).applied(),
+        "stadium-specific TV placement moved a ball-follow view");
+    write(controller + 0x320, 0u);
+
+    // Every compiled stadium entry, including the shared cases and fallback,
+    // must admit its actual camera, while keeping the other TV sliders local.
+    for (uint32_t stadium = 0; stadium <= std::size(ballpark_cases); ++stadium) {
+        write(match + 0x40, stadium);
+        sample = source(ballpark_rig(stadium));
+        const auto proof = get();
+        const auto lift = (std::max)(0.0f, 175.0f - sample.pose.location[2] + 9198.0f *
+            (sample.pose.location[2] - sample.look_at[2]) / sample.focus_distance);
+        require(candidate(sample.pose.location) && proof.status == Status::unchanged && proof.view == Preset::ballpark,
+            "regular pitching did not recognize a compiled stadium case");
+        require(adjust(proof, sample, 9198, lift, {{-250, 100}, {1600, 70}}).dolly_delta == -250,
+            "a stadium's By Ballpark slider was inactive or read Overhead tuning");
+    }
+    write(match + 0x40, 2u);
+    sample = source(ballpark_rig(2));
+    require(adjust(get(), sample, 8800, 30, {{-250, 100}, {0, 100}}).dolly_delta == -250,
+        "a safe automatic baseline outside the old absolute band disabled By Ballpark");
+    require(adjust(get(), sample, 8000, 30, {{dolly_min_cm, 130}, {0, 100}}).dolly_delta == ballpark_min_dolly - 8000,
+        "a changed baseline extended the existing ballpark rearward travel envelope");
+    require(!adjust(get(), sample, 4000, 30, {{-250, 100}, {0, 100}}).applied(),
+        "an unrelated baseline outside the ballpark travel envelope moved");
+    write(match + 0x40, 0u);
 
     Tunings tuning{{-250, 100}, {950, 100}};
     constexpr float overhead_baseline = 7189.26f;

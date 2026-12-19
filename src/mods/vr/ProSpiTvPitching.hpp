@@ -90,6 +90,12 @@ bool verify_contract(Read read, const trace::native::Layout& layout) noexcept {
         {0x06f71663, "33c08983200300008883b8040000"},
         {0x06f74f20, "89832003000083fd03750889ab20030000eb0b83fd04750689ab20030000"},
         {0x0698f4c5, "8b43104883c4205bc3"},
+        // Preset 4 selects its authored rig by the current match's stadium ID.
+        {0x069907b1, "440fb6c38bd78b4840e8a1e4ffff"},
+        {0x0698eca8, "8b84b2e0f398064803c2ffe0"},
+        {0x0698f3e0, "b4ec9806f1ec98062eed98066bed980653ef9806a8ed9806e5ed980622ee98065fee98069cee980643f39806d9ee980616ef9806"},
+        {0x0698ef53, "4183ff150f87a9030000428b8cba14f498064803caffe1"},
+        {0x0698f414, "06f398066aef9806a7ef9806e4ef980621f098065ef098069bf09806d8f0980615f1980652f198068ff19806ccf1980609f2980646f2980646f2980646f2980646f2980646f29806a7ef9806fdf2980683f29806c0f29806"},
         // The game compares local side with the half-inning's batting side.
         {0x06cc5a03, "488b4f50e8e4ae54ff84c00f8438030000"},
         {0x0621093d, "33ff488bcb39bb6c040000400f94c733d2e8ed1f82ff3bc7740980bb68860000007471"},
@@ -119,8 +125,7 @@ struct Rig {
     float vertical_degrees{};
 };
 
-// Exact native table entries matched to the five recorded views. They are not
-// generic stadium guesses, nor proof of the active mode.
+// The default By Ballpark rig and the other four authored TV presets.
 inline constexpr Rig rigs[]{
     {Preset::ballpark, {-1032.2000f, -11003.9087f, 492.1078f}, {187.7802f, 1137.4231f, 43.0023f}, std::bit_cast<float>(0x3fff9d5eu)},
     {Preset::close, {-565.5950f, -10762.9260f, 500.0f}, {137.3160f, 2287.8080f, -27.5630f}, std::bit_cast<float>(0x3fcccbb8u)},
@@ -129,30 +134,65 @@ inline constexpr Rig rigs[]{
     {Preset::side, {-1043.0500f, -10993.1494f, 538.6000f}, {38.6300f, 273.1500f, 63.0500f}, std::bit_cast<float>(0x4007be77u)},
 };
 
+// Exact cases of the native stadium switch at RVA 0x0698ef53, in cm/degrees.
+// The switch has 22 entries (some share a rig), with case 0 as its fallback.
+// Geometry admits observation only; the live match, selected child and packet
+// below still authorize movement.
+inline constexpr Rig ballpark_variants[]{
+    rigs[0],
+    {Preset::ballpark, {-1056.6168f, -11000.8850f, 597.1005f}, {224.6669f, 1471.2537f, -7.4553f}, std::bit_cast<float>(0x40023d3eu)},
+    {Preset::ballpark, {-1147.5913f, -10999.6533f, 484.3030f}, {166.9097f, 575.6323f, 54.0520f}, std::bit_cast<float>(0x3ff3118cu)},
+    {Preset::ballpark, {-1069.5461f, -11011.2012f, 612.1865f}, {205.8627f, 1201.6821f, 13.4287f}, std::bit_cast<float>(0x3ffa1a82u)},
+    {Preset::ballpark, {-1009.0000f, -11315.9998f, 657.0000f}, {388.0000f, 2942.9999f, -89.0000f}, std::bit_cast<float>(0x40046d1eu)},
+    {Preset::ballpark, {-1042.9885f, -10992.5647f, 624.0000f}, {105.8928f, 271.0000f, 35.0000f}, std::bit_cast<float>(0x3ff27b0bu)},
+    {Preset::ballpark, {-1322.2855f, -11005.0989f, 648.1817f}, {393.7425f, 2123.5681f, -54.0040f}, std::bit_cast<float>(0x40080008u)},
+    {Preset::ballpark, {-1216.2411f, -10996.3770f, 548.1597f}, {132.8584f, 312.5671f, 61.2495f}, std::bit_cast<float>(0x40010ab7u)},
+    {Preset::ballpark, {-1075.2872f, -11000.4993f, 537.0002f}, {360.0105f, 2663.1030f, -57.7911f}, std::bit_cast<float>(0x40022cf5u)},
+    {Preset::ballpark, {-1043.1450f, -11001.8542f, 526.8932f}, {182.7958f, 985.8435f, 31.7846f}, std::bit_cast<float>(0x3fe91623u)},
+    {Preset::ballpark, {-982.1338f, -11105.7031f, 509.9125f}, {157.9875f, 835.1379f, 42.7859f}, std::bit_cast<float>(0x3ffc4999u)},
+    {Preset::ballpark, {-985.6291f, -11004.5642f, 627.8890f}, {136.9320f, 652.5964f, 43.6228f}, std::bit_cast<float>(0x40054fcau)},
+    {Preset::ballpark, {-1266.9279f, -10984.1174f, 525.3090f}, {346.9498f, 1926.8188f, 8.3056f}, std::bit_cast<float>(0x400655b4u)},
+    {Preset::ballpark, {-1039.0769f, -11000.1331f, 472.6871f}, {285.0900f, 1945.6970f, 7.4449f}, std::bit_cast<float>(0x3fffffefu)},
+    {Preset::ballpark, {-1110.5300f, -11007.8796f, 492.1078f}, {157.4600f, 640.0600f, 42.6400f}, std::bit_cast<float>(0x40066666u)},
+    {Preset::ballpark, {-1066.4026f, -11001.5442f, 553.7857f}, {292.2609f, 1974.8596f, -28.9137f}, std::bit_cast<float>(0x3ffb219bu)},
+    {Preset::ballpark, {-1110.5300f, -11007.8796f, 575.0000f}, {157.4600f, 640.0600f, 42.6400f}, std::bit_cast<float>(0x40066666u)},
+};
+inline constexpr uint8_t ballpark_cases[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 13, 13, 13, 2, 14, 15, 16};
+
+inline constexpr const Rig& ballpark_rig(uint32_t stadium) noexcept {
+    return ballpark_variants[stadium < std::size(ballpark_cases) ? ballpark_cases[stadium] : 0];
+}
+
 inline constexpr bool tunable(Preset preset) noexcept {
     return preset == Preset::ballpark || preset == Preset::overhead;
 }
 
 inline bool candidate(const Vector& origin) noexcept {
-    return std::any_of(std::begin(rigs), std::end(rigs), [&](const Rig& rig) {
-        return tunable(rig.preset) && trace::distance(origin, rig.origin) < 2.0f;
+    return trace::distance(origin, rigs[3].origin) < 2.0f ||
+        std::any_of(std::begin(ballpark_variants), std::end(ballpark_variants), [&](const Rig& rig) {
+        return std::abs(origin[1] - rig.origin[1]) < 2.0f && trace::distance(origin, rig.origin) < 2.0f;
     });
 }
 
-inline Preset preset(const trace::NativeSource& native) noexcept {
+inline std::optional<float> vertical_degrees(const trace::NativeSource& native) noexcept {
     if (!trace::valid_source(native) || !native.pose.aspect_valid ||
         !std::isfinite(native.pose.aspect) || native.pose.aspect <= 0.1f || native.pose.aspect >= 10) {
-        return Preset::unknown;
+        return {};
     }
     constexpr float rad = 0.017453292519943295f;
-    const float degrees = 2 * std::atan(std::tan(native.pose.fov * rad * 0.5f) / native.pose.aspect) / rad;
+    return 2 * std::atan(std::tan(native.pose.fov * rad * 0.5f) / native.pose.aspect) / rad;
+}
+
+inline bool matches_rig(const trace::NativeSource& native, const Rig& rig, float degrees) noexcept {
+    return trace::distance(native.pose.location, rig.origin) <= 0.1f &&
+        std::abs(degrees - rig.vertical_degrees) <= 0.003f &&
+        (trace::distance(native.look_at, rig.target) < 0.1f ||
+            (rig.preset == Preset::side && trace::distance(native.look_at, {68.63f, 273.15f, 63.05f}) < 0.1f));
+}
+
+inline Preset fixed_preset(const trace::NativeSource& native, float degrees) noexcept {
     for (const auto& rig : rigs) {
-        if (trace::distance(native.pose.location, rig.origin) > 0.1f ||
-            std::abs(degrees - rig.vertical_degrees) > 0.003f) { continue; }
-        if (trace::distance(native.look_at, rig.target) < 0.1f ||
-            (rig.preset == Preset::side && trace::distance(native.look_at, {68.63f, 273.15f, 63.05f}) < 0.1f)) {
-            return rig.preset;
-        }
+        if (rig.preset != Preset::ballpark && matches_rig(native, rig, degrees)) { return rig.preset; }
     }
     return Preset::unknown;
 }
@@ -220,8 +260,9 @@ template <class Read, class Live>
 Evidence observe(Read read, const trace::native::Layout& layout, const trace::NativeSource& source,
     uintptr_t world, Live live) {
     if (!supported(layout)) { return {Status::unsupported}; }
-    const auto view = preset(source);
-    if (view == Preset::unknown) { return {Status::different_view}; }
+    const auto degrees = vertical_degrees(source);
+    if (!degrees) { return {Status::different_view}; }
+    Preset view{};
 
     trace::native::Snapshot<Read, 40> s{read};
     const auto base = layout.base;
@@ -278,10 +319,24 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
             input_header[0] != base + regular_input_vtable || input_header[1] != match ||
             !s.value(input + 0x50, local_side) || local_side > 1 ||
             !s.value(match + 0x46c, batting_flag) || batting_flag > 1 || local_side == uint32_t(batting_flag == 0) ||
-            !s.value(controller + 0x10, authored_id) || authored_id != uint32_t(view)) {
+            !s.value(controller + 0x10, authored_id) || authored_id < uint32_t(Preset::ballpark) ||
+            authored_id > uint32_t(Preset::side)) {
             return {Status::not_ready, view, frame, role};
         }
+        // The selected primary child identifies the preset, not a sampled pose
+        // from a particular ballpark. Validate its current stadium's rig too.
+        view = static_cast<Preset>(authored_id);
     } else if (role != 7 || !s.value(match + 0xd0, mode) || mode == 1) {
+        return {Status::not_ready, view, frame, role};
+    } else {
+        view = fixed_preset(source, *degrees);
+        if (view == Preset::unknown) { view = Preset::ballpark; }
+    }
+    if (view == Preset::ballpark) {
+        uint32_t stadium{};
+        if (!s.value(match + 0x40, stadium)) { return {Status::no_owner, view}; }
+        if (!matches_rig(source, ballpark_rig(stadium), *degrees)) { return {Status::different_view, view}; }
+    } else if (regular && !matches_rig(source, rigs[uint32_t(view) - uint32_t(Preset::ballpark)], *degrees)) {
         return {Status::not_ready, view, frame, role};
     }
     if (!trace::native::pointer(source.camera_manager) || !s.value(source.camera_manager + camera_cut_flags, cuts) ||
@@ -290,8 +345,8 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
     if (!s.value(controller + 0x50, packet)) { return {Status::no_owner, view}; }
     const Vector origin{10*packet[0], 10*packet[2], 10*packet[1]};
     const Vector aim{10*packet[4], 10*packet[6], 10*packet[5]};
-    constexpr float degrees = 57.29577951308232f;
-    const auto hfov = 2 * std::atan(std::tan(packet[8] * 0.5f) * source.pose.aspect) * degrees;
+    constexpr float radians_to_degrees = 57.29577951308232f;
+    const auto hfov = 2 * std::atan(std::tan(packet[8] * 0.5f) * source.pose.aspect) * radians_to_degrees;
     if (!trace::finite(origin) || !trace::finite(aim) || !std::isfinite(hfov) ||
         trace::distance(origin, source.pose.location) >= 0.25f ||
         trace::distance(aim, source.look_at) >= 0.25f || std::abs(hfov - source.pose.fov) >= 0.01f) {
@@ -309,6 +364,10 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
 
 inline constexpr int32_t dolly_min_cm = -1200, dolly_max_cm = 1600;
 inline constexpr int32_t fov_min_percent = 70, fov_max_percent = 130;
+// Retain the previous total By Ballpark travel envelope, even when the
+// automatic baseline differs from the originally recorded stadium.
+inline constexpr float ballpark_min_dolly = 9100.0f + dolly_min_cm;
+inline constexpr float ballpark_max_dolly = 9250.0f + dolly_max_cm;
 
 struct Tuning {
     int32_t dolly_cm{}, fov_percent{100};
@@ -343,7 +402,7 @@ inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& sourc
     }
     const bool ballpark = proof.view == Preset::ballpark;
     const auto tuning = clamp_tuning(ballpark ? tunings.ballpark : tunings.overhead);
-    const bool expected = ballpark ? dolly >= 9100 && dolly <= 9250 : dolly >= 7100 && dolly <= 7275;
+    const bool expected = ballpark ? dolly >= ballpark_min_dolly && dolly <= ballpark_max_dolly : dolly >= 7100 && dolly <= 7275;
     if (!expected || lift < 0 || lift > 80) {
         return {0, Status::different_view};
     }
@@ -361,8 +420,10 @@ inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& sourc
     }
     const auto drop = (source.pose.location[2] - source.look_at[2]) / source.focus_distance;
     if (!std::isfinite(requested) || !std::isfinite(drop) || drop <= 0) { return {0, Status::clearance_needed}; }
-    const auto back = (std::max)(0.0f, dolly + float(dolly_min_cm));
-    const auto front = (std::min)({dolly + float(dolly_max_cm), source.focus_distance - 1400.0f,
+    const auto back = (std::max)(ballpark ? ballpark_min_dolly : 0.0f, dolly + float(dolly_min_cm));
+    const auto forward_limit = dolly + float(dolly_max_cm);
+    const auto front = (std::min)({ballpark ? (std::min)(ballpark_max_dolly, forward_limit) : forward_limit,
+        source.focus_distance - 1400.0f,
         (source.pose.location[2] + lift - 120.0f) / drop});
     if (!std::isfinite(front) || front < dolly) { return {0, Status::clearance_needed}; }
     const auto target = std::clamp(requested, back, front);
