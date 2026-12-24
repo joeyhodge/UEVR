@@ -1,22 +1,28 @@
 #pragma once
 
 #include "ProSpiNativeFocusGuard.hpp"
+#include "EBaseballSlowShots.hpp"
 
 namespace uevr::prospi::focus_guard {
 
 enum class AuthoredScope : uint8_t {
     presentation, near_home_crossing, interview_repair, dugout_repair, home_pan_repair,
     dugout_entry_repair, upward_home_repair, podium_closeup_repair, low_infield_closeup_repair,
-    first_base_corner_repair, first_base_dugout_repair, automatic_window, outward_outfield, near_home_ball_follow
+    first_base_corner_repair, first_base_dugout_repair, automatic_window, outward_outfield, near_home_ball_follow,
+    center_replay
 };
 
+inline bool outfield_scope(AuthoredScope scope) noexcept {
+    return scope == AuthoredScope::outward_outfield || scope == AuthoredScope::center_replay;
+}
+
 inline bool live_stereo_window_scope(AuthoredScope scope) noexcept {
-    return scope == AuthoredScope::automatic_window || scope == AuthoredScope::outward_outfield ||
+    return scope == AuthoredScope::automatic_window || outfield_scope(scope) ||
         scope == AuthoredScope::near_home_ball_follow;
 }
 
 inline bool no_added_lift_scope(AuthoredScope scope) noexcept {
-    return scope == AuthoredScope::outward_outfield || scope == AuthoredScope::near_home_ball_follow;
+    return outfield_scope(scope) || scope == AuthoredScope::near_home_ball_follow;
 }
 
 inline bool recorded_first_base_scope(AuthoredScope scope) noexcept {
@@ -133,7 +139,7 @@ inline bool recorded_pan_target(const Request& r, const trace::NativeSource& sou
 }
 
 inline bool authored_offsets_supported(const Request& r, AuthoredScope scope) noexcept {
-    if (!recorded_pan_scope(scope) && !live_stereo_window_scope(scope)) {
+    if (scope == AuthoredScope::center_replay || (!recorded_pan_scope(scope) && !live_stereo_window_scope(scope))) {
         return r.forward_offset == 0.0f && r.right_offset == 0.0f && r.up_offset == 0.0f;
     }
     return r.forward_offset * r.forward_offset + r.right_offset * r.right_offset +
@@ -164,10 +170,12 @@ inline bool crossing_candidate(const Request& r, bool presentation_camera,
     const bool home_ball_follow = scope == AuthoredScope::near_home_ball_follow;
     return presentation_camera && r.enabled && r.prospi && r.mode == 3 && r.dolly_enabled &&
         r.sequencer_enabled && r.safety_enabled && r.automatic_source && !r.protected_camera &&
-        (outward ? r.zone == 4 : (r.zone == 1 || r.zone == 2)) && trace::valid_pose(r.camera) && r.camera.fov >= 0.5f &&
+        (outfield_scope(scope) ? r.zone == 4 : (r.zone == 1 || r.zone == 2)) && trace::valid_pose(r.camera) && r.camera.fov >= 0.5f &&
         r.camera.fov <= (scope == AuthoredScope::near_home_crossing || scope == AuthoredScope::interview_repair ||
             scope == AuthoredScope::home_pan_repair || live_stereo_window_scope(scope) ? 60.0f : 40.0f) &&
         (!outward || (r.dolly >= 2000 && outward_outfield_rig(r.camera))) &&
+        (scope != AuthoredScope::center_replay || (slow_shots::center_replay(r.camera) &&
+            r.camera.fov <= 8.1f && r.dolly >= 8700 && r.dolly <= 9350)) &&
         (!home_ball_follow || (r.zone == 1 && r.dolly >= 2000 && r.dolly <= 3150 && near_home_ball_follow_rig(r.camera))) &&
         ((scope != AuthoredScope::near_home_crossing && scope != AuthoredScope::interview_repair) || near_home_crossing_rig(r.camera)) &&
         (!dugout_scope(scope) || dugout_repair_rig(r.camera)) &&
@@ -175,7 +183,7 @@ inline bool crossing_candidate(const Request& r, bool presentation_camera,
         (!recorded_pan_scope(scope) || recorded_pan_rig(r.camera, scope)) &&
         std::abs(std::remainder(r.camera.rotation[2], 360.0f)) <= (repair_scope(scope) ? 25.0f : 0.01f) &&
         std::isfinite(r.dolly) && (scope == AuthoredScope::automatic_window ? r.dolly >= 0.0f : r.dolly > 0.0f) &&
-        r.dolly <= (outward ? 10000.0f : 8000.0f) &&
+        r.dolly <= (outfield_scope(scope) ? 10000.0f : 8000.0f) &&
         std::isfinite(r.lift) && r.lift >= 0.0f && r.lift <= 600.0f &&
         std::isfinite(r.max_lift) && r.max_lift >= r.lift && r.max_lift <= 600.0f &&
         std::isfinite(r.floor) && r.floor >= -50.0f && r.floor <= 350.0f &&
@@ -253,7 +261,7 @@ inline StereoWindow common_openvr_window(const std::array<OpenVREyeWindow, 2>& e
 inline std::optional<AuthoredProjection> project_authored_target(const Request& r,
     const trace::NativeSource& source, AuthoredScope scope, StereoWindow stereo = {}) noexcept {
     const bool live_stereo = live_stereo_window_scope(scope);
-    const bool outward = scope == AuthoredScope::outward_outfield;
+    const bool outfield = outfield_scope(scope);
     if (!trace::valid_source(source) || !source.object || !source.camera_actor || !r.camera_manager ||
         (live_stereo && (!stereo.valid() || source.focus_distance < 150.0f)) ||
         (scope == AuthoredScope::automatic_window && source.focus_distance > 4500.0f) ||
@@ -261,7 +269,7 @@ inline std::optional<AuthoredProjection> project_authored_target(const Request& 
         source.focus_distance < 100.0f || source.focus_distance >
             (dugout_scope(scope) ? 1250.0f : scope == AuthoredScope::home_pan_repair ? 6000.0f :
                 scope == AuthoredScope::near_home_crossing || scope == AuthoredScope::interview_repair ? 1000.0f :
-                outward ? 10000.0f : 8000.0f) ||
+                outfield ? 10000.0f : 8000.0f) ||
         !trace::source_matches_input(source, r.camera, r.camera_manager, r.now_ns) ||
         r.now_ns < source.time_ns || r.now_ns - source.time_ns > 50'000'000 ||
         trace::distance(source.pose.location, r.camera.location) > 1.0f ||
@@ -270,6 +278,14 @@ inline std::optional<AuthoredProjection> project_authored_target(const Request& 
         trace::angle_delta(source.pose.rotation[2], r.camera.rotation[2]) > 0.01f ||
         std::abs(source.pose.fov - r.camera.fov) > 0.1f ||
         (recorded_pan_scope(scope) && !recorded_pan_target(r, source, scope))) { return {}; }
+    if (scope == AuthoredScope::center_replay) {
+        const auto& a = source.look_at;
+        const bool mound = source.pose.fov <= 2 && std::abs(a[0]) <= 125 &&
+            a[1] >= -1975 && a[1] <= -1650 && a[2] >= 70 && a[2] <= 175;
+        const bool deep = source.pose.fov >= 6 && source.pose.fov <= 8.1f &&
+            a[0] >= 0 && a[0] <= 550 && a[1] >= -4100 && a[1] <= -3200 && a[2] >= 120 && a[2] <= 270;
+        if (!mound && !deep) { return {}; }
+    }
     if (scope == AuthoredScope::home_pan_repair &&
         (std::abs(source.look_at[0]) > 1500 || source.look_at[1] < -2000 || source.look_at[1] > 750 ||
             source.look_at[2] < -50 || source.look_at[2] > 400)) { return {}; }
@@ -405,7 +421,7 @@ inline Decision bound_authored_window(const Request& r, const trace::NativeSourc
         if (!saved_view_visible) { return out; }
         if (scope == AuthoredScope::near_home_ball_follow) {
             if (remaining > -(std::max)(50.0, double(eye_margin) + 2.0)) { return out; }
-        } else if (outward) {
+        } else if (outward || (scope == AuthoredScope::center_replay && source.pose.fov >= 6)) {
             // The ball-follow label alone does not identify the subject. Only a
             // proven crossing permits a change; a low but in-front focus does not.
             if (remaining > -double(eye_margin) - 2.0) { return out; }
@@ -414,7 +430,11 @@ inline Decision bound_authored_window(const Request& r, const trace::NativeSourc
             const double y = p.y - r.lift, bottom = (std::max)(p.half_height * 1.05, 0.57735);
             const double slack = eye_margin + stereo.rotation_slack * std::hypot(p.x, y, remaining);
             const bool lost_below = y + (std::max)(remaining, 2.0) * bottom + slack * std::hypot(1.0, bottom) < 0.0;
-            if (remaining > -2.0 && !lost_below) { return out; }
+            // The fixed mound replay can start almost on the pitcher. Only relax
+            // the vertical slack when the authored width is also severely cropped.
+            const bool mound_crop = scope == AuthoredScope::center_replay && r.lift > 0 && remaining > 0 &&
+                y < -remaining * p.half_height && p.authored_width > 1.5 * (remaining + slack) * p.half_width;
+            if (remaining > -2.0 && !lost_below && !mound_crop) { return out; }
         }
     } else if (!crossed && !clipped) { return out; }
     const double old_z = p.end_z(r.dolly, r.lift);

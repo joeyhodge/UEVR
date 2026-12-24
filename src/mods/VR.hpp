@@ -43,6 +43,7 @@
 #include "vr/ProSpiCameraFraming.hpp"
 #include "vr/ProSpiCelebrationFraming.hpp"
 #include "vr/ProSpiCameraCutGuard.hpp"
+#include "vr/EBaseballSlowShots.hpp"
 #include "vr/ProSpiCameraMatching.hpp"
 #include "vr/ProSpiBookkeeping.hpp"
 #include "vr/ProSpiCameraReturnSmoothing.hpp"
@@ -1742,6 +1743,7 @@ private:
     const ModSlider::Ptr m_match_game_fov_prospi_upper_deck_actual_min{ ModSlider::create(generate_name("MatchGameFOVProSpiUpperDeckActualMin"), 10.0f, 60.0f, 17.0f) };
     const ModSlider::Ptr m_match_game_fov_prospi_plate_high_actual_min{ ModSlider::create(generate_name("MatchGameFOVProSpiPlateHighActualMin"), 10.0f, 60.0f, 15.0f) };
     const ModSlider::Ptr m_match_game_fov_prospi_deep_outfield_actual_min{ ModSlider::create(generate_name("MatchGameFOVProSpiDeepOutfieldActualMin"), 10.0f, 60.0f, 18.0f) };
+    const ModToggle::Ptr m_prospi_slow_shot_shadows{ ModToggle::create(generate_name("ProSpiSlowShotShadows"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_telephoto_perf_override{ ModToggle::create(generate_name("MatchGameFOVProSpiTelephotoPerfOverride"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_runtime_lod_cvar_switching{ ModToggle::create(generate_name("MatchGameFOVProSpiRuntimeLODCVarSwitching"), false) };
     const ModSlider::Ptr m_match_game_fov_prospi_telephoto_perf_trigger_fov{ ModSlider::create(generate_name("MatchGameFOVProSpiTelephotoPerfTriggerFOV"), 10.0f, 40.0f, 26.0f) };
@@ -2179,7 +2181,8 @@ private:
     std::string get_current_game_camera_id();
 
     void update_fullscreen_16x9_camera_compatibility(sdk::UGameEngine* engine);
-    void update_game_fov();
+    void update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot);
+    void update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig shot, double elapsed_ms);
     void publish_prospi_camera_calibrations();
     void update_prospi_camera_trace_control();
     void clear_prospi_balanced_player_visibility_cache();
@@ -2286,6 +2289,7 @@ public:
             *m_match_game_fov_prospi_upper_deck_actual_min,
             *m_match_game_fov_prospi_plate_high_actual_min,
             *m_match_game_fov_prospi_deep_outfield_actual_min,
+            *m_prospi_slow_shot_shadows,
             *m_match_game_fov_prospi_telephoto_perf_override,
             *m_match_game_fov_prospi_runtime_lod_cvar_switching,
             *m_match_game_fov_prospi_telephoto_perf_trigger_fov,
@@ -2632,6 +2636,8 @@ private:
     ProSpiFieldMapSample m_prospi_selected_field_map_camera{};
     float m_prospi_tune_camera_dolly_distance{3000.0f};
     float m_prospi_tune_camera_projection_multiplier{1.0f};
+    uevr::prospi::slow_shots::ShadowBudget m_prospi_shadow_budget{};
+    std::atomic<uevr::prospi::slow_shots::Status> m_prospi_shadow_status{};
     bool m_prospi_telephoto_perf_baselines_valid{false};
     float m_prospi_telephoto_perf_baseline_view_distance_scale{1.0f};
     float m_prospi_telephoto_perf_baseline_static_mesh_lod_distance_scale{1.0f};

@@ -961,6 +961,8 @@ bool is_prospi_home_plate_pitch_view(
     return near_home_plate && looking_from_plate && raw_fov >= (plate_family ? 15.0f : 18.0f);
 }
 
+constexpr float prospi_outfield_pan_focus = 6500.0f;
+
 float get_prospi_outfield_ball_follow_min_dolly(float raw_fov) {
     if (raw_fov > 35.0f) {
         return 4400.0f;
@@ -971,7 +973,7 @@ float get_prospi_outfield_ball_follow_min_dolly(float raw_fov) {
     }
 
     if (raw_fov > 8.0f) {
-        return 6500.0f;
+        return prospi_outfield_pan_focus;
     }
 
     // ProSpi's ultra-telephoto outfield/gameplay cameras report tiny raw FOVs.
@@ -7981,6 +7983,9 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     }
 
     if (!get_runtime()->loaded || !is_hmd_active()) {
+        if (m_prospi_shadow_budget.pending()) {
+            update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig::none, 0);
+        }
         return;
     }
 
@@ -8001,7 +8006,11 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     publish_prospi_world_cull_settings();
 
     update_prospi_camera_trace_control();
-    update_game_fov();
+    uevr::prospi::slow_shots::Rig shadow_shot{};
+    update_game_fov(shadow_shot);
+    if (shadow_shot != uevr::prospi::slow_shots::Rig::none || m_prospi_shadow_budget.pending()) {
+        update_prospi_shot_shadows(shadow_shot, std::chrono::duration<double, std::milli>(now - previous_engine_tick).count());
+    }
     update_shf_auto_2d_mode(engine);
     update_dispatch_movie_state(engine);
     update_mixtape_auto_2d_mode(engine);
@@ -9533,7 +9542,41 @@ static bool supports_prospi_automatic_window(const VR& vr) {
         !vr.is_splitscreen_compatibility_enabled() && !vr.is_sceneview_compatibility_enabled();
 }
 
-void VR::update_game_fov() {
+void VR::update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig shot, double elapsed_ms) {
+    namespace shots = uevr::prospi::slow_shots;
+    // Resolve the exact name only at entry/exit, never keep a callable pointer
+    // across ticks, and never enqueue a write that could arrive on another cut.
+    const auto lookup = []() -> sdk::IConsoleVariable* {
+        auto* manager = sdk::FConsoleManager::get();
+        return manager ? static_cast<sdk::IConsoleVariable*>(manager->find(L"r.Shadow.TexelsPerPixel")) : nullptr;
+    };
+    const auto read = [&]() -> shots::Binding {
+        try {
+            if (auto* variable = lookup()) {
+                // Initialize the SDK's checked getter before the fallible read.
+                (void)variable->GetFloat();
+                const auto value = variable->TryGetFloat();
+                if (value && std::isfinite(*value)) { return {reinterpret_cast<uintptr_t>(variable), *value}; }
+            }
+        } catch (...) {}
+        return {};
+    };
+    const auto write = [&](uintptr_t owner, float expected, float target) {
+        try {
+            auto* variable = lookup();
+            if (!variable || reinterpret_cast<uintptr_t>(variable) != owner || variable->TryGetFloat() != expected) { return false; }
+            // Constructor priority only. Never override scalability, INI, user or console settings.
+            return variable->Set(target == shots::stock ? L"1.27324" : L"0.64", 0) && variable->TryGetFloat() == target;
+        } catch (...) { return false; }
+    };
+    const auto status = m_prospi_shadow_budget.update(shot, elapsed_ms, read, write);
+    if (status != m_prospi_shadow_status.load(std::memory_order_relaxed)) {
+        m_prospi_shadow_status.store(status, std::memory_order_relaxed);
+        SPDLOG_INFO("[ProSpi][ShotShadows] rig={} status={} tick_ms={:.2f}", int(shot), int(status), elapsed_ms);
+    }
+}
+
+void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
     ZoneScopedN("ProSpi/Update game FOV and cut framing");
     uint64_t prospi_cut_epoch{};
     if (m_match_game_fov_prospi_native_focus_guard->value() &&
@@ -12508,6 +12551,32 @@ void VR::update_game_fov() {
 
     update_prospi_telephoto_perf_override(telephoto_perf_should_apply, telephoto_perf_target);
 
+    if (is_ebaseball_pro_spirit && m_prospi_slow_shot_shadows->value() && !m_disable_vr &&
+        m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3 &&
+        m_match_game_fov_prospi_auto_camera_sequencer->value() && m_match_game_fov_dolly->value() &&
+        !prospi_calibration_applied && !prospi_tv_override_applied && !generic_camera_preset_applied &&
+        location && rotation && supports_prospi_automatic_window(*this)) {
+        using ShotCamera = uevr::prospi::slow_shots::Camera;
+        auto camera = ShotCamera::none;
+        if (prospi_preset == ProSpiCameraPreset::PlateHighTelephoto &&
+            !m_match_game_fov_prospi_plate_high_dolly_override->value()) {
+            camera = ShotCamera::high_plate;
+        } else if (prospi_preset == ProSpiCameraPreset::BehindPlateElevatedSweep &&
+            !m_match_game_fov_prospi_behind_plate_elevated_sweep_dolly_override->value()) {
+            camera = ShotCamera::elevated_sweep;
+        } else if (prospi_preset == ProSpiCameraPreset::CenterFieldTelephoto &&
+            !m_match_game_fov_prospi_center_field_dolly_override->value() &&
+            m_prospi_auto_camera_sequencer_play_mode.load(std::memory_order_relaxed) == int32_t(ProSpiPlayCameraMode::BallFollow)) {
+            camera = ShotCamera::center_follow;
+        }
+        const auto candidate = uevr::prospi::slow_shots::classify({
+            {location->x, location->y, location->z}, {rotation->x, rotation->y, rotation->z}, raw_fov, 0, 0, true}, camera);
+        if (candidate != uevr::prospi::slow_shots::Rig::none) {
+            const auto layout = m_prospi_native_focus_probe.validated_native_layout();
+            if (layout && uevr::prospi::trace::native::ebaseball_layout(*layout)) { shadow_shot = candidate; }
+        }
+    }
+
     auto crowd_visibility_target = ProSpiCrowdVisibilityTarget{
         std::clamp(m_match_game_fov_prospi_crowd_visibility_view_distance_scale->value(), 0.10f, 4.0f),
         std::clamp(m_match_game_fov_prospi_crowd_visibility_static_mesh_lod_distance_scale->value(), 0.10f, 4.0f),
@@ -13159,6 +13228,12 @@ void VR::update_game_fov() {
                     const bool outward_outfield_window = is_ebaseball_pro_spirit && play_mode == ProSpiPlayCameraMode::BallFollow &&
                         safety_zone == ProSpiCameraSafetyZone::OutfieldLow && m_match_game_fov_prospi_camera_safety_outfield_rule->value() &&
                         request.automatic_source && !prospi_calibration_applied && supports_prospi_automatic_window(*this);
+                    const bool center_replay = outward_outfield_window &&
+                        !m_match_game_fov_prospi_center_field_dolly_override->value() &&
+                        framing_status == uevr::prospi::framing::Status::accepted &&
+                        source == ProSpiAutoCameraSource::LearnedNearest && prospi_preset == ProSpiCameraPreset::CenterFieldTelephoto &&
+                        uevr::prospi::slow_shots::center_replay(focus_pose) &&
+                        !uevr::prospi::tv_pitching::candidate(focus_pose.location);
                     const bool low_home_ball_follow_window = is_ebaseball_pro_spirit && field_rule &&
                         play_mode == ProSpiPlayCameraMode::BallFollow && safety_zone == ProSpiCameraSafetyZone::FieldFloor &&
                         prospi_preset == ProSpiCameraPreset::None && request.automatic_source && !focus_settings_protected &&
@@ -13210,7 +13285,7 @@ void VR::update_game_fov() {
                                 m_match_game_fov_prospi_cinematic_camera_assist->value() || m_prospi_cutscene_segment_active,
                             .protected_camera = (home_plate_pitch_view && !home_pan_presentation) || third_base_outfield_line_replay_camera ||
                                 play_mode == ProSpiPlayCameraMode::AerialEstablishing ||
-                                framing_status == uevr::prospi::framing::Status::accepted ||
+                                (framing_status == uevr::prospi::framing::Status::accepted && !center_replay) ||
                                 (recorded && !recorded_first_base &&
                                     (dugout_celebration_tracking_camera || pre_celebration_line_camera)),
                             .home_pan = home_pan_presentation,
@@ -13222,8 +13297,9 @@ void VR::update_game_fov() {
                                 prospi_preset != ProSpiCameraPreset::HomePlateWaistHighReverse &&
                                 prospi_preset != ProSpiCameraPreset::TVBroadcast && supports_prospi_automatic_window(*this),
                             .ball_follow = play_mode == ProSpiPlayCameraMode::BallFollow,
-                            .allow_outward_outfield = outward_outfield_window,
+                            .allow_outward_outfield = outward_outfield_window && !center_replay,
                             .allow_near_home_ball_follow = low_home_ball_follow_window,
+                            .center_replay_ceiling = center_replay ? prospi_outfield_pan_focus * (1.0f - scale) : 0.0f,
                         };
                         if (const auto selected = uevr::prospi::repair::select(prospi_framing_repair)) {
                             prospi_native_layout = m_prospi_native_focus_probe.validated_native_layout().value_or(
@@ -13366,12 +13442,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
     const auto base_forward = m_camera_forward_offset->value(), base_up = m_camera_up_offset->value();
     const auto repair_scope = snapshot ? uevr::prospi::repair::select(snapshot->framing_repair) : std::nullopt;
     const bool live_stereo_window = repair_scope && uevr::prospi::focus_guard::live_stereo_window_scope(*repair_scope);
-    const bool outward_outfield = repair_scope == uevr::prospi::focus_guard::AuthoredScope::outward_outfield;
+    const bool outfield = repair_scope && uevr::prospi::focus_guard::outfield_scope(*repair_scope);
     const bool repair_enabled = repair_scope && (!live_stereo_window || supports_prospi_automatic_window(*this)) &&
         snapshot->framing_repair.rendering_method == m_rendering_method->value() &&
         uevr::prospi::repair::matches_offsets(snapshot->framing_repair, base_forward, legacy.right, base_up) &&
         m_match_game_fov_prospi_camera_safety_guard->value() &&
-        (outward_outfield ? m_match_game_fov_prospi_camera_safety_outfield_rule->value() : m_match_game_fov_prospi_camera_safety_field_rule->value()) &&
+        (outfield ? m_match_game_fov_prospi_camera_safety_outfield_rule->value() : m_match_game_fov_prospi_camera_safety_field_rule->value()) &&
         m_match_game_fov_prospi_camera_safety_dolly_cap_strength->value() == 1 &&
         !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_actual_clamp->value() &&
         !m_match_game_fov_prospi_cinematic_camera_assist->value();
@@ -13420,8 +13496,8 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 if (const auto runtime = get_runtime(); runtime && runtime->is_openxr()) {
                     std::shared_lock pose_lock{runtime->pose_mtx, std::defer_lock};
                     // This scope relies on the full pose/optics pair. OpenXR publishes pose before optics.
-                    const bool stable_pose = repair_scope != uevr::prospi::focus_guard::AuthoredScope::near_home_ball_follow ||
-                        pose_lock.try_lock();
+                    const bool stable_pose = (repair_scope != uevr::prospi::focus_guard::AuthoredScope::near_home_ball_follow &&
+                        repair_scope != uevr::prospi::focus_guard::AuthoredScope::center_replay) || pose_lock.try_lock();
                     std::shared_lock lock{runtime->eyes_mtx, std::defer_lock};
                     if (stable_pose && lock.try_lock()) {
                         const auto left_offset = glm::length(glm::vec3{runtime->eyes[0][3]});
@@ -16767,6 +16843,17 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
                 if (is_prospi_executable() &&
                     ImGui::CollapsingHeader("ProSpi Telephoto Performance", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (is_ebaseball_pro_spirit_variant()) {
+                        using ShadowStatus = uevr::prospi::slow_shots::Status;
+                        m_prospi_slow_shot_shadows->draw("Slow Shot Shadow Relief (Experimental)");
+                        const auto status = m_prospi_shadow_status.load(std::memory_order_relaxed);
+                        if (m_prospi_slow_shot_shadows->value()) {
+                            ImGui::TextWrapped("Mode 3 Native: after sustained slow frames on a high backstop shot or center-field replay, lower per-object shadow resolution so small distant shadows fade sooner. Near shadows can soften. Restores on exit.");
+                            if (status == ShadowStatus::active) { ImGui::TextUnformatted("Shadow relief active"); }
+                            if (status == ShadowStatus::declined) { ImGui::TextUnformatted("Unavailable or non-default shadow setting; skipped"); }
+                        }
+                        if (status == ShadowStatus::restore_pending) { ImGui::TextUnformatted("Shadow restore pending"); }
+                    }
                     m_match_game_fov_prospi_telephoto_perf_override->draw("Enable Telephoto Performance Profile");
                     if (m_match_game_fov_prospi_telephoto_perf_override->value()) {
                         m_match_game_fov_prospi_runtime_lod_cvar_switching->draw("Allow Runtime LOD CVar Switching (May Hitch)");

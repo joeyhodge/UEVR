@@ -13,7 +13,8 @@ enum class Reason : uint8_t {
     off, unchanged, protected_controls, unsupported_rig, source_unavailable,
     source_mismatch, no_safe_endpoint, interview_focus, dugout_focus, dugout_height, release_hold,
     home_pan_focus, home_pan_height, dugout_entry, upward_home, podium_closeup, low_infield_closeup,
-    first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus, near_home_ball_follow_focus
+    first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus, near_home_ball_follow_focus,
+    center_replay_focus
 };
 inline const char* reason_name(Reason reason) noexcept {
     switch (reason) {
@@ -38,6 +39,7 @@ inline const char* reason_name(Reason reason) noexcept {
     case Reason::automatic_focus: return "Current authored framing recovered automatically";
     case Reason::outward_outfield_focus: return "Outward outfield overshoot corrected";
     case Reason::near_home_ball_follow_focus: return "Low home-plate pan overshoot corrected";
+    case Reason::center_replay_focus: return "Center-field replay focus corrected";
     default: return "Off / unsupported build";
     }
 }
@@ -51,6 +53,7 @@ struct Request {
     bool allow_automatic_window{};
     focus_guard::StereoWindow stereo_window{};
     bool ball_follow{}, allow_outward_outfield{}, allow_near_home_ball_follow{};
+    float center_replay_ceiling{};
 };
 struct Decision {
     Reason reason{};
@@ -103,7 +106,7 @@ inline focus_guard::Request geometry(const Request& r, const trace::Pose& input,
     float dolly, float lift, focus_guard::AuthoredScope selected) noexcept {
     auto c = r.camera;
     c.camera = input; c.now_ns = now; c.dolly = dolly; c.lift = lift;
-    if (selected == focus_guard::AuthoredScope::outward_outfield) {
+    if (focus_guard::outfield_scope(selected)) {
         c.floor = r.legacy_floor;
     } else {
         c.floor = selected == focus_guard::AuthoredScope::automatic_window ? (std::max)(r.field_floor, r.legacy_floor) : r.field_floor;
@@ -154,6 +157,13 @@ inline std::optional<focus_guard::AuthoredScope> select(const Request& r) noexce
     if (!valid_request(r)) { return {}; }
     if (r.ball_follow) {
         // Ball follow bypasses the general repairs. Each admitted rig needs its own proof.
+        if (r.center_replay_ceiling > 0) {
+            constexpr auto replay = focus_guard::AuthoredScope::center_replay;
+            const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, replay);
+            if (r.center_replay_ceiling >= 5400 && r.center_replay_ceiling <= 6500 &&
+                focus_guard::crossing_candidate(c, true, replay)) { return replay; }
+            return {};
+        }
         if (r.allow_near_home_ball_follow && std::isfinite(r.field_floor) && r.legacy_floor == r.field_floor) {
             constexpr auto home = focus_guard::AuthoredScope::near_home_ball_follow;
             const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, home);
@@ -219,6 +229,16 @@ inline Decision evaluate(const Request& r, const trace::NativeSource& native, fl
     if (!correction.applied()) { out.reason = Reason::unchanged; return out; }
     out.dolly = correction.dolly; out.lift = correction.lift; out.applied = true;
     switch (*selected) {
+    case focus_guard::AuthoredScope::center_replay:
+        // Continue the surrounding pan's ceiling through the 8-degree lens
+        // boundary only when the learned distance crossed the deeper target.
+        if (native.pose.fov >= 6 && r.center_replay_ceiling < out.dolly &&
+            window_contains(r, native, r.center_replay_ceiling, 0, eye_margin)) {
+            out.dolly = r.center_replay_ceiling;
+            out.lift = 0;
+        }
+        out.reason = Reason::center_replay_focus;
+        return out;
     case focus_guard::AuthoredScope::dugout_entry_repair: out.reason = Reason::dugout_entry; return out;
     case focus_guard::AuthoredScope::upward_home_repair: out.reason = Reason::upward_home; return out;
     case focus_guard::AuthoredScope::podium_closeup_repair: out.reason = Reason::podium_closeup; return out;
@@ -249,7 +269,7 @@ public:
         const auto change = shot::compare(m_identity, identity);
         const auto selected = select(r);
         const auto live_scope = selected && focus_guard::live_stereo_window_scope(*selected) ? *selected : focus_guard::AuthoredScope::presentation;
-        const bool outward = live_scope == focus_guard::AuthoredScope::outward_outfield;
+        const bool outward = focus_guard::outfield_scope(live_scope);
         const Context context{r.rendering_method, outward ? r.legacy_floor : r.field_floor, r.camera.max_lift, r.camera.base_fov, r.smoothing, r.home_pan,
             r.recorded_pan, r.camera.forward_offset, r.camera.right_offset, r.camera.up_offset,
             live_scope};

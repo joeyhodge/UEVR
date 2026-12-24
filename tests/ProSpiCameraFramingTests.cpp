@@ -3,6 +3,7 @@
 #include "mods/vr/ProSpiAuthoredTargetGuard.hpp"
 #include "ProSpiAuthoredFramingTests.hpp"
 #include "EBaseballFramingRepairTests.hpp"
+#include "EBaseballSlowShotTests.hpp"
 #include "EBaseballHomePanFramingTests.hpp"
 #include "ProSpiBookkeepingTests.hpp"
 #include "ProSpiSubjectFramingTests.hpp"
@@ -1552,6 +1553,7 @@ int main(int argc, char** argv) {
         view_focus_guards(); crossing_focus_guards();
         prospi_authored_framing_tests::run([](bool passed, const char* message) { require(passed, message); });
         ebaseball_framing_tests::run([](bool passed, const char* message) { require(passed, message); });
+        ebaseball_slow_shot_tests::run([](bool passed, const char* message) { require(passed, message); });
         ebaseball_home_pan_tests::run([](bool passed, const char* message) { require(passed, message); });
         std::cout << "eBaseball final framing: automatic-calibration, rolled stereo windows, ownership/cache and 4000 geometry trials passed\n";
         captured_interview_crossings(read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-20261101-interview-crossing.json"));
