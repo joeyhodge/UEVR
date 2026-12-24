@@ -12,7 +12,95 @@ namespace cg = uevr::prospi::cut_guard;
 namespace tv = uevr::prospi::tv_pitching;
 namespace helpers = ebaseball_framing_tests;
 
+template<class Expect> void check_corner_pans(Expect expect) {
+    using Scope = uevr::prospi::focus_guard::AuthoredScope;
+    struct Sample {
+        Scope scope;
+        float pitch, yaw, fov, dolly, lift, focus;
+        tr::Vector point;
+    };
+    // One sample between two good dugout solutions, then the full pitcher pan.
+    constexpr Sample shots[]{
+        {Scope::corner_dugout,4.57336f,118.47099f,24.83382f,889.50f,38.73641f,515.987f,{1738.815f,1288.389f,103.602f}},
+        {Scope::corner_pitcher,1.50355f,47.12975f,17.00654f,5529.058f,270.063f,5726.903f,{-105.098f,-1804.219f,200.268f}},
+        {Scope::corner_pitcher,1.50917f,46.60518f,16.93743f,5532.876f,270.803f,5770.000f,{-37.259f,-1808.761f,201.964f}},
+        {Scope::corner_pitcher,1.52892f,46.17855f,16.84282f,5538.703f,272.686f,5787.443f,{5.876f,-1825.840f,204.418f}},
+        {Scope::corner_pitcher,1.53979f,46.19683f,16.83974f,5538.688f,273.849f,5788.587f,{5.315f,-1823.758f,205.547f}},
+        {Scope::corner_pitcher,1.51845f,46.54732f,16.72965f,5544.986f,272.037f,5842.957f,{17.114f,-1759.838f,204.831f}},
+    };
+    constexpr float margin = 3.2f;
+    const auto owner = helpers::identity();
+    for (const auto& a : shots) {
+        const bool dugout = a.scope == Scope::corner_dugout;
+        auto r = helpers::request();
+        r.camera.camera = {dugout ? tr::Vector{1984.009f,836.251f,62.459f} : tr::Vector{-4000,-6000,50},
+            {a.pitch,a.yaw,0},a.fov,0,0,true};
+        r.camera.zone = dugout ? 1 : 4;
+        r.camera.dolly = a.dolly; r.camera.lift = a.lift;
+        r.legacy_floor = r.camera.floor = dugout ? 170 : 175;
+        r.ball_follow = true; r.corner_pan = a.scope; r.stereo_window = {.90f,1.01f,.00051f};
+        auto source = helpers::source(r,a.focus); source.look_at = a.point;
+        const auto pose = r.camera.camera;
+        const auto now = r.camera.now_ns;
+        cg::Snapshot snap{.camera=pose,.dolly=a.dolly,.lift=a.lift,.time_ns=now,.automatic=true,
+            .identity=owner,.framing_repair=r,.framing_identity_only=true};
+        const auto base = cg::evaluate(snap,pose,now);
+        rp::Continuity continuity;
+        const auto d = cg::repair_current(snap,pose,now,owner,source,margin,base,continuity,r.stereo_window);
+        expect(d.repair_reason == (dugout ? rp::Reason::corner_dugout_focus : rp::Reason::corner_pitcher_focus) &&
+            rp::window_contains(r,source,d.dolly,d.lift,margin), "corner pan must fit both eyes and keep floor clearance");
+        expect(dugout ? (d.dolly >= 155 && d.dolly <= 225) : (d.lift < 10 && d.dolly < a.dolly),
+            "dugout stays between adjacent safe endpoints; pitcher loses the excess lift");
+        helpers::verify_projection(r,source,{d.repair_reason,d.dolly,d.lift,true},margin,expect);
+        if (dugout) {
+            // Sweep the lens through both handoffs without carrying a previous eye's offsets.
+            for (int direction : {-1,1}) {
+                auto test = r;
+                test.camera.close_camera = test.camera.baseline_camera = true;
+                float last = 0;
+                for (int i = 0; i <= 24; ++i) {
+                    test.camera.camera.fov = 24.5f + direction * (i - 12) * 0.05f;
+                    const auto n = helpers::source(test,a.focus);
+                    const auto close = uevr::prospi::focus_guard::evaluate(test.camera,n);
+                    const auto pan = rp::evaluate(test,n,margin);
+                    const auto dolly = close.applied() ? close.dolly : pan.dolly;
+                    expect(close.applied() || (pan.applied && rp::window_contains(test,n,dolly,pan.lift,margin)),
+                        "dugout lens handoff lost the focus");
+                    expect(!i || std::abs(dolly-last) < 6, "dugout lens handoff jumped");
+                    last = dolly;
+                }
+            }
+        }
+
+        auto next = r;
+        next.camera.camera.location[0] += 25;
+        const auto moved = helpers::source(next,a.focus);
+        const auto skip = cg::repair_current(snap,next.camera.camera,now,owner,moved,margin,base,continuity,r.stereo_window);
+        expect(skip.dolly == base.dolly && skip.lift == base.lift, "a changed mount must not inherit a corner fix");
+        for (int i = 0; i < 13; ++i) {
+            auto test = r; auto n = source;
+            switch (i) {
+            case 0: test.ebaseball = false; break;
+            case 1: test.camera.mode = 2; break;
+            case 2: test.manual_controls = true; break;
+            case 3: test.camera.zone = 2; break;
+            case 4: test.stereo_window = {}; break;
+            case 5: test.camera.right_offset = 1; break;
+            case 6: test.corner_pan = Scope::presentation; break;
+            case 7: n.time_ns -= 50'000'001; break;
+            case 8: ++n.camera_manager; break;
+            case 9: test.camera.safety_enabled = false; break;
+            case 10: n = helpers::source(r,dugout ? 690.f : 7182.f); break;
+            case 11: test.protected_camera = true; break;
+            case 12: if (dugout) { test.camera.dolly = 168.64f; } else { test.camera.lift = 0; } break;
+            }
+            expect(!rp::evaluate(test,n,margin).applied,"corner correction touched a healthy or unsupported shot");
+        }
+    }
+}
+
 template<class Expect> void run(Expect expect) {
+    check_corner_pans(expect);
     using ss::Camera;
     using ss::Rig;
     using ss::Status;

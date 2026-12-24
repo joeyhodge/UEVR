@@ -14,7 +14,7 @@ enum class Reason : uint8_t {
     source_mismatch, no_safe_endpoint, interview_focus, dugout_focus, dugout_height, release_hold,
     home_pan_focus, home_pan_height, dugout_entry, upward_home, podium_closeup, low_infield_closeup,
     first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus, near_home_ball_follow_focus,
-    center_replay_focus
+    center_replay_focus, corner_dugout_focus, corner_pitcher_focus
 };
 inline const char* reason_name(Reason reason) noexcept {
     switch (reason) {
@@ -40,6 +40,8 @@ inline const char* reason_name(Reason reason) noexcept {
     case Reason::outward_outfield_focus: return "Outward outfield overshoot corrected";
     case Reason::near_home_ball_follow_focus: return "Low home-plate pan overshoot corrected";
     case Reason::center_replay_focus: return "Center-field replay focus corrected";
+    case Reason::corner_dugout_focus: return "First-base dugout pan crossing corrected";
+    case Reason::corner_pitcher_focus: return "Third-base pitcher pan height corrected";
     default: return "Off / unsupported build";
     }
 }
@@ -54,6 +56,7 @@ struct Request {
     focus_guard::StereoWindow stereo_window{};
     bool ball_follow{}, allow_outward_outfield{}, allow_near_home_ball_follow{};
     float center_replay_ceiling{};
+    focus_guard::AuthoredScope corner_pan{};
 };
 struct Decision {
     Reason reason{};
@@ -157,6 +160,13 @@ inline std::optional<focus_guard::AuthoredScope> select(const Request& r) noexce
     if (!valid_request(r)) { return {}; }
     if (r.ball_follow) {
         // Ball follow bypasses the general repairs. Each admitted rig needs its own proof.
+        if (focus_guard::corner_scope(r.corner_pan)) {
+            if (r.corner_pan == focus_guard::AuthoredScope::corner_dugout &&
+                (r.camera.zone != 1 || r.legacy_floor != r.field_floor)) { return {}; }
+            const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, r.corner_pan);
+            if (focus_guard::crossing_candidate(c, true, r.corner_pan)) { return r.corner_pan; }
+            return {};
+        }
         if (r.center_replay_ceiling > 0) {
             constexpr auto replay = focus_guard::AuthoredScope::center_replay;
             const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, replay);
@@ -229,6 +239,8 @@ inline Decision evaluate(const Request& r, const trace::NativeSource& native, fl
     if (!correction.applied()) { out.reason = Reason::unchanged; return out; }
     out.dolly = correction.dolly; out.lift = correction.lift; out.applied = true;
     switch (*selected) {
+    case focus_guard::AuthoredScope::corner_dugout: out.reason = Reason::corner_dugout_focus; return out;
+    case focus_guard::AuthoredScope::corner_pitcher: out.reason = Reason::corner_pitcher_focus; return out;
     case focus_guard::AuthoredScope::center_replay:
         // Continue the surrounding pan's ceiling through the 8-degree lens
         // boundary only when the learned distance crossed the deeper target.

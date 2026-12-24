@@ -13240,6 +13240,23 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
                         !dugout_celebration_tracking_camera && !pre_celebration_line_camera &&
                         uevr::prospi::focus_guard::near_home_ball_follow_rig(focus_pose) && supports_prospi_automatic_window(*this);
                     if (is_ebaseball_pro_spirit && (field_rule || outward_outfield_window)) {
+                        using PanScope = uevr::prospi::focus_guard::AuthoredScope;
+                        auto corner_pan = PanScope::presentation;
+                        if (play_mode == ProSpiPlayCameraMode::BallFollow && source == ProSpiAutoCameraSource::LearnedNearest &&
+                            !focus_settings_protected && !native_focus_decision.applied()) {
+                            // The close-rig guard can hand off mid-pan as the lens passes 24 degrees.
+                            if (field_rule && signed_safety.accepted && prospi_preset == ProSpiCameraPreset::FirstBaseCornerLow &&
+                                !m_match_game_fov_prospi_first_base_corner_low_dolly_override->value() &&
+                                uevr::prospi::focus_guard::corner_rig(request, PanScope::corner_dugout) &&
+                                supports_prospi_automatic_window(*this)) {
+                                corner_pan = PanScope::corner_dugout;
+                            } else if (outward_outfield_window && outfield_facing_home_camera &&
+                                prospi_preset == ProSpiCameraPreset::ThirdBaseCornerLow &&
+                                !m_match_game_fov_prospi_third_base_sweep_dolly_override->value() &&
+                                uevr::prospi::focus_guard::corner_rig(request, PanScope::corner_pitcher)) {
+                                corner_pan = PanScope::corner_pitcher;
+                            }
+                        }
                         // A soft Pitch/Batter label can also describe a player
                         // pan. Fixed gameplay presets remain protected; the new
                         // scope still needs a fresh, proved framing failure.
@@ -13300,6 +13317,7 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
                             .allow_outward_outfield = outward_outfield_window && !center_replay,
                             .allow_near_home_ball_follow = low_home_ball_follow_window,
                             .center_replay_ceiling = center_replay ? prospi_outfield_pan_focus * (1.0f - scale) : 0.0f,
+                            .corner_pan = corner_pan,
                         };
                         if (const auto selected = uevr::prospi::repair::select(prospi_framing_repair)) {
                             prospi_native_layout = m_prospi_native_focus_probe.validated_native_layout().value_or(
@@ -13497,7 +13515,8 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     std::shared_lock pose_lock{runtime->pose_mtx, std::defer_lock};
                     // This scope relies on the full pose/optics pair. OpenXR publishes pose before optics.
                     const bool stable_pose = (repair_scope != uevr::prospi::focus_guard::AuthoredScope::near_home_ball_follow &&
-                        repair_scope != uevr::prospi::focus_guard::AuthoredScope::center_replay) || pose_lock.try_lock();
+                        repair_scope != uevr::prospi::focus_guard::AuthoredScope::center_replay &&
+                        !uevr::prospi::focus_guard::corner_scope(*repair_scope)) || pose_lock.try_lock();
                     std::shared_lock lock{runtime->eyes_mtx, std::defer_lock};
                     if (stable_pose && lock.try_lock()) {
                         const auto left_offset = glm::length(glm::vec3{runtime->eyes[0][3]});
