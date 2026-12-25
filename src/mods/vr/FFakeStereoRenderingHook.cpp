@@ -32793,9 +32793,18 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         vr->set_pre_flattened_rotation(glm::identity<glm::quat>());
     }
 
-    const auto camera_offsets = vr->uses_prospi_camera_cut_guard() ? vr->get_camera_view_offsets(trace_pose(), g_frame_count,
-        true_index == 0 && !is_full_pass && !g_hook->m_inside_manual_view_offset) :
+    auto camera_offsets = vr->uses_prospi_camera_cut_guard() ? vr->get_camera_view_offsets(trace_pose(), g_frame_count,
+        true_index == 0 && !is_full_pass && !has_double_precision && !mono && !g_hook->m_inside_manual_view_offset,
+        true_index == 1 && !is_full_pass && !has_double_precision && !mono && !g_hook->m_inside_manual_view_offset) :
         VR::CameraViewOffsets{vr->get_camera_forward_offset(), vr->get_camera_right_offset(), vr->get_camera_up_offset()};
+    // A user-pinned base camera replaces only the game pose. The existing
+    // tracked headset transform and physical eye separation still run below.
+    if (const auto* seat = camera_offsets.seat; seat && !has_double_precision &&
+        !is_full_pass && !mono && !g_hook->m_inside_manual_view_offset) {
+        *view_location = {seat->pos[0],seat->pos[1],seat->pos[2]};
+        vqi_norm = glm::normalize(glm::quat{glm::yawPitchRoll(glm::radians(-seat->rotation[1]),
+            glm::radians(seat->rotation[0]),glm::radians(-seat->rotation[2]))});
+    }
     const auto camera_forward_offset = camera_offsets.forward;
     const auto camera_right_offset = camera_offsets.right;
     const auto camera_up_offset = camera_offsets.up;
@@ -32827,6 +32836,11 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         v.source_matches_input = uevr::prospi::trace::source_matches_input(source, v.input, e.camera.camera_manager,
             uevr::prospi::trace::Recorder::clock_ns());
         v.neutral = trace_pose();
+        if (camera_offsets.seat) {
+            // The live game's look-at point does not describe this fixed view.
+            v.neutral.rotation = camera_offsets.seat->rotation;
+            v.source_matches_input = false;
+        }
         v.neutral.fov = e.camera.dolly_enabled ? e.camera.base_fov : e.camera.effective_fov;
         v.neutral.aspect = source.pose.aspect;
         v.neutral.aspect_valid = source.pose.aspect_valid;

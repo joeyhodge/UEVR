@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 
 #include "Framework.hpp"
+#include "mods/vr/ProSpiProfiles.hpp"
 
 #include "mods/FrameworkConfig.hpp"
 #include "mods/RenderInspector.hpp"
@@ -185,7 +186,7 @@ std::optional<std::string> Mods::on_initialize_d3d_thread() const {
 }
 
 void Mods::reload_config(bool set_defaults) const {
-    const auto config_path = Framework::get_persistent_dir("config.txt");
+    const auto config_path = uevr::prospi::profiles::active() / "config.txt";
     utility::Config cfg{ config_path.string() };
 
     const auto migrated_invert_alpha = !set_defaults && migrate_ui_invert_alpha(cfg);

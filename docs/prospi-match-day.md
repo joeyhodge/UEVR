@@ -1,0 +1,139 @@
+# ProSpi Match Day
+
+Open **VR > Camera > ProSpi Match Day**. These additions default off. No
+frontend change is needed. The controls do not select a rendering method,
+enable Native Fix, change headset resolution or modify the player list.
+
+## Camera and performance
+
+For camera tools use Match Game FOV, Dolly, Auto Camera Sequencer mode 3 and
+Authored Focus. Keep the safety guard on. TV placement and the seat require
+supported DX12 Native Stereo, a validated game layout and an automatic camera.
+Manual overrides, emulation, split-screen and 2D are not test targets.
+
+- **Ease continuous Mode 3 corrections** (eBaseball) smooths recovery only
+  between qualifying corrections with unchanged camera ownership. It does not
+  hold a correction on a healthy shot or delay an urgent pullback. A candidate
+  must still pass the stereo window and floor tests. It also ignores two
+  mismatched learned mounts during high pans. On the verified low home
+  introduction, a soft ball-follow label can overshoot the aim point before
+  reverting to base. Only this wider lens variant can rejoin the base dolly
+  early, with fresh aim, stereo, floor and ownership checks. No general
+  smoothing or delayed tracking is applied to ball follow.
+- **Per-stadium TV placement** (eBaseball) also requires TV Pitching Placement.
+  Use Edit detected TV view on a stationary TV camera. Choose All parks to
+  set a default, or a park ID for a specific override. Clear an override to
+  inherit. IDs refer to the game's table, not a stadium name guessed from
+  scenery. Several stadiums use the same authored pose. All five verified
+  mounts have independent rows for pitching and direct-owner TV batting.
+  Existing By Ballpark and Overhead pitching values remain the fallback.
+  Unknown wrapper states, behind-plate views, unverified batting cameras,
+  camera cuts, non-standby phases and replays are not eligible. Lift and side
+  are limited to 30 cm either way. The floor guard is not collision detection.
+  The FOV slider uses a dolly equivalent, not a change in headset projection.
+- **Slow Shot Shadow Relief** (eBaseball, experimental) also recognizes
+  the two fixed upper-deck replay mounts, the middle of a deep outfield pan
+  and a lateral high sweep behind home. Only sustained slow frames on a
+  qualifying camera can trigger the change. It reduces per-object shadow
+  resolution, so near shadows can soften too. It skips custom settings.
+  Changing mounts or leaving the eligible view releases the override.
+  These extra views never request a crowd LOD change. A pinned seat is
+  ineligible for either adjustment.
+- **Adaptive crowd LOD** (eBaseball, experimental) needs the existing
+  Spectator World Cull and LOD overrides. After six consecutive slow
+  intervals (at least 35.5 ms) on the qualified backstop or center-replay
+  camera, it scales an existing detail boost towards stock, for that shot
+  only. At 0.25 the requested slope becomes 0.375. It does not alter the
+  culling angles, depth range, roof or player preservation. It cannot
+  guarantee every stadium's distant LOD has the same silhouette. Leave it
+  off if any spectators disappear. This is separate from shadow relief.
+- **Spectator seat** is for observing a CPU exhibition. Pin saves the current
+  game pose and offsets, not the tracked head pose. Return to game camera
+  releases it; Recall reuses that seat in the same session. The base view
+  affects the headset too, not just the desktop. No extra scene pass. The
+  seat survives a camera cut under the same owner, but a cut cannot seed a
+  new pin or recall. A world/manager change or prolonged camera gap clears it.
+  This does not lock the game's own streaming or visibility selection.
+- **Short game rumble** uses 35 ms controller pulses at the selected gain
+  instead of the usual UEVR XInput translation. It requires actual motor
+  commands and active tracked controllers. It does not infer bat contact,
+  catches or other gameplay events from camera movement.
+
+The eBaseball quick presets change only easing, rumble, adaptive LOD and
+shadow relief. Performance explicitly opts into both quality trade-offs.
+Restore custom reverts those switches to the values preceding the first
+preset selection in this session. No preset changes TV offsets.
+
+## Stadium seats (eBaseball)
+
+In a CPU exhibition, expand **Spectator seat (Experimental)** and click
+**Detect stadium** during a steady automatic Mode 3 shot. Select a seat,
+then **Use starting view** or **Use saved seat**. Changing the dropdown
+alone never moves the camera. **Return to game camera** releases the seat
+without deleting it. **Recall seat** returns to the last session pin.
+
+- Nine starting cameras: home plate (field level and premium), first- and
+  third-base dugout sides, behind the pitcher, first- and third-base stands,
+  the park's center-field TV mount, and a high broadcast view. These are
+  field-facing positions based on recorded cameras, not individual arena
+  seat meshes. The center-field origin follows the game's stadium table.
+  Visibility is not guaranteed in every park, weather or camera cut.
+- To make your own, use **Pin this view** on an existing camera, or select
+  a starting view. **Fine-tune pinned view** changes forward/right/height
+  in cm and yaw/pitch in degrees relative to the original pin. Click
+  **Apply adjustment** once; repeating it does not stack the movement.
+  **Reset adjustment** restores that pin. There is no collision scan.
+- Choose a custom slot (four per park) or a starting slot. **Store pinned
+  view in selected slot** records the current applied pose, not unapplied
+  slider edits. Replacing or clearing a saved slot requires confirmation.
+  Clear restores the starting view or empties a custom slot without moving
+  the active camera. Save the UEVR profile to persist these changes.
+- Slots are scoped to the verified match's park ID, not the camera's
+  location. Even parks sharing a TV rig have separate slots. The library
+  lives in the active backend profile, not in the shared Match Day presets.
+  No automatic activation, tracking data or game addresses are saved.
+  Failed verification, camera cuts and stale requests cannot select a new
+  park seat. If a request is rejected, try again on a steady shot.
+- The original session pin remains available on ProSpi 2025. Its match
+  layout has not been verified for the eBaseball park lookup.
+
+## Incident recording
+
+**Record Mode 3 incidents** is session only. Start and stop without clearing.
+Use **Export flight CSV** before exiting. Read it in the active profile's
+`prospi_matchday` folder. Event 0 contains the most recent 1,024 samples.
+Positive IDs are incident windows (96 newest, up to 15 preceding and 15
+following samples). Overlapping incidents can share a window. Recording
+continues past capacity. Missing samples are possible if the export thread
+holds the snapshot lock. The producer never waits for export.
+
+- `tick_ms` is the engine tick interval, not a GPU timer or a compositor FPS.
+- Flags are a bit mask: 1 stall (50 ms), 2 sustained below 29 ticks per
+  second, 4 passed the aim point, 8 abrupt offsets or different per-eye
+  corrections, 16 shadow change, 32 possible cut, 64 crowd budget change,
+  128 estimated vertical clip. A cut alone is not a failure.
+- `paired` means both offset callbacks were observed for the same camera
+  epoch and frame. `eye_offset_delta` compares automatic translations in
+  cm, not IPD, physical eye pose or the final rendered pixels.
+- Only interpret depth and projected aim when `aim_valid` is set. The
+  game look-at point is not a player's bounds. The recorder reuses existing
+  pose evidence, including [Observe](prospi-subject-framing.md) samples when
+  available. It does not authorize subject-based motion or scan the roster.
+
+## Profiles
+
+Use **Share Match Day settings** to export a new named set or load one in
+memory. Exchange files are `prospi_matchday/settings-NAME.txt` under the
+active profile. Names are limited to 32 ASCII letters, numbers, dashes and
+underscores. An existing set is never overwritten. Import does not enable
+the underlying camera system. Save the profile separately to persist it.
+
+With a recognized installation path, **Edition profiles** can optionally
+seed two independent backend profiles from the last saved `config.txt`,
+`cameras.txt`, `camera_calibration.json` and `camera_presets.json` (if
+present). Save first. The roots are `prospi_editions/ebaseball` and
+`prospi_editions/2025`. The selection is fixed at startup. To return to
+shared settings, close the game and rename `prospi_editions/enabled`.
+The launcher, plugins and logs still use the original folder. Backups of
+the saved files go under `saved_sets`, or `before_reset` before a backend
+reset. No automatic synchronization between editions.

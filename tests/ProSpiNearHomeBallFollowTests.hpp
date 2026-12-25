@@ -95,6 +95,51 @@ inline void run(const nlohmann::json& fixture, auto require, auto endpoint) {
         ++crossed;
     }
     require(crossed == 12 && controls == 30, "Missing low-home samples or unchanged controls");
+
+    // Same tripod, different lens: the assisted start of cut 63 passed the
+    // focus before handing off to an unassisted pan at ~819 cm.
+    auto intro = helpers::request();
+    intro.ball_follow = intro.allow_near_home_ball_follow = intro.ease_recovery = true;
+    intro.camera.camera = {{1450,-1950,50},{2.07248f,124.5051f,0},23.90523f,1.777778f,0,true,true};
+    intro.camera.dolly = 3200;
+    intro.camera.lift = 235.724f;
+    intro.camera.home_intro_dolly = 818.5f;
+    intro.stereo_window = stereo;
+    auto native = helpers::source(intro, 2401.136f);
+    native.look_at = {90.69824f,27.42565f,136.83278f};
+    const auto input = intro.camera.camera;
+    const auto now = intro.camera.now_ns;
+    const cg::Snapshot s{.camera = input, .dolly = intro.camera.dolly, .lift = intro.camera.lift,
+        .time_ns = now, .automatic = true, .identity = owner, .framing_repair = intro, .framing_identity_only = true};
+    const auto baseline = cg::evaluate(s, input, now);
+    const auto before = endpoint(intro.camera, {.dolly = baseline.dolly, .lift = baseline.lift}, input.aspect);
+    require(trace::target_framing(before, native.look_at).behind, "reproduce the low intro crossing");
+    rp::Continuity continuity;
+    const auto d = cg::repair_current(s, input, now, owner, native, margin, baseline, continuity, stereo);
+    const auto after = endpoint(intro.camera, {.dolly = d.dolly, .lift = d.lift}, input.aspect);
+    require(d.status == cg::Status::authored_window && d.repair_reason == rp::Reason::near_home_ball_follow_focus &&
+        std::abs(d.dolly - intro.camera.home_intro_dolly) < .01f && std::abs(after.location[2] - 172) < .1f &&
+        rp::window_contains(intro, native, d.dolly, d.lift, margin),
+        "low intro returns to the unassisted pan with stereo clearance");
+    helpers::verify_projection(intro, native, {d.repair_reason,d.dolly,d.lift,true}, margin, require);
+    auto disabled = intro; disabled.ease_recovery = false;
+    auto normal = intro; normal.camera.home_intro_dolly = 0;
+    auto nearby = intro; nearby.camera.camera.fov = 20;
+    auto mirrored = intro; mirrored.camera.camera.location[1] *= -1;
+    auto wrong_end = intro; wrong_end.camera.home_intro_dolly = 951;
+    auto uncapped = intro; uncapped.camera.dolly = 3000;
+    auto manual = intro; manual.manual_controls = true;
+    auto other = intro; other.ebaseball = false;
+    for (const auto& control : {disabled,normal,nearby,mirrored,wrong_end,uncapped,manual,other}) {
+        require(!rp::select(control), "low intro must not affect other pans, profiles, or overrides");
+    }
+    auto expired = native; expired.time_ns = now - 50'000'001;
+    auto different = owner; ++different.view_target.serial;
+    require(!rp::evaluate(intro, helpers::source(intro,2200), margin).applied &&
+        cg::repair_current(s,input,now,owner,expired,margin,baseline,continuity,stereo).dolly == baseline.dolly &&
+        cg::repair_current(s,input,now,different,native,margin,baseline,continuity,stereo).dolly == baseline.dolly &&
+        cg::repair_current(s,input,now,owner,native,margin,baseline,continuity,{}).dolly == baseline.dolly,
+        "low intro still needs the current target, owner and eye geometry");
 }
 
 } // namespace prospi_near_home_ball_follow_tests

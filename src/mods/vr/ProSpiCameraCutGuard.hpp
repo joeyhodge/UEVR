@@ -31,6 +31,9 @@ struct Snapshot {
     uintptr_t observation_pcm{};
     bool tv_pitching{};
     uevr::prospi::tv_pitching::Tunings tv_tunings{};
+    bool expanded_tv{};
+    uintptr_t observation_world{};
+    float observation_fov{};
 };
 
 enum class Status : uint8_t { unchanged, unavailable, stale, discontinuity, authored_focus, identity_changed, authored_window, revalidated };
@@ -53,6 +56,7 @@ struct Decision {
     repair::Reason repair_reason{};
     tv_pitching::Status tv_status{};
     uint32_t tv_role{UINT32_MAX};
+    float tv_side{};
 };
 
 inline Decision evaluate(const Snapshot& s, const trace::Pose& input, uint64_t now, const shot::Identity* current = nullptr) noexcept {

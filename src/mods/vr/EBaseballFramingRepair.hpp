@@ -57,6 +57,7 @@ struct Request {
     bool ball_follow{}, allow_outward_outfield{}, allow_near_home_ball_follow{};
     float center_replay_ceiling{};
     focus_guard::AuthoredScope corner_pan{};
+    bool ease_recovery{};
 };
 struct Decision {
     Reason reason{};
@@ -174,7 +175,8 @@ inline std::optional<focus_guard::AuthoredScope> select(const Request& r) noexce
                 focus_guard::crossing_candidate(c, true, replay)) { return replay; }
             return {};
         }
-        if (r.allow_near_home_ball_follow && std::isfinite(r.field_floor) && r.legacy_floor == r.field_floor) {
+        if (r.allow_near_home_ball_follow && (r.camera.home_intro_dolly == 0 || r.ease_recovery) &&
+            std::isfinite(r.field_floor) && r.legacy_floor == r.field_floor) {
             constexpr auto home = focus_guard::AuthoredScope::near_home_ball_follow;
             const auto c = geometry(r, r.camera.camera, r.camera.now_ns, r.camera.dolly, r.camera.lift, home);
             if (focus_guard::crossing_candidate(c, true, home)) { return home; }
@@ -284,7 +286,7 @@ public:
         const bool outward = focus_guard::outfield_scope(live_scope);
         const Context context{r.rendering_method, outward ? r.legacy_floor : r.field_floor, r.camera.max_lift, r.camera.base_fov, r.smoothing, r.home_pan,
             r.recorded_pan, r.camera.forward_offset, r.camera.right_offset, r.camera.up_offset,
-            live_scope};
+            live_scope, r.ease_recovery};
         const bool continuous = m_valid && identity.valid && change == shot::Change::unchanged &&
             context == m_context &&
             now > m_time && now - m_time <= 250'000'000 &&
@@ -326,11 +328,27 @@ public:
                 }
             }
         }
+        // Only ease a *verified* correction. Never delay an urgent pullback or
+        // carry a stale pose into a new cut. Recheck the full stereo window.
+        if (continuous && r.ease_recovery && result.applied && selected &&
+            focus_guard::live_stereo_window_scope(*selected) && identity.cut_known && !identity.cut &&
+            m_identity.cut_known && !m_identity.cut && !r.ball_follow &&
+            identity.native_camera && identity.native_camera == m_identity.native_camera &&
+            identity.camera_actor && identity.camera_actor == m_identity.camera_actor &&
+            now - m_time <= 100'000'000 && std::abs(result.lift - m_lift) > 0.1f) {
+            const auto weight = float(1.0 - std::exp(-double(now - m_time) / 80'000'000.0));
+            const auto lift = std::lerp(m_lift, result.lift, weight);
+            const auto dolly = (std::min)(result.dolly, std::lerp(m_dolly, result.dolly, weight));
+            if ((!focus_guard::no_added_lift_scope(*selected) || lift <= r.camera.lift) &&
+                window_contains(r, native, dolly, lift, eye_margin)) {
+                result.dolly = dolly; result.lift = lift;
+            }
+        }
         if (!continuous || result.dolly < m_dolly - 0.001f) { m_last_tighten = now; }
         m_valid = result.applied;
         m_context = context;
         m_identity = identity; m_pose = r.camera.camera; m_time = now;
-        m_dolly = result.dolly;
+        m_dolly = result.dolly; m_lift = result.lift;
         return result;
     }
 private:
@@ -341,6 +359,7 @@ private:
         focus_guard::AuthoredScope recorded_pan{};
         float forward_offset{}, right_offset{}, up_offset{};
         focus_guard::AuthoredScope live_scope{};
+        bool ease_recovery{};
         bool operator==(const Context&) const = default;
     };
     bool m_valid{};
@@ -348,6 +367,6 @@ private:
     shot::Identity m_identity{};
     trace::Pose m_pose{};
     uint64_t m_time{}, m_last_tighten{};
-    float m_dolly{};
+    float m_dolly{}, m_lift{};
 };
 }

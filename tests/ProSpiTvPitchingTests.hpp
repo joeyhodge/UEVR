@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mods/vr/ProSpiCameraCutGuard.hpp"
+#include "mods/vr/ProSpiMatchDay.hpp"
 #include <unordered_map>
 #include <utility>
 
@@ -92,6 +93,24 @@ void run(Require require) {
     require(get().status == Status::unchanged, "verified standby TV packet was rejected");
     require(adjust(get(), sample, 9198.19f, 21.20f).dolly_delta == -60, "ballpark trim");
     require(adjust(get(), sample, 4000, 21.20f).dolly_delta == 0, "unverified baseline moved");
+    const auto expanded = [&] { return observe(read,layout,sample,world,live,true); };
+    for (const auto& r : rigs) {
+        sample = source(r);
+        const auto proof = expanded();
+        const auto d = r.preset == Preset::overhead ? 7200.f : 9100.f;
+        require(candidate(sample.pose.location,true) && proof.view == r.preset &&
+            proof.status == Status::unchanged && proof.stadium == 0 && !proof.batting,"unrecognized direct rig");
+        const auto placement = matchday::place(proof,sample,d,20,{},matchday::Trim{-30,100,5,3});
+        require(placement.forward.dolly_delta == -30 && placement.lift == 5 && placement.side == 3,"expanded trim");
+        require(!matchday::place(proof,sample,2000,20,{},matchday::Trim{0,100,1,5}).side,"invalid baseline lateral");
+    }
+    sample = source(rigs[0]);
+    write(match + 0x8694, 1u);
+    require(get().status == Status::not_ready && expanded().batting && expanded().status == Status::unchanged &&
+        !adjust(expanded(),sample,9198,21).applied(),"direct batting opt-in or default scope");
+    write(subsystem + 0x65, uint8_t{1});
+    require(expanded().status == Status::replay,"batting replay moved");
+    write(match + 0x8694, 7u);
     write(subsystem + 0x65, uint8_t{1});
     require(get().status == Status::replay, "same-pose replay was not recognized");
     write(subsystem + 0x65, uint8_t{2});
@@ -149,6 +168,9 @@ void run(Require require) {
     }
     for (uint32_t stadium = 0; stadium <= std::size(ballpark_cases); ++stadium) {
         write(match + 0x40, stadium);
+        require(matchday::seats::park_id(read,layout) ==
+            (stadium < std::size(ballpark_cases) ? stadium : UINT32_MAX),
+            "park identity must come from the match, not its shared broadcast rig");
         sample = source(ballpark_rig(stadium));
         const auto proof = get();
         require(candidate(sample.pose.location) && proof.status == Status::unchanged && proof.view == Preset::ballpark,
@@ -159,7 +181,22 @@ void run(Require require) {
     constexpr uintptr_t wrapper = 0x200d00000, alternate = 0x200e00000, input = 0x200f00000;
     const std::array wrapped{controller, controller, alternate, match, scene};
     write(match, base + regular_match_vtable);
+    require(matchday::seats::park_id(read,layout) == UINT32_MAX,"seat accepted another match's factory");
     write(factory, base + regular_factory_vtable);
+    require(matchday::seats::park_id(read,layout) == 0,"regular exhibition park not recognized");
+    write(factory + 0x50, scene);
+    require(matchday::seats::park_id(read,layout) == UINT32_MAX,"wrong park owner");
+    write(factory + 0x50, match);
+    write(base + match_live, uint8_t{0});
+    require(matchday::seats::park_id(read,layout) == UINT32_MAX,"park read outside a live match");
+    write(base + match_live, uint8_t{1});
+    auto changing = [&](uintptr_t address, void* out, size_t size) {
+        const bool ok = read(address,out,size);
+        if (address == match + 0x40) { write(match + 0x40, 1u); }
+        return ok;
+    };
+    require(matchday::seats::park_id(changing,layout) == UINT32_MAX,"unverified park change");
+    write(match + 0x40, 0u);
     write(scene + 0x59e8, wrapper);
     write(wrapper, base + regular_wrapper_vtable);
     write(wrapper + 8, 0u);

@@ -17,8 +17,9 @@ public:
     static NativeSource capture_native_view(const native::Layout& layout, uintptr_t pcm) noexcept;
     bool capture_identity(sdk::UObjectBase* world, sdk::UObjectBase* pcm, shot::Identity& identity) noexcept;
     bool prepare_tv_pitching(const native::Layout& layout) noexcept;
+    static unsigned spectator_park(const native::Layout& layout) noexcept;
     tv_pitching::Evidence capture_tv_pitching(const native::Layout& layout, const NativeSource& source,
-        uintptr_t world) const noexcept;
+        uintptr_t world, bool expanded = false) const noexcept;
     void post_tick(Recorder& recorder, uint32_t thread) noexcept;
     void reset() noexcept;
 private:

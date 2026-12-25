@@ -3,6 +3,7 @@
 #include "EBaseballFramingRepairTests.hpp"
 #include "mods/vr/EBaseballSlowShots.hpp"
 #include "mods/vr/ProSpiTvPitching.hpp"
+#include "ProSpiMatchDayTests.hpp"
 
 namespace ebaseball_slow_shot_tests {
 namespace ss = uevr::prospi::slow_shots;
@@ -100,6 +101,7 @@ template<class Expect> void check_corner_pans(Expect expect) {
 }
 
 template<class Expect> void run(Expect expect) {
+    prospi_matchday_tests::run(expect);
     check_corner_pans(expect);
     using ss::Camera;
     using ss::Rig;
@@ -122,9 +124,34 @@ template<class Expect> void run(Expect expect) {
     expect(ss::classify(other,Camera::elevated_sweep) == Rig::none, "unrelated heading matched sweep");
     other = sweep; other.fov = 44;
     expect(ss::classify(other,Camera::elevated_sweep) == Rig::none, "wide sweep entry received relief");
+    const tr::Pose deck_l{{-4120,3770,2080},{-10.5f,-59.9f,0},13.3f,0,0,true};
+    const tr::Pose deck_r{{4120,3770,2080},{-7.31f,-134.04f,0},6.01f,0,0,true};
+    const tr::Pose pan{{-6680,-7450,1750},{-10.83f,47.11f,0},21.92f,0,0,true};
+    const tr::Pose lateral{{931,2748,1492},{-24.33f,-90,0},36.93f,0,0,true};
+    expect(ss::classify(deck_l,Camera::upper_left) == Rig::upper_left &&
+        ss::classify(deck_r,Camera::upper_right) == Rig::upper_right &&
+        ss::classify(pan,Camera::deep_follow) == Rig::outfield_pan &&
+        ss::classify(lateral,Camera::elevated_sweep) == Rig::side_sweep, "missed recorded slow cameras");
+    expect(ss::classify(deck_l,Camera::upper_right) == Rig::none &&
+        ss::classify(deck_r,Camera::upper_left) == Rig::none &&
+        ss::classify(pan,Camera::center_follow) == Rig::none &&
+        ss::classify(lateral,Camera::high_plate) == Rig::none, "wrong preset received shadow relief");
+    other = pan; other.fov = 4.17f; other.rotation = {-9.36f,48.12f,0};
+    expect(ss::classify(other,Camera::deep_follow) == Rig::none, "healthy outfield entry matched");
+    other.fov = 46.25f; other.rotation = {-20.92f,46.15f,0};
+    expect(ss::classify(other,Camera::deep_follow) == Rig::none, "healthy outfield exit matched");
+    other = deck_l; other.location[1] += 3;
+    expect(ss::classify(other,Camera::upper_left) == Rig::none, "different deck mount matched");
+    other = deck_r; other.rotation[1] = -90;
+    expect(ss::classify(other,Camera::upper_right) == Rig::none, "different deck heading matched");
+    other = lateral; other.location[0] = -931;
+    expect(ss::classify(other,Camera::elevated_sweep) == Rig::none, "unverified side sweep matched");
     for (const auto& rig : tv::ballpark_variants) {
         const tr::Pose p{rig.origin,{-3,83,0},1.2f,0,0,true};
-        expect(ss::classify(p,Camera::center_follow) == Rig::none, "TV ballpark origin leaked into replay relief");
+        for (auto camera : {Camera::center_follow,Camera::upper_left,Camera::upper_right,
+                 Camera::deep_follow,Camera::elevated_sweep}) {
+            expect(ss::classify(p,camera) == Rig::none, "TV ballpark origin leaked into replay relief");
+        }
     }
     auto invalid = foul; invalid.rotation[1] = std::numeric_limits<float>::quiet_NaN();
     expect(ss::classify(invalid,Camera::high_plate) == Rig::none, "invalid camera rejected");
@@ -181,6 +208,21 @@ template<class Expect> void run(Expect expect) {
         "sustained 26-28 FPS backstop missed the pressure trigger");
     update(Rig::none,33);
     expect(live.value == ss::stock && !budget.pending(), "sweep did not restore on exit");
+    const auto previous_reads = reads;
+    for (auto rig : {Rig::upper_left,Rig::upper_right,Rig::outfield_pan,Rig::side_sweep}) {
+        for (int i=0; i<90; ++i) { update(rig,33.33); }
+        update(rig,49); update(rig,40);
+    }
+    expect(reads == previous_reads && live.value == ss::stock, "healthy cut or short spike queried console");
+    update(Rig::upper_left,44);
+    for (int i=0; i<6; ++i) { update(Rig::upper_left,36); }
+    expect(live.value == ss::reduced, "sustained upper-deck pan did not qualify");
+    expect(update(Rig::upper_right,46) == Status::idle && live.value == ss::stock,
+        "opposite deck inherited pressure or shadow change");
+    for (int i=0; i<3; ++i) { update(Rig::upper_right,42); }
+    expect(live.value == ss::reduced, "opposite deck cannot qualify independently");
+    update(Rig::none,33);
+    expect(!budget.pending() && live.value == ss::stock, "upper-deck relief outlived cut");
 
     // Captured center-field pan. All samples have the same camera owner.
     struct Sample { float pitch,yaw,fov,dolly,lift,focus; tr::Vector point; bool missed; };

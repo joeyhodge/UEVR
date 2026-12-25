@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <tracy/Tracy.hpp>
 #include "ProSpiCameraProbe.hpp"
+#include "ProSpiSpectatorSeats.hpp"
 #include "ProSpiNativeCameraLayout.hpp"
 #include <Windows.h>
 #include <sdk/UObjectArray.hpp>
@@ -66,6 +67,11 @@ NativeSource CameraProbe::capture_native(uintptr_t pcm) noexcept {
     return source;
 }
 
+unsigned CameraProbe::spectator_park(const native::Layout& layout) noexcept {
+    if (!tv_pitching::verify_contract(read_memory,layout)) { return matchday::seats::unknown; }
+    return matchday::seats::park_id(read_memory,layout);
+}
+
 bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
     if (!tv_pitching::supported(layout)) { return false; }
     if (!m_tv_attempted) {
@@ -76,7 +82,7 @@ bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
 }
 
 tv_pitching::Evidence CameraProbe::capture_tv_pitching(const native::Layout& layout, const NativeSource& source,
-    uintptr_t world) const noexcept {
+    uintptr_t world, bool expanded) const noexcept {
     if (!m_tv_supported || !tv_pitching::supported(layout)) { return {tv_pitching::Status::unsupported}; }
     try {
         const auto header = sdk::UObjectBase::published_header_layout();
@@ -86,7 +92,7 @@ tv_pitching::Evidence CameraProbe::capture_tv_pitching(const native::Layout& lay
         return tv_pitching::observe(read_memory, layout, source, world, [](uintptr_t object) {
             const auto observed = sdk::observe_uobject(reinterpret_cast<sdk::UObjectBase*>(object));
             return observed && !sdk::object_liveness::rejected(sdk::object_liveness::current_policy(), observed->flags);
-        });
+        }, expanded);
     } catch (...) { return {tv_pitching::Status::replay_unknown}; }
 }
 bool CameraProbe::resolve(sdk::UObjectBase* pcm) {

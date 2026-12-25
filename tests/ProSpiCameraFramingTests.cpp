@@ -907,6 +907,22 @@ void automatic_window_repairs(const Json& fixture) {
         const auto after = cg::repair_current(packet, input, now, owner, source, margin, before, continuity, stereo);
         auto actual = r;
         actual.camera.camera = input; actual.camera.camera.fov = source.pose.fov; actual.stereo_window = stereo;
+        // The optional recovery filter cannot change first-frame behavior,
+        // delay urgent withdrawal or carry an endpoint across an owner change.
+        auto eased = packet;
+        eased.framing_repair.ease_recovery = true;
+        rp::Continuity filter;
+        const auto initial = cg::repair_current(eased,input,now,owner,source,margin,before,filter,stereo);
+        require(initial.dolly == after.dolly && initial.lift == after.lift, name + "easing changed entry");
+        auto next = source;
+        next.time_ns += 33'000'000;
+        eased.time_ns += 33'000'000;
+        auto cut = owner;
+        cut.cut = true;
+        const auto reset = cg::repair_current(eased,input,now+33'000'000,cut,next,margin,before,filter,stereo);
+        rp::Continuity empty;
+        const auto fresh = cg::repair_current(eased,input,now+33'000'000,cut,next,margin,before,empty,stereo);
+        require(reset.dolly == fresh.dolly && reset.lift == fresh.lift, name + "easing crossed a cut");
         const auto original = focus_endpoint(actual.camera, {.dolly = before.dolly, .lift = before.lift}, source.pose.aspect);
         require(trace::distance(original.location, read_trace_pose(row.at("recorded_neutral")).location) < .025f,
             name + "The composed original endpoint differs from the recorded view");

@@ -44,6 +44,7 @@
 #include "vr/ProSpiCelebrationFraming.hpp"
 #include "vr/ProSpiCameraCutGuard.hpp"
 #include "vr/EBaseballSlowShots.hpp"
+#include "vr/ProSpiMatchDay.hpp"
 #include "vr/ProSpiCameraMatching.hpp"
 #include "vr/ProSpiBookkeeping.hpp"
 #include "vr/ProSpiCameraReturnSmoothing.hpp"
@@ -466,9 +467,11 @@ public:
         uevr::prospi::cut_guard::Status status{};
         uevr::prospi::trace::NativeSource current_source{};
         uevr::prospi::repair::Reason repair_reason{};
+        // Consumed synchronously on the same publisher thread as the view.
+        const uevr::prospi::matchday::Seat* seat{};
     };
     bool uses_prospi_camera_cut_guard() const;
-    CameraViewOffsets get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame, bool primary_eye) const;
+    CameraViewOffsets get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame, bool primary_eye, bool right_eye) const;
 
     auto get_world_scale() const {
         return m_world_scale->value();
@@ -2547,6 +2550,10 @@ private:
         const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const;
     void flush_prospi_subject_observation();
     void draw_prospi_subject_framing();
+    void draw_prospi_matchday();
+    void load_prospi_matchday(const utility::Config& cfg, bool defaults);
+    void save_prospi_matchday(utility::Config& cfg);
+    mutable uevr::prospi::matchday::State m_matchday;
     void publish_prospi_tv_pitching_tuning();
     std::atomic<int32_t> m_prospi_subject_edition{}; // 0 = pending, -1 = unrecognized.
     std::atomic_bool m_prospi_subject_validate_requested{};

@@ -33,6 +33,7 @@
 #include "mods/FrameworkConfig.hpp"
 #include "render/D3D12Diagnostics.hpp"
 #include "Framework.hpp"
+#include "mods/vr/ProSpiProfiles.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -1177,6 +1178,20 @@ std::filesystem::path Framework::get_persistent_dir() {
     return result;
 }
 
+namespace uevr::prospi::profiles {
+Edition current() {
+    static const auto edition = identify(utility::get_module_pathw(utility::get_executable()).value_or(L""));
+    return edition;
+}
+
+const fs::path& active() {
+    // Freeze selection for the process: enabling split profiles must not
+    // redirect a save in the middle of a session.
+    static const auto result = select(Framework::get_persistent_dir(), current());
+    return result;
+}
+}
+
 void Framework::save_config() {
     std::scoped_lock _{m_config_mtx};
 
@@ -1188,7 +1203,7 @@ void Framework::save_config() {
         mod->on_config_save(cfg);
     }
 
-    if (!cfg.save(get_persistent_dir("config.txt").string())) {
+    if (!cfg.save((uevr::prospi::profiles::active() / "config.txt").string())) {
         spdlog::info("Failed to save config");
         return;
     }
@@ -1204,6 +1219,15 @@ void Framework::save_config() {
 void Framework::reset_config() try {
     std::scoped_lock _{m_config_mtx};
 
+    namespace profiles = uevr::prospi::profiles;
+    if (profiles::current() != profiles::Edition::unknown) {
+        const auto& source = profiles::active();
+        if (std::filesystem::exists(source / "config.txt") &&
+            !profiles::snapshot(source, source / "before_reset" / profiles::stamp())) {
+            spdlog::error("[ProSpi] Could not back up saved settings; reset cancelled");
+            return;
+        }
+    }
     m_mods->reload_config(true);
 
     spdlog::info("Removed config");

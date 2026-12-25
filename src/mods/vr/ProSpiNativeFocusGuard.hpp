@@ -34,6 +34,7 @@ struct Request {
     bool protected_camera{}, automatic_source{}, close_camera{}, baseline_camera{};
     float dolly{}, lift{}, predicted_z{}, floor{}, max_lift{}, base_fov{};
     float forward_offset{}, right_offset{}, up_offset{};
+    float home_intro_dolly{};
 };
 
 inline bool keep_dugout_field_floor(bool enabled, int32_t mode, bool field_rule, bool authored_dugout) noexcept {

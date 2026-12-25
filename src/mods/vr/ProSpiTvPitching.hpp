@@ -167,7 +167,12 @@ inline constexpr bool tunable(Preset preset) noexcept {
     return preset == Preset::ballpark || preset == Preset::overhead;
 }
 
-inline bool candidate(const Vector& origin) noexcept {
+inline bool candidate(const Vector& origin, bool expanded = false) noexcept {
+    if (expanded) {
+        for (const auto& rig : rigs) {
+            if (std::abs(origin[2] - rig.origin[2]) < 2 && trace::distance(origin, rig.origin) < 2) { return true; }
+        }
+    }
     return trace::distance(origin, rigs[3].origin) < 2.0f ||
         std::any_of(std::begin(ballpark_variants), std::end(ballpark_variants), [&](const Rig& rig) {
         return std::abs(origin[1] - rig.origin[1]) < 2.0f && trace::distance(origin, rig.origin) < 2.0f;
@@ -202,6 +207,8 @@ struct Evidence {
     Preset view{};
     uint32_t frame{};
     uint32_t role{UINT32_MAX};
+    uint32_t stadium{UINT32_MAX};
+    bool batting{};
 };
 
 struct SubsystemMap {
@@ -258,7 +265,7 @@ Replay replay_status(trace::native::Snapshot<Read, Capacity>& s, Read& read, con
 
 template <class Read, class Live>
 Evidence observe(Read read, const trace::native::Layout& layout, const trace::NativeSource& source,
-    uintptr_t world, Live live) {
+    uintptr_t world, Live live, bool expanded = false) {
     if (!supported(layout)) { return {Status::unsupported}; }
     const auto degrees = vertical_degrees(source);
     if (!degrees) { return {Status::different_view}; }
@@ -326,15 +333,15 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
         // The selected primary child identifies the preset, not a sampled pose
         // from a particular ballpark. Validate its current stadium's rig too.
         view = static_cast<Preset>(authored_id);
-    } else if (role != 7 || !s.value(match + 0xd0, mode) || mode == 1) {
+    } else if ((role != 7 && !(expanded && role == 1)) || !s.value(match + 0xd0, mode) || mode == 1) {
         return {Status::not_ready, view, frame, role};
     } else {
         view = fixed_preset(source, *degrees);
         if (view == Preset::unknown) { view = Preset::ballpark; }
     }
+    uint32_t stadium{UINT32_MAX};
+    if ((expanded || view == Preset::ballpark) && !s.value(match + 0x40, stadium)) { return {Status::no_owner, view}; }
     if (view == Preset::ballpark) {
-        uint32_t stadium{};
-        if (!s.value(match + 0x40, stadium)) { return {Status::no_owner, view}; }
         if (!matches_rig(source, ballpark_rig(stadium), *degrees)) { return {Status::different_view, view}; }
     } else if (regular && !matches_rig(source, rigs[uint32_t(view) - uint32_t(Preset::ballpark)], *degrees)) {
         return {Status::not_ready, view, frame, role};
@@ -359,7 +366,7 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
     if (!s.verify() || !read(base + layout.frame_rva, &frame, sizeof(frame)) || frame != source.frame) {
         return {Status::different_view, view};
     }
-    return {Status::unchanged, view, frame, role};
+    return {Status::unchanged, view, frame, role, stadium, role == 1};
 }
 
 inline constexpr int32_t dolly_min_cm = -1200, dolly_max_cm = 1600;
@@ -394,15 +401,17 @@ struct Adjustment {
 };
 
 inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& source, float dolly, float lift,
-    const Tunings& tunings = {}) noexcept {
+    const Tunings& tunings = {}, std::optional<Tuning> custom = {}) noexcept {
     if (proof.status != Status::unchanged) { return {0, proof.status}; }
-    if (!tunable(proof.view)) { return {0, Status::unchanged}; }
+    if (proof.view < Preset::ballpark || proof.view > Preset::side ||
+        ((!tunable(proof.view) || proof.batting) && !custom)) { return {0, Status::unchanged}; }
     if (proof.frame != source.frame || !trace::valid_source(source) || !std::isfinite(dolly) || !std::isfinite(lift)) {
         return {0, Status::different_view};
     }
     const bool ballpark = proof.view == Preset::ballpark;
-    const auto tuning = clamp_tuning(ballpark ? tunings.ballpark : tunings.overhead);
-    const bool expected = ballpark ? dolly >= ballpark_min_dolly && dolly <= ballpark_max_dolly : dolly >= 7100 && dolly <= 7275;
+    const auto tuning = clamp_tuning(custom.value_or(ballpark ? tunings.ballpark : tunings.overhead));
+    const bool expected = proof.view == Preset::overhead ? dolly >= 7100 && dolly <= 7275 :
+        dolly >= ballpark_min_dolly && dolly <= ballpark_max_dolly;
     if (!expected || lift < 0 || lift > 80) {
         return {0, Status::different_view};
     }
@@ -420,9 +429,10 @@ inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& sourc
     }
     const auto drop = (source.pose.location[2] - source.look_at[2]) / source.focus_distance;
     if (!std::isfinite(requested) || !std::isfinite(drop) || drop <= 0) { return {0, Status::clearance_needed}; }
-    const auto back = (std::max)(ballpark ? ballpark_min_dolly : 0.0f, dolly + float(dolly_min_cm));
+    const bool low = proof.view != Preset::overhead;
+    const auto back = (std::max)(low ? ballpark_min_dolly : 0.0f, dolly + float(dolly_min_cm));
     const auto forward_limit = dolly + float(dolly_max_cm);
-    const auto front = (std::min)({ballpark ? (std::min)(ballpark_max_dolly, forward_limit) : forward_limit,
+    const auto front = (std::min)({low ? (std::min)(ballpark_max_dolly, forward_limit) : forward_limit,
         source.focus_distance - 1400.0f,
         (source.pose.location[2] + lift - 120.0f) / drop});
     if (!std::isfinite(front) || front < dolly) { return {0, Status::clearance_needed}; }

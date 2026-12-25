@@ -161,6 +161,15 @@ inline bool outward_outfield_rig(const trace::Pose& p) noexcept {
         trace::angle_delta(p.rotation[0], 0) <= 35 && std::sin(p.rotation[1] * 0.017453292519943295f) <= -0.35f;
 }
 
+inline bool home_intro_rig(const trace::Pose& p) noexcept {
+    // The same low mount at the wider introduction lens. Its soft BallFollow
+    // label drops mid-shot, at which point the normal base dolly is correct.
+    return p.fov >= 23 && p.fov <= 24.5f && trace::valid_pose(p) &&
+        std::abs(p.location[0] - 1450) <= 2 && std::abs(p.location[1] + 1950) <= 2 &&
+        std::abs(p.location[2] - 50) <= 2 && p.rotation[0] >= 1.6f && p.rotation[0] <= 2.3f &&
+        trace::angle_delta(p.rotation[1], 125) <= 1 && trace::angle_delta(p.rotation[2], 0) <= .01f;
+}
+
 inline bool near_home_ball_follow_rig(const trace::Pose& p) noexcept {
     // The recorded low pan from the first-base side toward home. Do not mirror
     // this envelope or admit standing gameplay or elevated foul-ball shots.
@@ -200,7 +209,9 @@ inline bool crossing_candidate(const Request& r, bool presentation_camera,
         (!corner_scope(scope) || corner_rig(r, scope)) &&
         (scope != AuthoredScope::center_replay || (slow_shots::center_replay(r.camera) &&
             r.camera.fov <= 8.1f && r.dolly >= 8700 && r.dolly <= 9350)) &&
-        (!home_ball_follow || (r.zone == 1 && r.dolly >= 2000 && r.dolly <= 3150 && near_home_ball_follow_rig(r.camera))) &&
+        (!home_ball_follow || (r.zone == 1 && (r.home_intro_dolly != 0 ?
+            r.home_intro_dolly >= 700 && r.home_intro_dolly <= 950 && std::abs(r.dolly - 3200) <= 1 && home_intro_rig(r.camera) :
+            r.dolly >= 2000 && r.dolly <= 3150 && near_home_ball_follow_rig(r.camera)))) &&
         ((scope != AuthoredScope::near_home_crossing && scope != AuthoredScope::interview_repair) || near_home_crossing_rig(r.camera)) &&
         (!dugout_scope(scope) || dugout_repair_rig(r.camera)) &&
         (scope != AuthoredScope::home_pan_repair || home_pan_repair_rig(r.camera)) &&
@@ -327,6 +338,9 @@ inline std::optional<AuthoredProjection> project_authored_target(const Request& 
         (source.look_at[0] < 20 || source.look_at[0] > 400 || source.look_at[1] < -100 || source.look_at[1] > 150 ||
             source.look_at[2] < 90 || source.look_at[2] > 145 ||
             source.focus_distance < 2150 || source.focus_distance > 2580)) { return {}; }
+    if (scope == AuthoredScope::near_home_ball_follow && r.home_intro_dolly != 0 &&
+        (source.look_at[0] > 125 || std::abs(source.look_at[1]) > 80 ||
+            source.look_at[2] < 115 || source.focus_distance < 2350 || source.focus_distance > 2475)) { return {}; }
     constexpr double radians = 0.017453292519943295;
     const auto pitch = r.camera.rotation[0] * radians, yaw = r.camera.rotation[1] * radians;
     const auto roll = r.camera.rotation[2] * radians;
@@ -521,7 +535,13 @@ inline Decision bound_authored_window(const Request& r, const trace::NativeSourc
         const auto d = (std::max)(lo, hi - 0.01);
         if (d >= 0 && d <= r.dolly && safe(endpoint(d))) { best = (std::max)(best, d); }
     };
-    solve(0, 0, false); solve(a, b, true);
+    if (scope == AuthoredScope::near_home_ball_follow && r.home_intro_dolly != 0) {
+        // Do not maximize zoom here: match the unassisted end of the same
+        // pan, but only if both eyes and the signed floor still clear.
+        if (safe(endpoint(r.home_intro_dolly))) { best = r.home_intro_dolly; }
+    } else {
+        solve(0, 0, false); solve(a, b, true);
+    }
     if (best < 0) { out.status = Status::no_safe_endpoint; return out; }
     const auto e = endpoint(best);
     const auto depth = p.depth - e.dolly;
