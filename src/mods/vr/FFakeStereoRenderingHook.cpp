@@ -63,6 +63,7 @@
 #include "utility/VirtualSlotValidation.hpp"
 #include "utility/SceneStateValidation.hpp"
 #include "utility/SceneStateImagePages.hpp"
+#include "utility/RHICommandValidation.hpp"
 #include "utility/VtableExecutableValidation.hpp"
 #include "UE521ViewExtensionCode.hpp"
 #include <sdk/KtjLStereoBootstrap.hpp>
@@ -9891,7 +9892,7 @@ bool overlaps_current_thread_stack(uintptr_t address, size_t size) {
     return address < stack_high && address + size > stack_low;
 }
 
-bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*& reason) {
+bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*& reason, bool image_checks = false) {
     const auto address = reinterpret_cast<uintptr_t>(command);
 
     if (command == nullptr || (address & (alignof(void*) - 1)) != 0) {
@@ -9911,21 +9912,11 @@ bool is_probable_new_rhi_command(sdk::FRHICommandBase_New* command, const char*&
     }
 
     const auto vtable = *reinterpret_cast<uintptr_t*>(address);
-    if (!is_readable_process_range(vtable, sizeof(uintptr_t)) ||
-        !utility::get_module_within(reinterpret_cast<void*>(vtable)).has_value())
-    {
-        reason = "vtable is not module-owned";
-        return false;
-    }
-
-    const auto execute = *reinterpret_cast<uintptr_t*>(vtable);
-    if (!is_executable_process_range(execute, 1)) {
-        reason = "first vtable entry is not executable";
-        return false;
-    }
-
-    reason = nullptr;
-    return true;
+    const auto pages = utility::scene_state_validation::ImagePages::for_main_executable(image_checks);
+    return utility::rhi_command_validation::check_dispatch(vtable, reason, pages,
+        is_readable_process_range, [](uintptr_t table) {
+            return utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
+        }, is_executable_process_range);
 }
 
 bool swgr_rhi_command_layout_validated() {
@@ -23574,7 +23565,9 @@ struct SceneViewExtensionAnalyzer {
         }
 
         const char* rejection_reason = nullptr;
-        if (!is_probable_new_rhi_command(last_command, rejection_reason)) {
+        const bool image_checks = vr->native_rhi_command_page_checks_requested() &&
+            vr->can_use_native_rhi_command_page_checks();
+        if (!is_probable_new_rhi_command(last_command, rejection_reason, image_checks)) {
             if (preserve_pending_identity) {
                 runtime->on_pre_render_render_thread(frame_count);
             }
