@@ -144,6 +144,15 @@ template<class Expect> void run(Expect expect) {
     expect(!trims.get(proof),"replay inherited TV override");
 
     auto& budget = state.budget;
+    expect(!state.extra_shadows && !state.preshadows,"experimental shadow expansion enabled by default");
+    state.crowd=true;
+    for (unsigned i=0;i<25;++i) {
+        state.tick(ss::Rig::backstop,48,ss::Status::active,true);
+        expect(!state.relief,"seat requested a crowd change");
+        state.tick(ss::Rig::plate_pan,48,ss::Status::active);
+        expect(!state.relief,"expanded rig requested a crowd change");
+    }
+    state.crowd=false;
     for (unsigned i=0; i<120; ++i) {
         expect(!budget.update(ss::Rig::none,60),"slow normal shot changed");
         expect(!budget.update(ss::Rig::backstop,33.4),"healthy backstop changed");
@@ -191,6 +200,28 @@ template<class Expect> void run(Expect expect) {
     expect(!seat.sample(1,3,7,7,14,true,next,true).valid && !seat.saved,"cut bypassed manager change");
 
     auto& rec = state.recorder;
+    {
+        md::Recorder diagnostic;
+        diagnostic.enable(true);
+        md::Sample u{.ns=1,.ms=42,.preset=777,.paired=true,.pinned=true,.source_valid=true};
+        auto step = [&](float ms) {
+            u.ns+=42'000'000; ++u.frame; u.ms=ms;
+            return diagnostic.push(u);
+        };
+        for (int i=0;i<14;++i) { expect(!step(44),"early capture"); }
+        u.source_pos[1]=3800;
+        for (int i=0;i<13;++i) { expect(!step(46),"borrowed pressure on pinned cut"); }
+        u.paired=false;
+        for (int i=0;i<20;++i) { expect(!step(44),"unpaired trigger"); }
+        u.paired=true;
+        expect(!step(300),"single hitch");
+        for (int i=0;i<15;++i) { expect(!step(i%4==0?33:43),"early trigger"); }
+        expect(step(48),"unknown source not detected");
+        for (int i=0;i<200;++i) { expect(!step(48),"retriggered in same sustained dip"); }
+        for (int i=0;i<20;++i) { expect(!step(33),"recovery triggered"); }
+        for (int i=0;i<11;++i) { expect(!step(42),"early rearm"); }
+        expect(step(44),"sustained trigger did not rearm");
+    }
     md::Sample s{.ns=1,.ms=33};
     rec.push(s);
     expect(!rec.copy(),"disabled recorder allocated history");

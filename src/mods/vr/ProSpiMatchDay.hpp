@@ -114,7 +114,7 @@ private:
     unsigned m_run{};
 };
 
-enum Trigger : unsigned { stall=1, slow=2, crossing=4, jump=8, shadow=16, cut=32, crowd=64, clip=128 };
+enum Trigger : unsigned { stall=1, slow=2, crossing=4, jump=8, shadow=16, cut=32, crowd=64, clip=128, sustained=256 };
 struct Sample {
     uint64_t ns{}, frame{};
     float ms{}, x{}, y{}, z{}, pitch{}, yaw{}, fov{}, dolly{}, lift{}, depth{}, target_y{};
@@ -125,6 +125,11 @@ struct Sample {
     trace::Vector aim{};
     uint32_t native_frame{};
     bool paired{}, pinned{};
+    trace::Vector source_pos{}, source_rot{};
+    bool source_valid{};
+    int preshadows{}, instances{}, lods{};
+    float cot_in{}, cot_out{}, slope_in{}, slope_out{}, bias_out{};
+    uint64_t cull_calls{}, player_calls{}, restored{}, intentional_off{};
     void record_aim(const trace::NativeSource& n, float base) noexcept {
         if (!(base >= 5 && base <= 175 && n.pose.aspect_valid && n.pose.aspect > 0 && n.pose.aspect <= 3)) { return; }
         target = true;
@@ -132,6 +137,31 @@ struct Sample {
         aim = n.look_at;
         depth = n.focus_distance - dolly;
         target_y = depth > 0 ? -lift * n.pose.aspect / (depth * std::tan(base*.00872664626f)) : 0;
+    }
+};
+
+// Diagnostic only. A hitch, menu, discontinuity or missing eye cannot arm
+// the trigger. Keep unknown camera families observable without changing them.
+struct Pressure {
+    unsigned bits{}, length{}, slow_count{};
+    uint64_t last_trigger{};
+    bool latched{};
+    bool observe(const Sample& s, bool changed) noexcept {
+        if (changed || !s.paired || !s.source_valid || !(s.ms > 0 && s.ms <= 120)) {
+            bits = length = slow_count = 0;
+            latched = false;
+            return false;
+        }
+        slow_count -= bits >> 15;
+        bits = ((bits << 1) | unsigned(s.ms >= 37.5f)) & 0xffffu;
+        slow_count += bits & 1;
+        if (length < 16) { ++length; }
+        if (slow_count <= 3) { latched = false; }
+        if (latched || length < 16 || slow_count < 12 ||
+            (last_trigger && s.ns - last_trigger < 5'000'000'000)) { return false; }
+        last_trigger = s.ns;
+        latched = true;
+        return true;
     }
 };
 
@@ -148,12 +178,19 @@ struct History {
     std::array<Incident,count> events{};
     uint64_t total{}, triggers{};
     unsigned streak{}, remaining{};
+    Pressure pressure{};
     void push(Sample s) noexcept {
         if (!(s.ms > 0 && std::isfinite(s.ms)) || !s.ns) { return; }
         const auto& prev = ring[(total + capacity - 1) % capacity];
         if (total && s.ns <= prev.ns) { return; }
         const bool gap = total && s.ns - prev.ns > 500'000'000;
-        const bool changed = !total || gap || prev.preset != s.preset || prev.mode != s.mode ||
+        const bool source_cut = s.source_valid && prev.source_valid &&
+            (std::abs(s.source_pos[0]-prev.source_pos[0]) > 750 ||
+             std::abs(s.source_pos[1]-prev.source_pos[1]) > 750 ||
+             std::abs(s.source_pos[2]-prev.source_pos[2]) > 750 ||
+             trace::angle_delta(s.source_rot[1],prev.source_rot[1]) > 30);
+        const bool changed = !total || gap || source_cut || prev.pinned != s.pinned ||
+            prev.preset != s.preset || prev.mode != s.mode ||
             std::abs(prev.fov - s.fov) > 8 || trace::angle_delta(prev.yaw,s.yaw) > 30 ||
             std::abs(prev.x-s.x) > 750 || std::abs(prev.y-s.y) > 750 || std::abs(prev.z-s.z) > 750;
         if (changed) { s.flags |= cut; streak = 0; }
@@ -166,7 +203,8 @@ struct History {
         if (s.target && s.depth > 0 && std::abs(s.target_y) > 1.05f) { s.flags |= clip; }
         if ((!changed && (std::abs(s.dolly-prev.dolly) > 100 || std::abs(s.lift-prev.lift) > 50)) ||
             (s.paired && s.eye_delta > .1f)) { s.flags |= jump; }
-        if (total && s.shadows != prev.shadows) { s.flags |= shadow; }
+        if (pressure.observe(s,changed || s.ns-prev.ns > 150'000'000)) { s.flags |= sustained; }
+        if (total && (s.shadows != prev.shadows || s.preshadows != prev.preshadows)) { s.flags |= shadow; }
         if (total && s.relief != prev.relief) { s.flags |= crowd; }
         const auto onset = s.flags & ~(cut | (changed ? 0u : (prev.flags & (crossing | clip | slow | stall | jump))));
         if (remaining && !gap) {
@@ -191,11 +229,13 @@ public:
         if (on && !m_data) { m_data = std::make_unique<History>(); }
         enabled.store(on,std::memory_order_release);
     }
-    void push(Sample s) {
+    bool push(Sample s) {
         std::unique_lock lock{m_mutex,std::try_to_lock};
-        if (!lock || !m_data || !enabled.load(std::memory_order_relaxed)) { return; }
+        if (!lock || !m_data || !enabled.load(std::memory_order_relaxed)) { return false; }
+        const auto before = m_data->pressure.last_trigger;
         m_data->push(s);
         retained.store(unsigned((std::min)(m_data->triggers,uint64_t(History::count))),std::memory_order_relaxed);
+        return before != m_data->pressure.last_trigger;
     }
     std::unique_ptr<History> copy() {
         auto result = std::make_unique<History>();
@@ -328,6 +368,8 @@ struct Stand {
 
 struct State {
     std::atomic<bool> ease{}, extended{}, crowd{}, haptics{};
+    std::atomic<bool> extra_shadows{}, preshadows{}, scene_pages{};
+    std::atomic<slow_shots::Status> pre_status{};
     std::atomic<int> strength{65};
     std::atomic<bool> relief{};
     std::atomic<unsigned> current_slot{slots};
@@ -337,16 +379,18 @@ struct State {
     Stand stand;
     Sample pending{};
     uint64_t seen_epoch{};
-    void tick(slow_shots::Rig rig, double ms, slow_shots::Status status) {
+    bool tick(slow_shots::Rig rig, double ms, slow_shots::Status status, bool pinned = false) {
         const bool requested = crowd.load(std::memory_order_relaxed);
-        const bool active = budget.update(requested ? rig : slow_shots::Rig::none, ms);
+        const bool active = budget.update(requested && !pinned ? rig : slow_shots::Rig::none, ms);
         if (active != relief.load(std::memory_order_relaxed)) { relief.store(active); }
+        bool triggered = false;
         if (pending.ns && recorder.enabled.load(std::memory_order_acquire)) {
             pending.ms = float(ms);
-            recorder.push(pending);
+            triggered = recorder.push(pending);
         }
         pending.ns = 0;
         last_rig = rig; shadows = status;
+        return triggered;
     }
     slow_shots::Rig last_rig{};
     slow_shots::Status shadows{};

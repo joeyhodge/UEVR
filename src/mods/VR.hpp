@@ -2184,8 +2184,8 @@ private:
     std::string get_current_game_camera_id();
 
     void update_fullscreen_16x9_camera_compatibility(sdk::UGameEngine* engine);
-    void update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot);
-    void update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig shot, double elapsed_ms);
+    void update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot);
+    void update_prospi_shot_shadows(uevr::prospi::slow_shots::Shot shot, double elapsed_ms);
     void publish_prospi_camera_calibrations();
     void update_prospi_camera_trace_control();
     void clear_prospi_balanced_player_visibility_cache();
@@ -2546,6 +2546,7 @@ private:
         bool automatic{}, matched{}, optics{};
     };
     void identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout);
+    const uevr::prospi::trace::native::Layout* verified_ebaseball_scene_image() const;
     void observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uint64_t frame, uint64_t now,
         const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const;
     void flush_prospi_subject_observation();
@@ -2644,6 +2645,10 @@ private:
     float m_prospi_tune_camera_dolly_distance{3000.0f};
     float m_prospi_tune_camera_projection_multiplier{1.0f};
     uevr::prospi::slow_shots::ShadowBudget m_prospi_shadow_budget{};
+    uevr::prospi::slow_shots::PreshadowBudget m_prospi_preshadow_budget{};
+    bool prospi_shadows_pending() const noexcept {
+        return m_prospi_shadow_budget.pending() || m_prospi_preshadow_budget.pending();
+    }
     std::atomic<uevr::prospi::slow_shots::Status> m_prospi_shadow_status{};
     bool m_prospi_telephoto_perf_baselines_valid{false};
     float m_prospi_telephoto_perf_baseline_view_distance_scale{1.0f};

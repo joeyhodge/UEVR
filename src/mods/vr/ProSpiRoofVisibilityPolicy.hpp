@@ -138,7 +138,7 @@ inline bool stadium_geometry(std::wstring_view component, std::wstring_view mesh
     return c == m;
 }
 
-enum class Geometry : uint8_t { rejected, structural, observed_background };
+enum class Geometry : uint8_t { rejected, structural, observed_background, game_timed };
 
 inline bool observed_roof_detail(std::wstring_view name, std::wstring_view package) {
     const auto lower = lowercase(name);
@@ -171,6 +171,13 @@ inline Geometry geometry(std::wstring_view component, std::wstring_view mesh,
     if (slash == std::wstring::npos || package.substr(slash + 1) != m) { return Geometry::rejected; }
     if (m.starts_with(L"sm_")) { m.erase(0, 3); }
     if (c != m) { return Geometry::rejected; }
+    // Hiroshima parks inactive trains at field origin. A train previously
+    // visible on the railway must still obey the game's next hide request.
+    if (package.starts_with(L"/game/stadiums/hiroshima/") && c.starts_with(L"p00_soto__") &&
+        (c.find(L"_local_train_") != std::wstring::npos || c.find(L"_freight_train_") != std::wstring::npos ||
+            c.find(L"_nozomi_") != std::wstring::npos)) {
+        return Geometry::game_timed;
+    }
     // These Fukuoka surfaces are genuinely shown in the respective editions'
     // controlled normal-camera samples. They still require game-visible proof;
     // this is not permission to reveal hidden scoreboard/display variants.
@@ -234,6 +241,7 @@ struct Lease {
 };
 
 inline bool disposable_pending(const VisibilityProof& proof, const Lease& lease) {
+    if (proof.kind == Geometry::game_timed) { return !lease.forced; }
     return proof.kind == Geometry::observed_background && !proof.allows_override() &&
         !proof.inherited_override && !lease.forced;
 }

@@ -224,6 +224,73 @@ template<class Expect> void run(Expect expect) {
     update(Rig::none,33);
     expect(!budget.pending() && live.value == ss::stock, "upper-deck relief outlived cut");
 
+    // Session 08: the input changed while the observer stayed in seats 5 and 9.
+    const tr::Pose plate{{-100,3800,1500},{-12,-96,0},13.2f,0,0,true};
+    const tr::Pose side_l{{-2446.2f,1997.8f,1305},{-15,-40,0},23.3f,0,0,true};
+    const tr::Pose side_r{{2446.2f,1997.8f,1305},{-11,-142,0},24,0,0,true};
+    const tr::Pose reverse{{6680,-7450,1750},{-10,132,0},15,0,0,true};
+    expect(ss::expanded(plate,Camera::high_plate)==Rig::plate_pan &&
+        ss::expanded(side_l,Camera::upper_left)==Rig::side_left &&
+        ss::expanded(side_r,Camera::upper_right)==Rig::side_right &&
+        ss::expanded(reverse,Camera::deep_follow)==Rig::reverse_outfield,"new replay origins");
+    for (auto p : {plate,side_l,side_r,reverse}) {
+        for (auto cam : {Camera::high_plate,Camera::upper_left,Camera::upper_right,Camera::deep_follow}) {
+            expect(ss::classify(p,cam)==Rig::none && ss::expanded(p,Camera::none)==Rig::none,
+                "opt-in leaked into stock policy");
+            auto bad=p; bad.location[0]+=5;
+            expect(ss::expanded(bad,cam)==Rig::none,"unverified mount");
+            bad=p; bad.rotation[1]+=90;
+            expect(ss::expanded(bad,cam)==Rig::none,"unrelated pan");
+            bad=p; bad.fov=69.7f;
+            expect(ss::expanded(bad,cam)==Rig::none,"transition lens");
+            bad=p; bad.valid=false;
+            expect(ss::expanded(bad,cam)==Rig::none,"invalid pose");
+        }
+    }
+    ss::Scope scope{11,22,true};
+    auto gated = [&](double ms) {
+        return budget.update(Rig::plate_pan,ms,[&]{++reads; return live;},
+            [&](uintptr_t id,float from,float to) {
+                if (id!=live.owner || from!=live.value) { return false; }
+                live.value=to; ++writes; return true;
+            },scope);
+    };
+    const auto no_poll = reads;
+    for (int i=0;i<1000;++i) { gated(33); }
+    for (int i=0;i<4;++i) { gated(44); }
+    expect(no_poll==reads && gated(43)==Status::active && budget.owns(live),"extended pressure gate");
+    scope.manager++;
+    expect(gated(41)==Status::idle && live.value==ss::stock,"manager change retained quality override");
+    for (int i=0;i<6;++i) { gated(36); }
+    scope.pinned=false;
+    expect(live.value==ss::reduced && gated(38)==Status::idle && live.value==ss::stock,"pin release");
+    update(Rig::none,0);
+
+    ss::PreshadowBudget pre;
+    ss::Binding minimum{88,8};
+    const auto pre_tick = [&](Rig rig,double ms) {
+        return pre.update(rig,ms,[&]{ ++reads; return minimum; },
+            [&](uintptr_t id,float from,float to) {
+                if (id!=minimum.owner || minimum.value!=from) { return false; }
+                ++writes; minimum.value=to; return true;
+            },scope);
+    };
+    const auto stage2 = reads;
+    for (int i=0;i<40;++i) { pre_tick(Rig::plate_pan,36); }
+    for (int i=0;i<9;++i) { pre_tick(Rig::plate_pan,48); }
+    expect(reads==stage2 && pre_tick(Rig::plate_pan,46)==Status::active && minimum.value==12,"preshadow timing");
+    for (int i=0;i<60;++i) { pre_tick(Rig::plate_pan,33); }
+    expect(reads==stage2+1 && minimum.value==12,"preshadow polling or oscillation");
+    pre_tick(Rig::none,0);
+    expect(minimum.value==8 && !pre.pending(),"preshadow not restored on disable");
+    minimum.value=10;
+    for (int i=0;i<20;++i) { pre_tick(Rig::side_left,50); }
+    expect(minimum.value==10 && !pre.owns(minimum),"custom preshadow overwritten");
+    minimum.value=8;
+    for (int i=0;i<20;++i) { pre_tick(Rig::side_right,50); }
+    minimum.value=6; pre_tick(Rig::none,38);
+    expect(minimum.value==6 && !pre.pending(),"preshadow restore clobbered another writer");
+
     // Captured center-field pan. All samples have the same camera owner.
     struct Sample { float pitch,yaw,fov,dolly,lift,focus; tr::Vector point; bool missed; };
     constexpr Sample shots[]{

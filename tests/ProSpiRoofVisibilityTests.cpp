@@ -94,6 +94,26 @@ void background_names() {
         require(geometry(std::wstring{name} + L"_another", mesh, package) == Geometry::rejected,
             "background component/mesh identities must agree");
     }
+    for (const auto name : {L"p00_soto__03_local_train_tnj_d", L"p00_soto__04_local_train_hro_d",
+            L"p00_soto__03_nozomi_tyo_d", L"p00_soto__04_nozomi_hkt_d", L"p00_soto__03_local_train_hro_n",
+            L"p00_soto__03_nozomi_tyo_n", L"p00_soto__01_freight_train_3_alpha"}) {
+        const auto mesh = std::wstring{L"SM_"} + name;
+        const auto package = std::wstring{L"/Game/Stadiums/Hiroshima/Meshes/"} +
+            (mesh.ends_with(L"_n") ? L"Night/" : L"Day/") + mesh;
+        VisibilityProof train{geometry(std::wstring{name} + L".fbx(dhiroshima)", mesh, package)};
+        train.sample_unforced(true);
+        train.game_request(true, true);
+        train.game_request(false, false);
+        require(train.kind == Geometry::game_timed && !train.allows_override() && disposable_pending(train, {}),
+            "previously visible trains must return to game control when parked");
+    }
+    for (const auto name : {L"p00_soto__04_elevated_railway_01", L"p00_soto__04_trainsteeltower01",
+            L"p00_soto__04_trainsteeltower_alpha_02"}) {
+        const auto mesh = std::wstring{L"SM_"} + name;
+        const auto package = std::wstring{L"/Game/Stadiums/Hiroshima/Meshes/Day/"} + mesh;
+        require(geometry(name, mesh, package) == Geometry::observed_background,
+            "the railway and towers remain eligible scenery");
+    }
     for (const auto name : {L"p03_outfield_wallProxy01", L"p03_outfield_roofMask01", L"p03_outfield_wallLOD2",
             L"p03_outfield_wall_variant2", L"p03_outfield_wall_extra01", L"p03_outfield_wallSpectator01"}) {
         const auto mesh = std::wstring{L"SM_"} + name;

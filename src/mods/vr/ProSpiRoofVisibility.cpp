@@ -516,6 +516,9 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
     // learn() already validated this binding. Reuse that result only within
     // this operation; after any native call, eligibility is checked again.
     bool force_eligible(Entry& entry, std::optional<bool> requested = {}) {
+        // Keep the checked binding in the existing bounded cache so repeated
+        // visibility calls don't need to resolve three asset names each time.
+        if (entry.proof.kind == Geometry::game_timed) { return true; }
         bool current{};
         if (!visible.get(entry.component, current)) { return false; }
         if (!entry.proof.allows_override()) {
@@ -725,9 +728,11 @@ void VisibilityGuard::update(sdk::UObjectBase* viewport, bool enabled) noexcept 
         if (!m_impl) { m_impl = std::make_shared<Impl>(); }
         const auto previous = status();
         m_impl->update(viewport, enabled);
-        const auto learning = static_cast<uint32_t>(std::count_if(m_impl->entries.begin(), m_impl->entries.end(),
-            [](const auto& item) { return !item.second.proof.allows_override(); }));
-        const auto targets = static_cast<uint32_t>(m_impl->entries.size()) - learning;
+        uint32_t learning{}, targets{};
+        for (const auto& [_, entry] : m_impl->entries) {
+            if (entry.proof.allows_override()) { ++targets; }
+            else if (entry.proof.kind == Geometry::observed_background) { ++learning; }
+        }
         const auto current = !enabled ? Status::off :
             m_impl->initialization.attempted && !m_impl->initialization.supported ? Status::unsupported :
             m_impl->enabled.load() && targets ? Status::active :

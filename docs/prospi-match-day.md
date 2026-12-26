@@ -37,8 +37,34 @@ Manual overrides, emulation, split-screen and 2D are not test targets.
   qualifying camera can trigger the change. It reduces per-object shadow
   resolution, so near shadows can soften too. It skips custom settings.
   Changing mounts or leaving the eligible view releases the override.
-  These extra views never request a crowd LOD change. A pinned seat is
-  ineligible for either adjustment.
+  These extra views never request a crowd LOD change. Pinned seats are
+  excluded unless the separate extended shadow option is enabled.
+- **Extended slow-shot shadows** (eBaseball, default off,
+  `VR_ProSpiMatchDayShadowCoverage`) adds the observed high plate pan, two
+  side-deck mounts and opposite outfield pan. Includes pinned seats, using
+  the *underlying* qualifying game shot, not the seat location. Requires
+  Slow Shot Shadow Relief. Added or pinned views require five consecutive
+  intervals >=37.5 ms or six >=35.5 ms. Unknown cameras never authorize a
+  change. Pinned seats remain ineligible for adaptive crowd LOD.
+- **Small preshadow relief** (eBaseball, default off,
+  `VR_ProSpiMatchDayPreshadows`) requires ten more consecutive intervals
+  >=37.5 ms with shadow relief active. Tries 12 instead of 8 for
+  `r.Shadow.MinPreShadowResolution` with the stock 16-texel fade endpoint.
+  Small preshadows can fade sooner. This does not resize the shadow cache,
+  modify the headset camera, or change player/crowd visibility. Both stages
+  restore only values still owned on the same CVar, and release on a rig,
+  world, camera-manager or pin transition. Higher priority settings win.
+- **Native Fix page checks** (experimental, `VR_ProSpiMatchDayScenePages`)
+  is a separate default-off test, not part of any quick preset. Requires
+  a verified eBaseball image, Windows, DX12 and Native Stereo Fix. Only
+  resident read-only slots and executable/read pages inside that image
+  can use the fast checks. Both state pointers and both table entries
+  are still read, and module ownership is still required. No page results
+  are saved. Uncertain pages use normal validation. For comparisons change
+  only this checkbox and compare the same source shot and seat.
+- Hiroshima: the stadium guard leaves the visibility of local, freight
+  and Nozomi trains to the game, even after they have previously been seen.
+  The railway, towers, roofs, stands and spectator visibility are unaffected.
 - **Adaptive crowd LOD** (eBaseball, experimental) needs the existing
   Spectator World Cull and LOD overrides. After six consecutive slow
   intervals (at least 35.5 ms) on the qualified backstop or center-replay
@@ -111,7 +137,7 @@ holds the snapshot lock. The producer never waits for export.
 - Flags are a bit mask: 1 stall (50 ms), 2 sustained below 29 ticks per
   second, 4 passed the aim point, 8 abrupt offsets or different per-eye
   corrections, 16 shadow change, 32 possible cut, 64 crowd budget change,
-  128 estimated vertical clip. A cut alone is not a failure.
+  128 estimated vertical clip, 256 sustained pressure. A cut alone is not a failure.
 - `paired` means both offset callbacks were observed for the same camera
   epoch and frame. `eye_offset_delta` compares automatic translations in
   cm, not IPD, physical eye pose or the final rendered pixels.
@@ -119,6 +145,34 @@ holds the snapshot lock. The producer never waits for export.
   game look-at point is not a player's bounds. The recorder reuses existing
   pose evidence, including [Observe](prospi-subject-framing.md) samples when
   available. It does not authorize subject-based motion or scan the roster.
+
+## Optional CPU and GPU capture (Steam eBaseball, Windows)
+
+1. Enable **Record Mode 3 incidents** and close the overlay in an exhibition.
+2. In an administrator PowerShell, run `tools/support/capture-prospi.ps1`
+   (optionally `-PinnedOnly`). No capture or elevation starts in the backend.
+   `-CheckOnly` checks the profile definitions and marker filter without
+   enabling providers. It cannot verify that recording will start.
+3. Play normally. The first new matching SlowWindow in the log after warm-up
+   saves a private system-wide ETL under LocalAppData/UEVR/SupportCaptures,
+   plus the matched marker. Budget: two 128 MiB memory rings; allow 2 GiB of
+   disk headroom. If WPR rejects a provider with 0xc558300c, the script
+   retries once with a separately named CPU-only 128 MiB ring (`cpu.etl`).
+   Default timeout 12 minutes. No match cancels this instance
+   only. The system trace may contain unrelated process names and paths.
+4. Export the flight CSV before quitting. Align its sample_ns with trigger.txt
+   (Windows steady clock/QPC). Check for dropped events and overlap before
+   attributing a stall. Buffered log markers older than 20 seconds are
+   ignored. GPU queue events are not individual draw timings, and missing
+   GPU execution data must not be treated as zero GPU work.
+
+The recorder detects at least 12 of 16 paired intervals >=37.5 ms, including
+unknown rigs. A source cut, pin change, missing pair or interval over 120 ms
+breaks the window. Markers are rate limited. Source columns describe the
+original camera, even for a pin. Cull and LOD columns are last-observed
+uniform inputs/outputs, not visibility counts. Compare only across advancing
+cull_calls; player counters are cumulative and may flush in batches. Compare
+the same source and seat with one relief option changed at a time.
 
 ## Profiles
 

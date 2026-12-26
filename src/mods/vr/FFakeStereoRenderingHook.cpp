@@ -62,6 +62,7 @@
 #include "utility/HookDiagnostics.hpp"
 #include "utility/VirtualSlotValidation.hpp"
 #include "utility/SceneStateValidation.hpp"
+#include "utility/SceneStateImagePages.hpp"
 #include "utility/VtableExecutableValidation.hpp"
 #include "ProSpiSlateValidation.hpp"
 #include "UE521ViewExtensionCode.hpp"
@@ -27231,13 +27232,21 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             bool pair_valid = true;
             const char* pair_reject_reason = nullptr;
 
+            utility::scene_state_validation::ImagePages image_pages{};
+            if (vr->m_matchday.scene_pages.load(std::memory_order_relaxed)) {
+                if (const auto* image = vr->verified_ebaseball_scene_image()) {
+                    image_pages = utility::scene_state_validation::ImagePages::for_native_image(image->base, image->image_size);
+                }
+            }
             {
                 std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
                 const auto& metadata = g_hook->m_sceneview_data.native_stereo_views;
                 auto scene_state_checks = utility::scene_state_validation::batch<2>(
-                    [](uintptr_t address, uintptr_t& value) { return safe_read_value(address, value); },
-                    [](uintptr_t table, uintptr_t first) {
-                        return is_executable_process_range(first, 1) &&
+                    [&](uintptr_t address, uintptr_t& value) {
+                        return image_pages.read(address, value, [](uintptr_t p, uintptr_t& out) { return safe_read_value(p, out); });
+                    },
+                    [&](uintptr_t table, uintptr_t first) {
+                        return (image_pages.resident(first, true) || is_executable_process_range(first, 1)) &&
                             utility::get_module_within(reinterpret_cast<void*>(table)).has_value();
                     });
                 for (uint32_t view_index = 0; view_index < 2; ++view_index) {

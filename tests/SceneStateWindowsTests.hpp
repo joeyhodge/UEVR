@@ -11,9 +11,11 @@
 #include <array>
 #include <cstring>
 #include "utility/SceneStateValidation.hpp"
+#include "utility/SceneStateImagePages.hpp"
 
 namespace scene_state_windows_tests {
-template<class Expect> void run(const Expect& expect) {
+using utility::scene_state_validation::ImagePages;
+template<class Expect> void exercise(const Expect& expect, bool use_pages) {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     if (system.dwPageSize != 4096) { expect(false, "owned-page fixture requires 4 KiB Windows pages"); return; }
@@ -44,16 +46,19 @@ template<class Expect> void run(const Expect& expect) {
                           : p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
                             p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
     };
+    const auto pages = use_pages ? ImagePages::for_native_image(0x10000, UINTPTR_MAX - 0x10000) : ImagePages{};
     const auto make = [&] {
         return utility::scene_state_validation::batch<2>(
             [&](uintptr_t address, uintptr_t& out) {
-                if (!range(address, sizeof(out), false)) { return false; }
-                std::memcpy(&out, reinterpret_cast<void*>(address), sizeof(out));
-                return true;
+                return pages.read(address, out, [&](uintptr_t ptr, uintptr_t& value) {
+                    if (!range(ptr, sizeof(value), false)) { return false; }
+                    std::memcpy(&value, reinterpret_cast<void*>(ptr), sizeof(value));
+                    return true;
+                });
             },
             [&](uintptr_t vtable, uintptr_t first) {
                 HMODULE module{};
-                return range(first, 1, true) && GetModuleHandleExW(
+                return (pages.resident(first, true) || range(first, 1, true)) && GetModuleHandleExW(
                     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                     reinterpret_cast<LPCWSTR>(vtable), &module) != FALSE;
             });
@@ -67,6 +72,10 @@ template<class Expect> void run(const Expect& expect) {
     };
     expect(!pair(), "readable but non-executable code is rejected");
     if (protect(code, PAGE_EXECUTE_READ)) {
+        if (protect(image_table.data(), PAGE_READONLY)) {
+            expect(pair(), "an image slot can be read without widening its protection");
+            protect(image_table.data(), PAGE_READWRITE);
+        }
         expect(pair(), "two live states can share an image-owned type with executable code");
         if (protect(code, PAGE_READWRITE)) { expect(!pair(), "a new operation sees revoked execution permission"); }
         protect(code, PAGE_EXECUTE_READ);
@@ -110,6 +119,49 @@ template<class Expect> void run(const Expect& expect) {
     expect(!make().check(left), "released state pages remain rejected");
     VirtualFree(code, 0, MEM_RELEASE);
     image_table[0] = 0;
+}
+template<class Expect> void run(const Expect& expect) {
+    exercise(expect, false);
+    exercise(expect, true);
+    uintptr_t slot = 0xabc;
+    const auto ptr = reinterpret_cast<uintptr_t>(&slot);
+    const auto readable = [](HANDLE, PVOID data, DWORD) -> BOOL {
+        auto& page = static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(data)->VirtualAttributes;
+        page.Valid = 1;
+        page.Win32Protection = PAGE_READONLY;
+        return TRUE;
+    };
+    ImagePages image{ptr, sizeof(slot), readable};
+    uintptr_t value{};
+    int fallbacks{};
+    const auto reject = [&](uintptr_t, uintptr_t&) { ++fallbacks; return false; };
+    expect(image.read(ptr, value, reject) && value == slot && !fallbacks, "resident fast path reads the current value");
+    slot = 0xdef;
+    expect(image.read(ptr, value, reject) && value == slot && !fallbacks, "no value cached across reads");
+    expect(!image.resident(ptr, true), "read only is not executable");
+    expect(!image.read(ptr - 8, value, reject) && !image.read(ptr + sizeof(slot), value, reject) && fallbacks == 2,
+        "outside-image slots take the original path");
+    image.size = sizeof(slot) - 1;
+    expect(!image.resident(ptr, false), "partial pointer at image end falls back");
+    image.size = 4096;
+    expect(!image.resident(ptr + 1, false), "unaligned pointer falls back");
+    image.query = [](HANDLE, PVOID, DWORD) -> BOOL { return FALSE; };
+    expect(!image.read(ptr, value, reject) && fallbacks == 3, "query failure uses normal checks");
+    image.query = [](HANDLE, PVOID data, DWORD) -> BOOL {
+        auto& page = static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(data)->VirtualAttributes;
+        page.Valid = 1;
+        page.Win32Protection = PAGE_EXECUTE_READ;
+        return TRUE;
+    };
+    expect(image.resident(ptr, true) && !image.resident(ptr, false), "exact executable permission only");
+    image.query = [](HANDLE, PVOID data, DWORD) -> BOOL {
+        auto& page = static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(data)->VirtualAttributes;
+        page.Valid = 1;
+        page.Win32Protection = PAGE_EXECUTE_READ | PAGE_GUARD;
+        return TRUE;
+    };
+    expect(!image.resident(ptr, true), "a guard cannot be masked out");
+    expect(!ImagePages{}.read(ptr, value, reject) && fallbacks == 4, "disabled uses normal validation");
 }
 }
 #else

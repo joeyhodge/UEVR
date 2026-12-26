@@ -7993,8 +7993,8 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     }
 
     if (!get_runtime()->loaded || !is_hmd_active()) {
-        if (m_prospi_shadow_budget.pending()) {
-            update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig::none, 0);
+        if (prospi_shadows_pending()) {
+            update_prospi_shot_shadows({}, 0);
         }
         if (is_prospi_executable()) {
             m_matchday.stand.reset();
@@ -8020,15 +8020,23 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     publish_prospi_world_cull_settings();
 
     update_prospi_camera_trace_control();
-    uevr::prospi::slow_shots::Rig shadow_shot{};
+    uevr::prospi::slow_shots::Shot shadow_shot{};
     update_game_fov(shadow_shot);
-    if (is_prospi_executable() || m_prospi_shadow_budget.pending()) {
+    if (is_prospi_executable() || prospi_shadows_pending()) {
         const auto elapsed = std::chrono::duration<double, std::milli>(now - previous_engine_tick).count();
-        const auto shadow = m_prospi_slow_shot_shadows->value() ? shadow_shot : uevr::prospi::slow_shots::Rig::none;
-        if (shadow != uevr::prospi::slow_shots::Rig::none || m_prospi_shadow_budget.pending()) {
+        const auto shadow = m_prospi_slow_shot_shadows->value() ? shadow_shot : uevr::prospi::slow_shots::Shot{};
+        if (shadow.rig != uevr::prospi::slow_shots::Rig::none || prospi_shadows_pending()) {
             update_prospi_shot_shadows(shadow, elapsed);
         }
-        m_matchday.tick(shadow_shot,elapsed,m_prospi_shadow_status.load(std::memory_order_relaxed));
+        const auto& sample = m_matchday.pending;
+        const auto stamp = sample.ns;
+        if (m_matchday.tick(shadow_shot.rig,elapsed,m_prospi_shadow_status.load(std::memory_order_relaxed),
+                shadow_shot.scope.pinned)) {
+            SPDLOG_INFO("[ProSpi][SlowWindow] pid={} sample_ns={} frame={} pinned={} preset={} rig={} shadows={} pre={} source={:.0f},{:.0f},{:.0f} player_restores={} instances={} cot={:.2f}->{:.2f}",
+                GetCurrentProcessId(),stamp,sample.frame,int(sample.pinned),sample.preset,sample.rig,sample.shadows,
+                sample.preshadows,sample.source_pos[0],sample.source_pos[1],sample.source_pos[2],
+                sample.restored,sample.instances,sample.cot_in,sample.cot_out);
+        }
     }
     update_shf_auto_2d_mode(engine);
     update_dispatch_movie_state(engine);
@@ -9561,13 +9569,13 @@ static bool supports_prospi_automatic_window(const VR& vr) {
         !vr.is_splitscreen_compatibility_enabled() && !vr.is_sceneview_compatibility_enabled();
 }
 
-void VR::update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig shot, double elapsed_ms) {
+void VR::update_prospi_shot_shadows(uevr::prospi::slow_shots::Shot shot, double elapsed_ms) {
     namespace shots = uevr::prospi::slow_shots;
     // Resolve the exact name only at entry/exit, never keep a callable pointer
     // across ticks, and never enqueue a write that could arrive on another cut.
-    const auto lookup = []() -> sdk::IConsoleVariable* {
+    const auto lookup = [](const wchar_t* name = L"r.Shadow.TexelsPerPixel") -> sdk::IConsoleVariable* {
         auto* manager = sdk::FConsoleManager::get();
-        return manager ? static_cast<sdk::IConsoleVariable*>(manager->find(L"r.Shadow.TexelsPerPixel")) : nullptr;
+        return manager ? static_cast<sdk::IConsoleVariable*>(manager->find(name)) : nullptr;
     };
     const auto read = [&]() -> shots::Binding {
         try {
@@ -9588,14 +9596,47 @@ void VR::update_prospi_shot_shadows(uevr::prospi::slow_shots::Rig shot, double e
             return variable->Set(target == shots::stock ? L"1.27324" : L"0.64", 0) && variable->TryGetFloat() == target;
         } catch (...) { return false; }
     };
-    const auto status = m_prospi_shadow_budget.update(shot, elapsed_ms, read, write);
+    const auto status = m_prospi_shadow_budget.update(shot.rig, elapsed_ms, read, write, shot.scope);
     if (status != m_prospi_shadow_status.load(std::memory_order_relaxed)) {
         m_prospi_shadow_status.store(status, std::memory_order_relaxed);
-        SPDLOG_INFO("[ProSpi][ShotShadows] rig={} status={} tick_ms={:.2f}", int(shot), int(status), elapsed_ms);
+        SPDLOG_INFO("[ProSpi][ShotShadows] rig={} status={} tick_ms={:.2f}", int(shot.rig), int(status), elapsed_ms);
+    }
+
+    const auto pre_rig = status == shots::Status::active && m_matchday.preshadows.load(std::memory_order_relaxed)
+        ? shot.rig : shots::Rig::none;
+    if (pre_rig == shots::Rig::none && !m_prospi_preshadow_budget.pending()) { return; }
+    // Keep the cache allocation, resolution factor and fade endpoint intact.
+    // Only move the low end of the stock 8..16 texel fade, never a user override.
+    constexpr auto minimum = L"r.Shadow.MinPreShadowResolution";
+    const auto read_pre = [&]() -> shots::Binding {
+        try {
+            if (auto* var = lookup(minimum)) {
+                (void)var->GetInt();
+                if (auto v = var->TryGetInt()) { return {reinterpret_cast<uintptr_t>(var),float(*v)}; }
+            }
+        } catch (...) {}
+        return {};
+    };
+    const auto write_pre = [&](uintptr_t owner, float expected, float target) {
+        try {
+            if (target == 12) {
+                if (!m_prospi_shadow_budget.owns(read())) { return false; }
+                auto* fade = lookup(L"r.Shadow.PreShadowFadeResolution");
+                if (!fade || fade->TryGetInt() != 16) { return false; }
+            }
+            auto* var = lookup(minimum);
+            return var && reinterpret_cast<uintptr_t>(var) == owner && var->TryGetInt() == int(expected) &&
+                var->Set(target == 12 ? L"12" : L"8", 0) && var->TryGetInt() == int(target);
+        } catch (...) { return false; }
+    };
+    const auto pre = m_prospi_preshadow_budget.update(pre_rig, elapsed_ms, read_pre, write_pre, shot.scope);
+    if (pre != m_matchday.pre_status.load(std::memory_order_relaxed)) {
+        m_matchday.pre_status.store(pre, std::memory_order_relaxed);
+        SPDLOG_INFO("[ProSpi][Preshadows] rig={} status={} tick_ms={:.2f}",int(pre_rig),int(pre),elapsed_ms);
     }
 }
 
-void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
+void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
     ZoneScopedN("ProSpi/Update game FOV and cut framing");
     uint64_t prospi_cut_epoch{};
     if (m_match_game_fov_prospi_native_focus_guard->value() &&
@@ -12590,9 +12631,13 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
 
     update_prospi_telephoto_perf_override(telephoto_perf_should_apply, telephoto_perf_target);
 
+    const bool additional_shots = is_ebaseball_pro_spirit && m_prospi_slow_shot_shadows->value() &&
+        m_matchday.extra_shadows.load(std::memory_order_relaxed);
+    const bool pinned = is_ebaseball_pro_spirit && m_matchday.stand.active.load(std::memory_order_relaxed);
     if (is_ebaseball_pro_spirit && (m_prospi_slow_shot_shadows->value() ||
         m_matchday.crowd.load(std::memory_order_relaxed)) && !m_disable_vr &&
-        !m_matchday.stand.active.load(std::memory_order_relaxed) &&
+        (!pinned || (additional_shots && uses_prospi_camera_cut_guard() && !is_decoupled_pitch_enabled() &&
+                     m_matchday.stand.command.load(std::memory_order_acquire) == uevr::prospi::matchday::Command::none)) &&
         m_match_game_fov_prospi_auto_camera_sequencer_mode->value() == 3 &&
         m_match_game_fov_prospi_auto_camera_sequencer->value() && m_match_game_fov_dolly->value() &&
         !prospi_calibration_applied && !prospi_tv_override_applied && !generic_camera_preset_applied &&
@@ -12626,12 +12671,18 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Rig& shadow_shot) {
                 camera = ShotCamera::deep_follow;
             }
         }
-        const auto candidate = uevr::prospi::slow_shots::classify({
-            {location->x, location->y, location->z}, {rotation->x, rotation->y, rotation->z}, raw_fov, 0, 0, true}, camera);
+        const uevr::prospi::trace::Pose pose{
+            {location->x, location->y, location->z}, {rotation->x, rotation->y, rotation->z}, raw_fov, 0, 0, true};
+        auto candidate = uevr::prospi::slow_shots::classify(pose,camera);
+        if (candidate == uevr::prospi::slow_shots::Rig::none && additional_shots) {
+            candidate = uevr::prospi::slow_shots::expanded(pose,camera);
+        }
         if (candidate != uevr::prospi::slow_shots::Rig::none &&
             (m_prospi_slow_shot_shadows->value() || uevr::prospi::slow_shots::crowd_eligible(candidate))) {
             const auto layout = m_prospi_native_focus_probe.validated_native_layout();
-            if (layout && uevr::prospi::trace::native::ebaseball_layout(*layout)) { shadow_shot = candidate; }
+            if (layout && uevr::prospi::trace::native::ebaseball_layout(*layout)) {
+                shadow_shot = {candidate, {uintptr_t(world),uintptr_t(pcm),pinned}};
+            }
         }
     }
 
@@ -13554,6 +13605,24 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 .guard=int(result.status),.repair=int(result.repair_reason),.rig=int(md.last_rig),
                 .shadows=int(md.shadows),.relief=md.relief.load(std::memory_order_relaxed),
                 .right=result.right,.pinned=result.seat != nullptr};
+            // Preserve the source separately from the seat. These are existing
+            // hook counters, not a new visibility pass or a draw-count estimate.
+            s.source_pos = input.location;
+            s.source_rot = input.rotation;
+            s.source_valid = input.valid && snapshot->observation_world && snapshot->observation_pcm &&
+                snapshot->camera.valid && s.fov > 0 && s.fov < 179 && is_ebaseball_pro_spirit_variant();
+            s.preshadows = int(md.pre_status.load(std::memory_order_relaxed));
+            s.cull_calls = m_prospi_spectator_world_cull_call_count.load(std::memory_order_relaxed);
+            s.instances = m_prospi_spectator_world_cull_last_num_instances.load(std::memory_order_relaxed);
+            s.lods = m_prospi_spectator_world_cull_last_num_lods.load(std::memory_order_relaxed);
+            s.cot_in = m_prospi_spectator_world_cull_last_horizontal_before.load(std::memory_order_relaxed);
+            s.cot_out = m_prospi_spectator_world_cull_last_horizontal_after.load(std::memory_order_relaxed);
+            s.slope_in = m_prospi_spectator_world_cull_last_lod_slope_before.load(std::memory_order_relaxed);
+            s.slope_out = m_prospi_spectator_world_cull_last_lod_slope_after.load(std::memory_order_relaxed);
+            s.bias_out = m_prospi_spectator_world_cull_last_lod_bias_after.load(std::memory_order_relaxed);
+            s.player_calls = m_prospi_player_visibility_call_count.load(std::memory_order_relaxed);
+            s.restored = m_prospi_player_visibility_forced_count.load(std::memory_order_relaxed);
+            s.intentional_off = m_prospi_player_visibility_intentional_off_count.load(std::memory_order_relaxed);
             if (const auto* seat = result.seat) {
                 s.x = seat->pos[0]; s.y = seat->pos[1]; s.z = seat->pos[2];
                 s.pitch = seat->rotation[0]; s.yaw = seat->rotation[1];
@@ -13753,12 +13822,19 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason});
 }
 
+const uevr::prospi::trace::native::Layout* VR::verified_ebaseball_scene_image() const {
+    if (m_prospi_subject_edition.load(std::memory_order_acquire) != int(uevr::prospi::subject::Edition::ebaseball) ||
+        !is_ebaseball_pro_spirit_variant() || !g_framework || !g_framework->is_dx12()) { return nullptr; }
+    return &m_prospi_subject_layout;
+}
+
 void VR::identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout) {
     using namespace uevr::prospi;
     if (m_prospi_subject_edition.load(std::memory_order_relaxed) != 0) { return; }
     auto layout = existing_layout;
     if (!layout.base) {
         const bool requested = m_prospi_subject_validate_requested.exchange(false, std::memory_order_relaxed) ||
+            (m_matchday.scene_pages.load(std::memory_order_relaxed) && is_ebaseball_pro_spirit_variant()) ||
             m_prospi_subject_modes[0].load(std::memory_order_acquire) != 0 ||
             m_prospi_subject_modes[1].load(std::memory_order_acquire) != 0;
         if (!requested) { return; }

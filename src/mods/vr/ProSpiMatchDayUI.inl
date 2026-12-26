@@ -17,14 +17,19 @@ inline bool export_history(Recorder& recorder) noexcept try {
     std::filesystem::create_directories(root);
     std::ofstream out{root / ("flight-" + profiles::stamp() + ".csv")};
     out.imbue(std::locale::classic());
-    out << "event,trigger_ns,sample_ns,frame,tick_ms,x,y,z,pitch,yaw,fov,dolly,lift,aim_valid,depth,aim_y,preset,mode,guard,repair,rig,shadows,crowd_budget,flags,side,paired,eye_offset_delta,pinned,native_frame,aim_x_cm,aim_y_cm,aim_z_cm\n";
+    out << "event,trigger_ns,sample_ns,frame,tick_ms,x,y,z,pitch,yaw,fov,dolly,lift,aim_valid,depth,aim_y,preset,mode,guard,repair,rig,shadows,crowd_budget,flags,side,paired,eye_offset_delta,pinned,native_frame,aim_x_cm,aim_y_cm,aim_z_cm,"
+           "source_valid,source_x,source_y,source_z,source_pitch,source_yaw,preshadows,cull_calls,instances,lods,cot_in,cot_out,slope_in,slope_out,bias_out,player_calls,restored,intentional_off\n";
     const auto row = [&](uint64_t event, uint64_t trigger, const Sample& s) {
         out << event << ',' << trigger << ',' << s.ns << ',' << s.frame << ',' << s.ms << ','
             << s.x << ',' << s.y << ',' << s.z << ',' << s.pitch << ',' << s.yaw << ',' << s.fov << ','
             << s.dolly << ',' << s.lift << ',' << s.target << ',' << s.depth << ',' << s.target_y << ','
             << s.preset << ',' << s.mode << ',' << s.guard << ',' << s.repair << ',' << s.rig << ','
             << s.shadows << ',' << s.relief << ',' << s.flags << ',' << s.right << ',' << s.paired << ','
-            << s.eye_delta << ',' << s.pinned << ',' << s.native_frame << ',' << s.aim[0] << ',' << s.aim[1] << ',' << s.aim[2] << '\n';
+            << s.eye_delta << ',' << s.pinned << ',' << s.native_frame << ',' << s.aim[0] << ',' << s.aim[1] << ',' << s.aim[2] << ','
+            << s.source_valid << ',' << s.source_pos[0] << ',' << s.source_pos[1] << ',' << s.source_pos[2] << ','
+            << s.source_rot[0] << ',' << s.source_rot[1] << ',' << s.preshadows << ',' << s.cull_calls << ','
+            << s.instances << ',' << s.lods << ',' << s.cot_in << ',' << s.cot_out << ',' << s.slope_in << ','
+            << s.slope_out << ',' << s.bias_out << ',' << s.player_calls << ',' << s.restored << ',' << s.intentional_off << '\n';
     };
     const auto& h = *history;
     for (auto i = h.triggers - (std::min)(h.triggers,uint64_t(History::count)); i < h.triggers; ++i) {
@@ -186,6 +191,9 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults) {
     }
     md.ease.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayEase").value_or(false));
     md.crowd.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayCrowd").value_or(false));
+    md.extra_shadows.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayShadowCoverage").value_or(false));
+    md.preshadows.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayPreshadows").value_or(false));
+    md.scene_pages.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayScenePages").value_or(false));
     md.haptics.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayHaptics").value_or(false));
     md.strength.store(defaults ? 65 : int((std::min)(100u,day::read_number(cfg,"VR_ProSpiMatchDayGain",65))));
     for (unsigned i = 0; i < day::slots; ++i) {
@@ -208,6 +216,9 @@ void VR::save_prospi_matchday(utility::Config& cfg) {
     cfg.set<int>("VR_ProSpiMatchDayGain",md.strength.load());
     cfg.set<bool>("VR_ProSpiMatchDayEase",md.ease.load());
     cfg.set<bool>("VR_ProSpiMatchDayCrowd",md.crowd.load());
+    cfg.set<bool>("VR_ProSpiMatchDayShadowCoverage",md.extra_shadows.load());
+    cfg.set<bool>("VR_ProSpiMatchDayPreshadows",md.preshadows.load());
+    cfg.set<bool>("VR_ProSpiMatchDayScenePages",md.scene_pages.load());
     cfg.set<bool>("VR_ProSpiMatchDayTV",md.extended.load());
     for (unsigned i = 0; i < uevr::prospi::matchday::slots; ++i) {
         if (auto packed = md.trims.rows[i].load()) {
@@ -244,6 +255,24 @@ void VR::draw_prospi_matchday() {
             ImGui::TreePop();
         }
         day::toggle("Ease continuous Mode 3 corrections",md.ease);
+        day::toggle("Native Fix page checks (Experimental)",md.scene_pages);
+        if (md.scene_pages.load()) {
+            ImGui::TextWrapped("Windows DX12, verified eBaseball only. Check resident image pages directly. Other pages keep normal validation.");
+        }
+        day::toggle("Extended slow-shot shadows (Experimental)",md.extra_shadows);
+        day::toggle("Small preshadow relief (Experimental)",md.preshadows);
+        if (md.extra_shadows.load() || md.preshadows.load()) {
+            if (!m_prospi_slow_shot_shadows->value()) {
+                ImGui::TextDisabled("Requires Slow Shot Shadow Relief.");
+                if (ImGui::Button("Enable Slow Shot Shadow Relief")) { m_prospi_slow_shot_shadows->value() = true; }
+            }
+            ImGui::TextWrapped("Extended: include verified plate and side pans, even from a pinned seat. Preshadows: fade small shadows sooner only if slow frames persist. Neither option hides players or spectators.");
+        }
+        using Pre = uevr::prospi::slow_shots::Status;
+        const auto pre = md.pre_status.load(std::memory_order_relaxed);
+        if (pre == Pre::active) { ImGui::TextUnformatted("Small preshadow relief active"); }
+        if (pre == Pre::restore_pending) { ImGui::TextUnformatted("Preshadow restore pending"); }
+        if (pre == Pre::declined) { ImGui::TextDisabled("Preshadow settings unavailable or customized; skipped"); }
         day::toggle("Adaptive crowd LOD (Experimental)",md.crowd);
         if (md.crowd.load()) {
             ImGui::TextWrapped("Reduces only an existing Spectator World LOD boost during sustained slow shots. Budget: %s",
@@ -279,6 +308,7 @@ void VR::draw_prospi_matchday() {
     }
     bool on = md.recorder.enabled.load();
     if (ImGui::Checkbox("Record Mode 3 incidents (session only)",&on)) { md.recorder.enable(on); }
+    if (baseball && on) { ImGui::TextWrapped("Sustained drops mark the log. Run capture-prospi.ps1 separately for CPU/GPU traces."); }
     ImGui::Text("Saved windows: %u / %u, plus last %u samples",md.recorder.retained.load(),day::History::count,day::History::capacity);
     static const char* status = "";
     if (ImGui::Button("Export flight CSV")) {

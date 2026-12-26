@@ -1,0 +1,47 @@
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="ShotCPU" Name="ProSpi sampled CPU">
+      <BufferSize Value="256" />
+      <Buffers Value="512" />
+    </SystemCollector>
+    <EventCollector Id="ShotGPU" Name="ProSpi GPU activity">
+      <BufferSize Value="256" />
+      <Buffers Value="512" />
+    </EventCollector>
+    <SystemProvider Id="ShotStacks">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="Loader" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="SampledProfile" />
+      </Keywords>
+      <Stacks><Stack Value="SampledProfile" /></Stacks>
+    </SystemProvider>
+    <EventProvider Id="Queue" Name="802ec45a-1e99-4b83-9920-87c98277ba9d" NonPagedMemory="true" Level="5" Strict="true">
+      <Keywords><Keyword Value="0x277" /></Keywords>
+      <CaptureStateOnStart Timeout="10"><Keyword Value="0x277" /></CaptureStateOnStart>
+      <CaptureStateOnSave Timeout="10"><Keyword Value="0x277" /></CaptureStateOnSave>
+    </EventProvider>
+    <EventProvider Id="Present" Name="ca11c036-0102-4a2d-a6ad-f03cfed5d3c9" NonPagedMemory="true" Level="5">
+      <Keywords><Keyword Value="0xf" /></Keywords>
+    </EventProvider>
+    <Profile Id="ProSpiShot.Verbose.Memory" Name="ProSpiShot"
+             Description="One slow eBaseball shot" LoggingMode="Memory" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="ShotCPU"><SystemProviderId Value="ShotStacks" /></SystemCollectorId>
+        <EventCollectorId Value="ShotGPU">
+          <EventProviders>
+            <EventProviderId Value="Queue" />
+            <EventProviderId Value="Present" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="ProSpiSample.Verbose.Memory" Name="ProSpiSample"
+             Description="Slow eBaseball shot, CPU only" LoggingMode="Memory" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="ShotCPU"><SystemProviderId Value="ShotStacks" /></SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
