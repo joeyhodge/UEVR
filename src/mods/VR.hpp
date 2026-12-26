@@ -735,6 +735,11 @@ public:
     bool native_stereo_fix_page_checks_requested() const {
         return m_native_stereo_fix_page_checks.value();
     }
+    bool native_rhi_command_page_checks_requested() const {
+        return m_native_rhi_command_page_checks.value();
+    }
+    bool can_use_native_rhi_command_page_checks() const;
+    void draw_native_rhi_command_page_checks();
 
     bool is_native_stereo_fix_texture_array_submit_enabled() const;
     bool is_native_stereo_array_ready() const;
@@ -1827,6 +1832,7 @@ private:
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     ModAtomicToggle m_native_stereo_fix_page_checks{generate_name("NativeStereoFixPageChecks"), false};
+    ModAtomicToggle m_native_rhi_command_page_checks{generate_name("NativeRHICommandPageChecks"), false};
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
     const ModToggle::Ptr m_native_stereo_fix_async_openxr_wait{ ModToggle::create(generate_name("NativeStereoFixAsyncOpenXRWait"), false) };
     const ModToggle::Ptr m_native_openxr_wait_only{ ModToggle::create(generate_name("NativeOpenXRAsyncWaitOnly"), uevr::openxr_wait::default_enabled) };
@@ -2174,6 +2180,7 @@ public:
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
             m_native_stereo_fix_page_checks,
+            m_native_rhi_command_page_checks,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
             *m_native_openxr_wait_only,
