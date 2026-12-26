@@ -46,6 +46,7 @@
 
 #include <tracy/Tracy.hpp>
 #include "utility/SupportDiagnostics.hpp"
+#include "utility/SceneStateImagePages.hpp"
 #include "utility/BuildIdentity.hpp"
 #include "utility/PacingRecorder.hpp"
 #include "utility/PacingRecorderJson.hpp"
@@ -4434,6 +4435,7 @@ nlohmann::json VR::get_support_diagnostics() {
             {"note", "Ages belong to the last telemetry sample, not necessarily this export; zero samples means unavailable."}}},
         {"native_fix_same_pass", is_native_stereo_fix_same_pass_enabled()},
         {"native_fix_preserve_secondary_pass", is_native_stereo_fix_preserve_secondary_pass_enabled()},
+        {"native_fix_page_checks_requested", native_stereo_fix_page_checks_requested()},
     };
     if (m_fake_stereo_hook != nullptr) {
         if (const auto rtm = m_fake_stereo_hook->get_render_target_manager(); rtm != nullptr) {
@@ -8958,6 +8960,16 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "Recommended for UE5.5 and newer. Keeps the real secondary-eye pass identity for per-eye water, "
                 "post-process, and renderer paths while retaining the Native Fix constructor safety guard. "
                 "Disable only to restore the legacy same-pass behavior.");
+            m_native_stereo_fix_page_checks.draw("Native Fix page checks (Experimental)");
+            if (native_stereo_fix_page_checks_requested()) {
+                if (!is_native_stereo_fix_enabled()) {
+                    ImGui::TextDisabled("Requires Native Stereo with Native Stereo Fix enabled.");
+                } else if (!utility::scene_state_validation::ImagePages::for_main_executable(true).query) {
+                    ImGui::TextDisabled("Unsupported process or OS. Using standard checks.");
+                } else {
+                    ImGui::TextWrapped("Checks eligible pages in the game EXE during eye-pair validation. Other addresses use standard checks.");
+                }
+            }
             m_native_stereo_fix_texture_array_submit->draw("Experimental OpenXR Texture-Array Submit");
             {
                 const auto runtime = get_runtime();
