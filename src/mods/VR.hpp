@@ -739,6 +739,10 @@ public:
         return m_native_stereo_fix_preserve_secondary_pass->value();
     }
 
+    bool native_stereo_fix_page_checks_requested() const {
+        return m_native_stereo_fix_page_checks.value();
+    }
+
     bool is_native_stereo_fix_texture_array_submit_enabled() const;
     bool is_native_stereo_array_ready() const;
 
@@ -1958,6 +1962,7 @@ private:
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
+    ModAtomicToggle m_native_stereo_fix_page_checks{generate_name("NativeStereoFixPageChecks"), false};
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
     const ModToggle::Ptr m_native_stereo_fix_async_openxr_wait{ ModToggle::create(generate_name("NativeStereoFixAsyncOpenXRWait"), false) };
     const ModToggle::Ptr m_native_openxr_wait_only{ ModToggle::create(generate_name("NativeOpenXRAsyncWaitOnly"), uevr::openxr_wait::default_enabled) };
@@ -2463,6 +2468,7 @@ public:
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_preserve_secondary_pass,
+            m_native_stereo_fix_page_checks,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,
             *m_native_openxr_wait_only,
@@ -2546,7 +2552,6 @@ private:
         bool automatic{}, matched{}, optics{};
     };
     void identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout);
-    const uevr::prospi::trace::native::Layout* verified_ebaseball_scene_image() const;
     void observe_prospi_subject_view(const uevr::prospi::trace::Pose& input, uint64_t frame, uint64_t now,
         const uevr::prospi::cut_guard::Snapshot& snapshot, const CameraViewOffsets& offsets) const;
     void flush_prospi_subject_observation();

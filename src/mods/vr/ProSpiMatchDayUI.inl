@@ -193,7 +193,6 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults) {
     md.crowd.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayCrowd").value_or(false));
     md.extra_shadows.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayShadowCoverage").value_or(false));
     md.preshadows.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayPreshadows").value_or(false));
-    md.scene_pages.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayScenePages").value_or(false));
     md.haptics.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayHaptics").value_or(false));
     md.strength.store(defaults ? 65 : int((std::min)(100u,day::read_number(cfg,"VR_ProSpiMatchDayGain",65))));
     for (unsigned i = 0; i < day::slots; ++i) {
@@ -218,7 +217,6 @@ void VR::save_prospi_matchday(utility::Config& cfg) {
     cfg.set<bool>("VR_ProSpiMatchDayCrowd",md.crowd.load());
     cfg.set<bool>("VR_ProSpiMatchDayShadowCoverage",md.extra_shadows.load());
     cfg.set<bool>("VR_ProSpiMatchDayPreshadows",md.preshadows.load());
-    cfg.set<bool>("VR_ProSpiMatchDayScenePages",md.scene_pages.load());
     cfg.set<bool>("VR_ProSpiMatchDayTV",md.extended.load());
     for (unsigned i = 0; i < uevr::prospi::matchday::slots; ++i) {
         if (auto packed = md.trims.rows[i].load()) {
@@ -255,10 +253,6 @@ void VR::draw_prospi_matchday() {
             ImGui::TreePop();
         }
         day::toggle("Ease continuous Mode 3 corrections",md.ease);
-        day::toggle("Native Fix page checks (Experimental)",md.scene_pages);
-        if (md.scene_pages.load()) {
-            ImGui::TextWrapped("Windows DX12, verified eBaseball only. Check resident image pages directly. Other pages keep normal validation.");
-        }
         day::toggle("Extended slow-shot shadows (Experimental)",md.extra_shadows);
         day::toggle("Small preshadow relief (Experimental)",md.preshadows);
         if (md.extra_shadows.load() || md.preshadows.load()) {

@@ -368,7 +368,7 @@ struct Stand {
 
 struct State {
     std::atomic<bool> ease{}, extended{}, crowd{}, haptics{};
-    std::atomic<bool> extra_shadows{}, preshadows{}, scene_pages{};
+    std::atomic<bool> extra_shadows{}, preshadows{};
     std::atomic<slow_shots::Status> pre_status{};
     std::atomic<int> strength{65};
     std::atomic<bool> relief{};

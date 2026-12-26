@@ -15,6 +15,8 @@
 
 namespace scene_state_windows_tests {
 using utility::scene_state_validation::ImagePages;
+inline uintptr_t image_code() noexcept { return 1; }
+
 template<class Expect> void exercise(const Expect& expect, bool use_pages) {
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
@@ -46,7 +48,13 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
                           : p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
                             p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
     };
-    const auto pages = use_pages ? ImagePages::for_native_image(0x10000, UINTPTR_MAX - 0x10000) : ImagePages{};
+    const auto pages = ImagePages::for_main_executable(use_pages);
+    if (!use_pages || GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
+        expect(!pages.query && !pages.base && !pages.size, "disabled and Wine paths never query pages");
+    } else {
+        expect(pages.query && pages.base == reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) &&
+            table >= pages.base && table - pages.base < pages.size, "only the executable supplies page bounds");
+    }
     const auto make = [&] {
         return utility::scene_state_validation::batch<2>(
             [&](uintptr_t address, uintptr_t& out) {
@@ -74,8 +82,20 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
     if (protect(code, PAGE_EXECUTE_READ)) {
         if (protect(image_table.data(), PAGE_READONLY)) {
             expect(pair(), "an image slot can be read without widening its protection");
+            expect(!pages.resident(reinterpret_cast<uintptr_t>(code), true) && !pages.resident(left, false),
+                "a private executable page and the states never use the image path");
             protect(image_table.data(), PAGE_READWRITE);
         }
+        // A real image table and real code, including a mid-session opt-out.
+        image_table[0] = reinterpret_cast<uintptr_t>(&image_code);
+        if (protect(image_table.data(), PAGE_READONLY)) {
+            expect(pair(), "a main-image code slot passes with either validator");
+            const auto disabled = ImagePages::for_main_executable(false);
+            expect(!disabled.query && !disabled.resident(table, false) && !disabled.resident(image_table[0], true),
+                "turning the option off cannot reuse the process resolver");
+            protect(image_table.data(), PAGE_READWRITE);
+        }
+        image_table[0] = reinterpret_cast<uintptr_t>(code);
         expect(pair(), "two live states can share an image-owned type with executable code");
         if (protect(code, PAGE_READWRITE)) { expect(!pair(), "a new operation sees revoked execution permission"); }
         protect(code, PAGE_EXECUTE_READ);
@@ -145,6 +165,21 @@ template<class Expect> void run(const Expect& expect) {
     expect(!image.resident(ptr, false), "partial pointer at image end falls back");
     image.size = 4096;
     expect(!image.resident(ptr + 1, false), "unaligned pointer falls back");
+    expect(!ImagePages{ptr, UINTPTR_MAX, readable}.resident(ptr, false), "overflowing image cannot qualify");
+    for (DWORD flags : {DWORD(PAGE_READWRITE), DWORD(PAGE_WRITECOPY), DWORD(PAGE_EXECUTE_READWRITE),
+            DWORD(PAGE_EXECUTE_WRITECOPY), DWORD(PAGE_NOACCESS), DWORD(PAGE_READONLY | PAGE_GUARD)}) {
+        PSAPI_WORKING_SET_EX_INFORMATION fixture{};
+        fixture.VirtualAttributes.Valid = 1;
+        fixture.VirtualAttributes.Win32Protection = flags;
+        static PSAPI_WORKING_SET_EX_BLOCK attributes{};
+        attributes = fixture.VirtualAttributes;
+        image.query = [](HANDLE, PVOID data, DWORD) -> BOOL {
+            static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(data)->VirtualAttributes = attributes;
+            return TRUE;
+        };
+        expect(!image.resident(ptr, false) && !image.resident(ptr, true),
+            "ambiguous or mutable protection never substitutes for a normal check");
+    }
     image.query = [](HANDLE, PVOID, DWORD) -> BOOL { return FALSE; };
     expect(!image.read(ptr, value, reject) && fallbacks == 3, "query failure uses normal checks");
     image.query = [](HANDLE, PVOID data, DWORD) -> BOOL {

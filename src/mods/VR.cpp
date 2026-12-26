@@ -54,6 +54,7 @@
 
 #include <tracy/Tracy.hpp>
 #include "utility/SupportDiagnostics.hpp"
+#include "utility/SceneStateImagePages.hpp"
 #include "utility/BuildIdentity.hpp"
 #include "utility/PacingRecorder.hpp"
 #include "utility/PacingRecorderJson.hpp"
@@ -5806,6 +5807,7 @@ nlohmann::json VR::get_support_diagnostics() {
             {"note", "Ages belong to the last telemetry sample, not necessarily this export; zero samples means unavailable."}}},
         {"native_fix_same_pass", is_native_stereo_fix_same_pass_enabled()},
         {"native_fix_preserve_secondary_pass", is_native_stereo_fix_preserve_secondary_pass_enabled()},
+        {"native_fix_page_checks_requested", native_stereo_fix_page_checks_requested()},
     };
     if (m_fake_stereo_hook != nullptr) {
         if (const auto rtm = m_fake_stereo_hook->get_render_target_manager(); rtm != nullptr) {
@@ -13822,19 +13824,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason});
 }
 
-const uevr::prospi::trace::native::Layout* VR::verified_ebaseball_scene_image() const {
-    if (m_prospi_subject_edition.load(std::memory_order_acquire) != int(uevr::prospi::subject::Edition::ebaseball) ||
-        !is_ebaseball_pro_spirit_variant() || !g_framework || !g_framework->is_dx12()) { return nullptr; }
-    return &m_prospi_subject_layout;
-}
-
 void VR::identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout) {
     using namespace uevr::prospi;
     if (m_prospi_subject_edition.load(std::memory_order_relaxed) != 0) { return; }
     auto layout = existing_layout;
     if (!layout.base) {
         const bool requested = m_prospi_subject_validate_requested.exchange(false, std::memory_order_relaxed) ||
-            (m_matchday.scene_pages.load(std::memory_order_relaxed) && is_ebaseball_pro_spirit_variant()) ||
             m_prospi_subject_modes[0].load(std::memory_order_acquire) != 0 ||
             m_prospi_subject_modes[1].load(std::memory_order_acquire) != 0;
         if (!requested) { return; }
@@ -16607,6 +16602,16 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "Recommended for UE5.5 and newer. Keeps the real secondary-eye pass identity for per-eye water, "
                 "post-process, and renderer paths while retaining the Native Fix constructor safety guard. "
                 "Disable only to restore the legacy same-pass behavior.");
+            m_native_stereo_fix_page_checks.draw("Native Fix page checks (Experimental)");
+            if (native_stereo_fix_page_checks_requested()) {
+                if (!is_native_stereo_fix_enabled()) {
+                    ImGui::TextDisabled("Requires Native Stereo with Native Stereo Fix enabled.");
+                } else if (!utility::scene_state_validation::ImagePages::for_main_executable(true).query) {
+                    ImGui::TextDisabled("Unsupported process or OS. Using standard checks.");
+                } else {
+                    ImGui::TextWrapped("Checks eligible pages in the game EXE during eye-pair validation. Other addresses use standard checks.");
+                }
+            }
             m_native_stereo_fix_texture_array_submit->draw("Experimental OpenXR Texture-Array Submit");
             {
                 const auto runtime = get_runtime();

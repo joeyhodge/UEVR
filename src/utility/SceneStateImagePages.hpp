@@ -15,17 +15,34 @@ struct ImagePages {
     size_t size{};
     Query query{};
 
-    static ImagePages for_native_image(uintptr_t start, size_t bytes) noexcept {
-        static const auto native = []() -> Query {
+    static ImagePages for_main_executable(bool requested) noexcept {
+        // Do not even resolve PSAPI on the normal path. Only the main EXE
+        // has a lifetime spanning the entire process; never cache DLL bounds.
+        if (!requested) { return {}; }
+        static const auto image = []() -> ImagePages {
             const auto nt = GetModuleHandleW(L"ntdll.dll");
             const auto kernel = GetModuleHandleW(L"kernel32.dll");
-            if (!nt || !kernel || GetProcAddress(nt, "wine_get_version")) { return nullptr; }
+            if (!nt || !kernel || GetProcAddress(nt, "wine_get_version")) { return {}; }
             SYSTEM_INFO info{};
             GetSystemInfo(&info);
-            if (info.dwPageSize != 4096) { return nullptr; }
-            return reinterpret_cast<Query>(GetProcAddress(kernel, "K32QueryWorkingSetEx"));
+            if (info.dwPageSize != 4096) { return {}; }
+            using ModuleInfo = BOOL (WINAPI*)(HANDLE, HMODULE, LPMODULEINFO, DWORD);
+            const auto describe = reinterpret_cast<ModuleInfo>(GetProcAddress(kernel, "K32GetModuleInformation"));
+            const auto query_page = reinterpret_cast<Query>(GetProcAddress(kernel, "K32QueryWorkingSetEx"));
+            const auto exe = GetModuleHandleW(nullptr);
+            MODULEINFO module{};
+            MEMORY_BASIC_INFORMATION region{};
+            const auto start = reinterpret_cast<uintptr_t>(exe);
+            if (!exe || !describe || !query_page ||
+                !describe(GetCurrentProcess(), exe, &module, sizeof(module)) ||
+                module.lpBaseOfDll != exe || !module.SizeOfImage || module.SizeOfImage > UINTPTR_MAX - start ||
+                VirtualQuery(exe, &region, sizeof(region)) != sizeof(region) ||
+                region.AllocationBase != exe || region.Type != MEM_IMAGE || region.State != MEM_COMMIT) {
+                return {};
+            }
+            return {start, module.SizeOfImage, query_page};
         }();
-        return {start, bytes, native};
+        return image;
     }
 
     bool resident(uintptr_t address, bool code) const noexcept {

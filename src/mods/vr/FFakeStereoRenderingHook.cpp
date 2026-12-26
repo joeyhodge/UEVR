@@ -27232,12 +27232,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             bool pair_valid = true;
             const char* pair_reject_reason = nullptr;
 
-            utility::scene_state_validation::ImagePages image_pages{};
-            if (vr->m_matchday.scene_pages.load(std::memory_order_relaxed)) {
-                if (const auto* image = vr->verified_ebaseball_scene_image()) {
-                    image_pages = utility::scene_state_validation::ImagePages::for_native_image(image->base, image->image_size);
-                }
-            }
+            const auto image_pages = utility::scene_state_validation::ImagePages::for_main_executable(
+                vr->native_stereo_fix_page_checks_requested());
             {
                 std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
                 const auto& metadata = g_hook->m_sceneview_data.native_stereo_views;

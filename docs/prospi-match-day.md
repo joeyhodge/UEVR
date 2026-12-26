@@ -54,14 +54,10 @@ Manual overrides, emulation, split-screen and 2D are not test targets.
   modify the headset camera, or change player/crowd visibility. Both stages
   restore only values still owned on the same CVar, and release on a rig,
   world, camera-manager or pin transition. Higher priority settings win.
-- **Native Fix page checks** (experimental, `VR_ProSpiMatchDayScenePages`)
-  is a separate default-off test, not part of any quick preset. Requires
-  a verified eBaseball image, Windows, DX12 and Native Stereo Fix. Only
-  resident read-only slots and executable/read pages inside that image
-  can use the fast checks. Both state pointers and both table entries
-  are still read, and module ownership is still required. No page results
-  are saved. Uncertain pages use normal validation. For comparisons change
-  only this checkbox and compare the same source shot and seat.
+- [Native Fix page checks](native-fix-page-checks.md) is now under
+  **VR > Unreal > Native Stereo Fix**. It is off by default and separate
+  from Match Day presets. Re-enable it there for this game if you used
+  the previous eBaseball-only experiment. Compare the same shot and seat.
 - Hiroshima: the stadium guard leaves the visibility of local, freight
   and Nozomi trains to the game, even after they have previously been seen.
   The railway, towers, roofs, stands and spectator visibility are unaffected.
