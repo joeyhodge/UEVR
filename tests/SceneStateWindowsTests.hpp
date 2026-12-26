@@ -12,6 +12,7 @@
 #include <cstring>
 #include "utility/SceneStateValidation.hpp"
 #include "utility/SceneStateImagePages.hpp"
+#include "utility/RHICommandValidation.hpp"
 
 namespace scene_state_windows_tests {
 using utility::scene_state_validation::ImagePages;
@@ -72,6 +73,17 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
             });
     };
     const auto pair = [&] { auto checks = make(); return checks.check(left) && checks.check(right); };
+    unsigned reads{}, owners{}, execs{};
+    const auto dispatch = [&](uintptr_t slot, const ImagePages& image, bool owned = true) {
+        reads = owners = execs = 0;
+        const char* reason = "unset";
+        const auto ok = utility::rhi_command_validation::check_dispatch(slot, reason, image,
+            [&](uintptr_t p, size_t size) { ++reads; return size == sizeof(uintptr_t) && range(p, size, false); },
+            [&](uintptr_t p) { ++owners; return owned && p == table; },
+            [&](uintptr_t p, size_t size) { ++execs; return size == 1 && range(p, size, true); });
+        expect((reason == nullptr) == ok, "RHI validation reports rejection or clears the reason");
+        return ok;
+    };
     DWORD previous{};
     const auto protect = [&](void* address, DWORD flags) {
         const auto ok = VirtualProtect(address, page, flags, &previous) != FALSE;
@@ -79,8 +91,13 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
         return ok;
     };
     expect(!pair(), "readable but non-executable code is rejected");
+    expect(!dispatch(0, pages) && !owners, "bad RHI table fails before ownership");
+    expect(!dispatch(table, pages) && reads && owners && execs, "writable table plus NX code uses full RHI checks");
     if (protect(code, PAGE_EXECUTE_READ)) {
         if (protect(image_table.data(), PAGE_READONLY)) {
+            expect(dispatch(table, pages) && owners == 1 && execs == 1, "read-only RHI table with private RX uses normal code check");
+            expect(!dispatch(table, pages, false) && owners == 1 && !execs, "RHI slot eligibility never grants ownership");
+            expect(dispatch(table, {}) && reads == 1 && execs == 1, "turning RHI pages off restores both range checks");
             expect(pair(), "an image slot can be read without widening its protection");
             expect(!pages.resident(reinterpret_cast<uintptr_t>(code), true) && !pages.resident(left, false),
                 "a private executable page and the states never use the image path");
@@ -104,6 +121,7 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
         auto checks = make();
         expect(checks.check(left), "first eye establishes the local type proof");
         if (protect(image_table.data(), flags)) {
+            expect(!dispatch(table, pages) && reads == 1 && !owners, "a guarded or inaccessible RHI slot is not read");
             expect(!checks.check(right), "even a common table is read freshly after protection changes");
             MEMORY_BASIC_INFORMATION info{};
             const auto queried = VirtualQuery(image_table.data(), &info, sizeof(info));
@@ -119,12 +137,28 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
         }
     }
     if (protect(code, PAGE_EXECUTE_READ | PAGE_GUARD)) {
+        expect(!dispatch(table, pages), "a guarded RHI entry is not executable");
         expect(!pair(), "guarded executable code is not callable");
         MEMORY_BASIC_INFORMATION info{};
         expect(VirtualQuery(code, &info, sizeof(info)) && (info.Protect & PAGE_GUARD), "code guard is not consumed");
         protect(code, PAGE_EXECUTE_READ);
     }
     {
+        image_table[0] = reinterpret_cast<uintptr_t>(&image_code);
+        expect(dispatch(table, pages) && reads == 1 && owners == 1, "writable RHI table still uses standard slot validation");
+        if (protect(image_table.data(), PAGE_READONLY)) {
+            const bool fast_table = pages.resident(table, false);
+            const bool fast_code = pages.resident(image_table[0], true);
+            expect(dispatch(table, pages) && reads == !fast_table && execs == !fast_code && owners == 1,
+                "RHI dispatch uses only independently verified image pages");
+            auto missing = pages;
+            missing.query = [](HANDLE, PVOID, DWORD) -> BOOL { return FALSE; };
+            expect(dispatch(table, missing) && reads == 1 && execs == 1, "unavailable RHI query uses full validation");
+            protect(image_table.data(), PAGE_READWRITE);
+        }
+        image_table[0] = right;
+        expect(!dispatch(table, pages), "a replaced RHI execute slot needs fresh proof");
+        image_table[0] = reinterpret_cast<uintptr_t>(code);
         auto checks = make();
         expect(checks.check(left), "live type is initially accepted");
         image_table[0] = right;
@@ -135,6 +169,19 @@ template<class Expect> void exercise(const Expect& expect, bool use_pages) {
     std::memcpy(states + page + sizeof(uintptr_t), &image_table[0], sizeof(uintptr_t));
     std::memcpy(states + page, &private_table, sizeof(private_table));
     expect(!pair(), "an unowned private vtable does not borrow module ownership from the first eye");
+    expect(!dispatch(private_table, pages) && reads == 1 && owners == 1 && !execs, "private RHI table cannot borrow ownership");
+    if (protect(states + page, PAGE_NOACCESS)) {
+        const ImagePages stale{right, page, [](HANDLE, PVOID data, DWORD) -> BOOL {
+            auto& page_info = static_cast<PSAPI_WORKING_SET_EX_INFORMATION*>(data)->VirtualAttributes;
+            page_info.Valid = 1;
+            page_info.Win32Protection = PAGE_READONLY;
+            return TRUE;
+        }};
+        const char* reason{};
+        const auto allow = [](auto...) { return true; };
+        expect(!utility::rhi_command_validation::check_dispatch(private_table, reason, stale, allow, allow, allow),
+            "lost read access after RHI page query fails closed without a raw retry");
+    }
     VirtualFree(states, 0, MEM_RELEASE);
     expect(!make().check(left), "released state pages remain rejected");
     VirtualFree(code, 0, MEM_RELEASE);

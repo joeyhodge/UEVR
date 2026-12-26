@@ -3978,6 +3978,23 @@ bool VR::is_stalker2_openvr_pair_experiment_enabled() const {
     return target;
 }
 
+bool VR::can_use_native_rhi_command_page_checks() const {
+    return g_framework && g_framework->is_dx12() && is_using_native_stereo() && !is_mono_transition_pending() &&
+        !is_using_2d_screen() && !is_stereo_emulation_enabled() && !is_splitscreen_compatibility_enabled();
+}
+
+void VR::draw_native_rhi_command_page_checks() {
+    m_native_rhi_command_page_checks.draw("RHI command image page checks (Experimental)");
+    if (!native_rhi_command_page_checks_requested()) { return; }
+    if (!can_use_native_rhi_command_page_checks()) {
+        ImGui::TextDisabled("Requires D3D12 Native Stereo without 2D, emulation or split screen.");
+    } else if (!utility::scene_state_validation::ImagePages::for_main_executable(true).query) {
+        ImGui::TextDisabled("Unsupported process or OS. Using standard checks.");
+    } else {
+        ImGui::TextWrapped("Checks eligible game EXE pages on the vtable-based RHI path, with or without Native Fix. Other addresses use standard checks.");
+    }
+}
+
 bool VR::is_native_stereo_fix_texture_array_submit_enabled() const {
     const auto* runtime = get_runtime();
     // Config loads before the first on_frame assignment to m_is_d3d12.
@@ -5798,6 +5815,7 @@ nlohmann::json VR::get_support_diagnostics() {
         {"native_fix_same_pass", is_native_stereo_fix_same_pass_enabled()},
         {"native_fix_preserve_secondary_pass", is_native_stereo_fix_preserve_secondary_pass_enabled()},
         {"native_fix_page_checks_requested", native_stereo_fix_page_checks_requested()},
+        {"native_rhi_command_page_checks_requested", native_rhi_command_page_checks_requested()},
     };
     if (m_fake_stereo_hook != nullptr) {
         if (const auto rtm = m_fake_stereo_hook->get_render_target_manager(); rtm != nullptr) {
@@ -15892,6 +15910,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
             ImGui::Unindent();
         }
+
+        draw_native_rhi_command_page_checks();
 
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Native Stereo Fix")) {
