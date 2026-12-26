@@ -34,19 +34,19 @@ void run(Require require) {
         }
         return true;
     };
-    write(base + match_live, uint8_t{1});
-    write(base + match_root, match);
+    write(base + baseball.live, uint8_t{1});
+    write(base + baseball.root, match);
     write(base + layout.frame_rva, frame);
-    write(match, base + match_vtable);
+    write(match, base + baseball.direct);
     write(match + 0x9c40, bridge);
     write(bridge, match);
     write(bridge + 0x70, scene);
-    write(scene, base + scene_vtable);
+    write(scene, base + baseball.scene);
     write(scene + 0x5910, factory);
-    write(factory, base + factory_vtable);
+    write(factory, base + baseball.factory);
     write(factory + 0x50, match);
     write(scene + 0x59e8, controller);
-    write(controller, base + controller_vtable);
+    write(controller, base + baseball.controller);
     write(controller + 8, match);
     write(controller + 0x288, scene);
     write(match + 0x40, 0u);
@@ -55,14 +55,14 @@ void run(Require require) {
     write(controller + 0x320, 0u);
     write(manager + camera_cut_flags, 0u);
     write(world + world_game_instance, instance);
-    write(base + replay_class, klass);
+    write(base + baseball.replay_type, klass);
     write(collection + 0xb8, instance);
     write(collection + 0xc0, uint8_t{0});
     const SubsystemMap map{.rows = rows, .count = 3, .capacity = 4, .inline_bits = {0b101},
         .bit_count = 3, .bit_capacity = 128, .first_free = 1, .free_count = 1};
     write(collection + 0x10, map);
     write(rows, std::array<uintptr_t, 9>{klass, subsystem, 0, klass, 0x200b00000, 0, klass + 0x800, 0, 0});
-    const std::array header{base + replay_vtable, uintptr_t{}, klass, uintptr_t{}, instance};
+    const std::array header{base + baseball.replay_table, uintptr_t{}, klass, uintptr_t{}, instance};
     write(subsystem, header);
     write(subsystem + 0x65, uint8_t{0});
     bool registered = true;
@@ -180,16 +180,16 @@ void run(Require require) {
 
     constexpr uintptr_t wrapper = 0x200d00000, alternate = 0x200e00000, input = 0x200f00000;
     const std::array wrapped{controller, controller, alternate, match, scene};
-    write(match, base + regular_match_vtable);
+    write(match, base + baseball.regular);
     require(matchday::seats::park_id(read,layout) == UINT32_MAX,"seat accepted another match's factory");
-    write(factory, base + regular_factory_vtable);
+    write(factory, base + baseball.regular_factory);
     require(matchday::seats::park_id(read,layout) == 0,"regular exhibition park not recognized");
     write(factory + 0x50, scene);
     require(matchday::seats::park_id(read,layout) == UINT32_MAX,"wrong park owner");
     write(factory + 0x50, match);
-    write(base + match_live, uint8_t{0});
+    write(base + baseball.live, uint8_t{0});
     require(matchday::seats::park_id(read,layout) == UINT32_MAX,"park read outside a live match");
-    write(base + match_live, uint8_t{1});
+    write(base + baseball.live, uint8_t{1});
     auto changing = [&](uintptr_t address, void* out, size_t size) {
         const bool ok = read(address,out,size);
         if (address == match + 0x40) { write(match + 0x40, 1u); }
@@ -198,16 +198,16 @@ void run(Require require) {
     require(matchday::seats::park_id(changing,layout) == UINT32_MAX,"unverified park change");
     write(match + 0x40, 0u);
     write(scene + 0x59e8, wrapper);
-    write(wrapper, base + regular_wrapper_vtable);
+    write(wrapper, base + baseball.wrapper);
     write(wrapper + 8, 0u);
     write(wrapper + 0x10, wrapped);
-    write(controller, base + regular_camera_vtable);
+    write(controller, base + baseball.primary);
     write(match + 0x8694, 0u);
     write(match + 0x10, std::array<uint32_t, 2>{2, 0});
     write(match + 0x8668, uint8_t{0});
     write(match + 0x46c, 0u);
     write(match + 0x30a0, input);
-    write(input, std::array{base + regular_input_vtable, match});
+    write(input, std::array{base + baseball.input, match});
     write(input + 0x50, 0u);
     sample = source(rigs[1]);
     write(controller + 0x10, 5u);
@@ -401,6 +401,84 @@ void run(Require require) {
     auto other = trace::native::verified_builds[2].layout;
     other.base = base;
     require(observe(read, other, sample, world, live).status == Status::unsupported, "2025 borrowed the eBaseball layout");
+    const auto watch = [&] { return observe(read,other,sample,world,live,true); };
+    require(watch().status==Status::no_owner && matchday::seats::park_id(read,other)==UINT32_MAX,
+        "2025 accepted eBaseball roots");
+    write(base + 0x106a2de0, frame);
+    write(base + 0x10bc0340, uint8_t{1});
+    write(base + 0x10bc0318, match);
+    write(match, base + 0x09ba61a8);
+    write(match + 0x8350, bridge);
+    write(scene, base + 0x09e1a4c8);
+    write(factory, base + 0x0a416598);
+    write(wrapper, base + 0x0a4afa38);
+    write(wrapper + 0x10, wrapped);
+    write(controller, base + 0x0a51bde8);
+    write(match + 0x6e14, 0u);
+    write(match + 0x6de8, uint8_t{0});
+    write(match + 0x47c, 0u);
+    write(match + 0x30b0, input);
+    write(input, std::array{base + 0x09e14c28, match});
+    write(input + 0x50, 0u);
+    write(base + 0x104241f0, klass);
+    write(subsystem, base + 0x07ac8e08);
+    // In particular, ID 19 is not eBaseball's variant 14.
+    constexpr unsigned variants[]{0,1,2,3,4,5,6,7,8,9,10,11,12,13,13,13,13,13,2,15,16};
+    for (uint32_t park=0; park<std::size(variants); ++park) {
+        write(match + 0x40, park);
+        require(matchday::seats::park_id(read,other)==park,"2025 stadium ID");
+        for (unsigned index=0; index<std::size(rigs); ++index) {
+            const auto& rig = index ? rigs[index] : ballpark_variants[variants[park]];
+            sample = source(rig);
+            write(controller + 0x10, uint32_t(rig.preset));
+            const auto p=watch();
+            require(p.status==Status::director_only && p.stadium==park && p.view==rig.preset &&
+                p.frame==frame && !p.batting,"2025 standby not verified");
+            const auto placement=matchday::place(p,sample,index==3?7200.f:9200.f,20,{},matchday::Trim{-60,90,10,10});
+            require(!placement.forward.applied() && !placement.side && !placement.lift,
+                "Director activated an eBaseball trim in 2025");
+        }
+    }
+    write(match + 0x40, 21u);
+    require(watch().status==Status::no_owner && matchday::seats::park_id(read,other)==UINT32_MAX,
+        "accepted eBaseball-only stadium");
+    write(match + 0x40, 19u);
+    write(controller + 0x10, 4u);
+    sample=source(ballpark_rig(19));
+    require(watch().status!=Status::director_only,"wrong edition park pose");
+    sample=source(ballpark_rig(19,true));
+    write(match + 0x47c, 1u);
+    require(watch().status==Status::not_ready,"2025 batting selected Director");
+    write(match + 0x47c, 0u);
+    write(match + 0x6de8, uint8_t{1});
+    require(watch().status==Status::not_ready,"2025 inactive phase");
+    write(match + 0x6de8, uint8_t{0});
+    write(wrapper + 0x10, alternate);
+    require(watch().status==Status::not_ready,"2025 alternate child");
+    write(wrapper + 0x10, controller);
+    write(manager + camera_cut_flags, camera_cut_mask);
+    require(watch().status==Status::camera_cut,"2025 cut selected Director");
+    write(manager + camera_cut_flags, 0u);
+    write(subsystem + 0x65,uint8_t{1});
+    require(watch().status==Status::replay,"2025 replay selected Director");
+    write(subsystem + 0x65,uint8_t{0});
+    write(subsystem, base + baseball.replay_table);
+    require(watch().status==Status::replay_unknown,"2025 accepted eBaseball replay type");
+    write(subsystem, base + 0x07ac8e08);
+    write(match, base + 0x084f8ab0);
+    require(matchday::seats::park_id(read,other)==UINT32_MAX,"2025 wrong owner/factory pair");
+    write(factory, base + 0x0a3591d8);
+    write(scene + 0x59e8,controller);
+    write(controller,base + 0x0a4ba478);
+    write(match + 0x6e14,1u);
+    require(watch().status==Status::not_ready,"2025 direct TV batting selected Director");
+    write(match + 0x6e14,7u);
+    require(watch().status==Status::director_only,"2025 direct pitching");
+    require(observe(changing,other,sample,world,live,true).status!=Status::director_only,
+        "2025 match changed during verification");
+    write(base + 0x106a2de0,frame+1);
+    require(watch().status==Status::no_owner,"2025 stale frame");
+    sample=source(rigs[0]);
 
     cut_guard::ViewCache cache;
     cut_guard::Decision settled{};

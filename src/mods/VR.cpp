@@ -4458,13 +4458,16 @@ std::optional<std::string> VR::initialize_openxr() {
                     spdlog::info("[VR] Found OpenXR extension: {}", extension_property.extensionName);
                 }
 
-                const std::unordered_set<std::string> wanted_extensions {
+                std::unordered_set<std::string> wanted_extensions {
                     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
                     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
                     uevr::steam_frame::extension
                     // To be seen if we need more!
                 };
 
+                if (is_prospi_executable() && m_matchday.comfort.dim.load() && g_framework->is_dx12()) {
+                    wanted_extensions.insert(XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
+                }
                 for (const auto& extension_property : extension_properties) {
                     if (wanted_extensions.contains(extension_property.extensionName)) {
                         spdlog::info("[VR] Enabling {} extension", extension_property.extensionName);
@@ -4518,6 +4521,9 @@ std::optional<std::string> VR::initialize_openxr() {
         }
 
         result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
+        if (result==XR_SUCCESS && is_prospi_executable()) {
+            m_openxr->prospi_seat_dim=m_openxr->enabled_extensions.contains(XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME);
+        }
         if (ktjl_factory_repair && ktjl_factory_repair->retry_after_failure(
                 static_cast<int32_t>(result), m_openxr->instance == XR_NULL_HANDLE)) {
             // Same embedded loader, arguments, extensions, and thread; only WMR's
@@ -4891,6 +4897,11 @@ void VR::on_xinput_get_state(uint32_t* retval, uint32_t user_index, XINPUT_STATE
     m_has_observed_xinput.store(true, std::memory_order_relaxed);
 
     const auto now = std::chrono::steady_clock::now();
+    if (const auto mapping=m_matchday.shortcuts.bindings.load(std::memory_order_relaxed); user_index==0 && mapping>>28) {
+        const bool usable=*retval==ERROR_SUCCESS && state && g_framework && !g_framework->is_drawing_ui();
+        m_matchday.shortcuts.input(mapping,usable ? state->Gamepad.wButtons : 0,usable,
+            uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count()));
+    }
 
     const auto last_engine_tick = m_last_engine_tick.load(std::memory_order_relaxed);
     if (now - last_engine_tick > uevr::input_recovery::GamepadRecovery::engine_stale_after) {
@@ -7846,6 +7857,8 @@ void VR::update_prospi_frame_pace_override(sdk::UGameEngine* engine) {
         m_prospi_max_tick_rate_override_count.load(std::memory_order_relaxed));
 }
 
+static bool supports_prospi_automatic_window(const VR& vr);
+
 void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     service_mono_transition_game_thread();
     ZoneScopedN(__FUNCTION__);
@@ -8040,6 +8053,36 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     publish_prospi_world_cull_settings();
 
     update_prospi_camera_trace_control();
+    if (m_matchday.shortcuts.pending.load(std::memory_order_relaxed)) {
+        namespace day=uevr::prospi::matchday;
+        using A=day::Shortcuts::Action;
+        const auto time=uevr::prospi::trace::Recorder::clock_ns();
+        const auto action=m_matchday.shortcuts.take(time);
+        auto& stand=m_matchday.stand;
+        if (action==A::broadcast) { stand.command.store(day::Command::release); }
+        else if (action==A::mark && m_matchday.recorder.enabled.load()) {
+            m_matchday.recorder.mark(day::Mark::automatic);
+        } else if (action!=A::none && uses_prospi_camera_cut_guard() && !m_disable_vr &&
+            m_prospi_subject_edition.load()>0 && supports_prospi_automatic_window(*this)) {
+            if (action==A::recenter && stand.active.load()) {
+                const auto position=get_position(0);
+                if (std::isfinite(position.y)) {
+                    auto origin=get_standing_origin(); origin.y=position.y;
+                    set_standing_origin(origin); recenter_view();
+                }
+            } else {
+                const auto cmd=action==A::next ? day::Command::next : action==A::previous ? day::Command::previous :
+                    action==A::favorite ? day::Command::favorite : action==A::pin ? day::Command::pin : day::Command::none;
+                if (cmd!=day::Command::none) {
+                    std::unique_lock lock{stand.edit,std::try_to_lock};
+                    if (lock && stand.command.load()==day::Command::none) {
+                        stand.pending={time,day::seats::unknown};
+                        stand.command.store(cmd);
+                    }
+                }
+            }
+        }
+    }
     uevr::prospi::slow_shots::Shot shadow_shot{};
     update_game_fov(shadow_shot);
     if (is_prospi_executable() || prospi_shadows_pending()) {
@@ -13502,13 +13545,15 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
                 !m_match_game_fov_prospi_actual_clamp->value() &&
                 (source == ProSpiAutoCameraSource::RuleAssist || source == ProSpiAutoCameraSource::LearnedNearest);
             bool tv_pitching = false;
-            const auto expanded_tv = m_matchday.extended.load(std::memory_order_relaxed);
+            const bool director_probe = m_matchday.stand.needs_pitch() &&
+                (is_ebaseball_pro_spirit || m_prospi_subject_edition.load() == int(uevr::prospi::subject::Edition::prospi2025));
+            const auto expanded_tv = is_ebaseball_pro_spirit && m_matchday.extended.load(std::memory_order_relaxed);
             uevr::prospi::tv_pitching::Tunings tv_tunings{};
-            if (is_ebaseball_pro_spirit && m_prospi_tv_pitching_placement->value()) {
+            if ((is_ebaseball_pro_spirit && m_prospi_tv_pitching_placement->value()) || director_probe) {
                 using namespace uevr::prospi::tv_pitching;
                 m_prospi_tv_pitching_status.store(Status::off, std::memory_order_relaxed);
                 m_prospi_tv_pitching_role.store(UINT32_MAX, std::memory_order_relaxed);
-                if (automatic && candidate({location->x, location->y, location->z}, expanded_tv) &&
+                if (automatic && candidate({location->x, location->y, location->z}, expanded_tv || director_probe) &&
                     supports_prospi_automatic_window(*this) && !m_prospi_cutscene_segment_active &&
                     !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
                     m_camera_forward_offset->value() == 0 && m_camera_right_offset->value() == 0 &&
@@ -13561,6 +13606,7 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
                 .tv_tunings = tv_tunings,
                 .expanded_tv = expanded_tv, .observation_world = (uintptr_t)world,
                 .observation_fov = base_fov,
+                .director_probe = director_probe,
             }, prospi_cut_epoch);
         }
         if (trace_camera) { trace_camera->dolly_after = dolly_offset; }
@@ -13587,12 +13633,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
     }
     const auto snapshot = m_prospi_camera_cut_offsets.read();
     const auto now = uevr::prospi::trace::Recorder::clock_ns();
-    const auto observed = [&](CameraViewOffsets result) {
+    const auto observed = [&](CameraViewOffsets result, unsigned live_pitch_park = UINT32_MAX) {
         if ((!primary_eye && !right_eye) || !snapshot || snapshot->publisher_thread != GetCurrentThreadId() ||
             now < snapshot->time_ns || now - snapshot->time_ns > 250'000'000) { return result; }
         auto& md = m_matchday;
         auto& stand = md.stand;
-        if (stand.saved.load(std::memory_order_relaxed) ||
+        if (stand.saved.load(std::memory_order_relaxed) || stand.armed.load(std::memory_order_relaxed)!=uevr::prospi::matchday::Mode::manual ||
             stand.command.load(std::memory_order_acquire) != uevr::prospi::matchday::Command::none) {
             if (snapshot->automatic && !m_disable_vr && !is_decoupled_pitch_enabled() &&
                 !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
@@ -13605,7 +13651,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     result.status == uevr::prospi::cut_guard::Status::discontinuity,
                     [this]() noexcept {
                         return uevr::prospi::trace::CameraProbe::spectator_park(m_prospi_subject_layout);
-                    }).valid) {
+                    },live_pitch_park,m_prospi_subject_edition.load()==int(uevr::prospi::subject::Edition::prospi2025)).valid) {
                     result.seat = &stand.pair;
                     result.forward = stand.pair.offsets[0];
                     result.right = stand.pair.offsets[1];
@@ -13613,6 +13659,22 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     result.repair_reason = {};
                 }
             } else if (primary_eye) { stand.reset(); }
+        }
+        auto& comfort=md.comfort;
+        if (comfort.vertical.load(std::memory_order_relaxed) || comfort.turn.load(std::memory_order_relaxed) ||
+            comfort.dim.load(std::memory_order_relaxed)) {
+            namespace ps=uevr::prospi;
+            const auto mode=ProSpiPlayCameraMode(m_prospi_auto_camera_sequencer_play_mode.load(std::memory_order_relaxed));
+            const bool cinematic=snapshot->automatic && snapshot->presentation && !snapshot->tv_pitching &&
+                (mode==ProSpiPlayCameraMode::TelephotoBaseline || mode==ProSpiPlayCameraMode::ReplayCutscene) &&
+                !snapshot->presentation_request.protected_camera && !result.seat &&
+                result.status==ps::cut_guard::Status::unchanged && result.repair_reason==ps::repair::Reason::off &&
+                !m_disable_vr && !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
+                m_camera_forward_offset->value()==0 && m_camera_right_offset->value()==0 && m_camera_up_offset->value()==0 &&
+                m_prospi_subject_edition.load()>0 && supports_prospi_automatic_window(*this);
+            const ps::matchday::Seat pose{input.location,input.rotation,{result.forward,result.right,result.up},input.valid};
+            result.eased=comfort.sample(primary_eye,snapshot->epoch,frame,now,snapshot->identity,cinematic,
+                result.seat!=nullptr,result.seat ? *result.seat : pose);
         }
         if (primary_eye && md.recorder.enabled.load(std::memory_order_acquire) && md.seen_epoch != snapshot->epoch) {
             md.seen_epoch = snapshot->epoch;
@@ -13629,8 +13691,12 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             // hook counters, not a new visibility pass or a draw-count estimate.
             s.source_pos = input.location;
             s.source_rot = input.rotation;
+            s.rhi_pages = native_rhi_command_page_checks_requested();
+            s.single_roof = md.roof_check.load(std::memory_order_relaxed);
+            s.native_pages = native_stereo_fix_page_checks_requested();
             s.source_valid = input.valid && snapshot->observation_world && snapshot->observation_pcm &&
-                snapshot->camera.valid && s.fov > 0 && s.fov < 179 && is_ebaseball_pro_spirit_variant();
+                snapshot->camera.valid && s.fov > 0 && s.fov < 179 &&
+                (is_ebaseball_pro_spirit_variant() || m_prospi_subject_edition.load() == int(uevr::prospi::subject::Edition::prospi2025));
             s.preshadows = int(md.pre_status.load(std::memory_order_relaxed));
             s.cull_calls = m_prospi_spectator_world_cull_call_count.load(std::memory_order_relaxed);
             s.instances = m_prospi_spectator_world_cull_last_num_instances.load(std::memory_order_relaxed);
@@ -13644,6 +13710,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             s.restored = m_prospi_player_visibility_forced_count.load(std::memory_order_relaxed);
             s.intentional_off = m_prospi_player_visibility_intentional_off_count.load(std::memory_order_relaxed);
             if (const auto* seat = result.seat) {
+                if (stand.selected.load()<uevr::prospi::matchday::seats::count) { s.seat_index=int(stand.selected.load()); }
                 s.x = seat->pos[0]; s.y = seat->pos[1]; s.z = seat->pos[2];
                 s.pitch = seat->rotation[0]; s.yaw = seat->rotation[1];
             }
@@ -13677,7 +13744,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_actual_clamp->value() &&
         !m_match_game_fov_prospi_cinematic_camera_assist->value();
     const bool tv_enabled = snapshot && snapshot->tv_pitching && snapshot->automatic && !repair_enabled &&
-        m_prospi_tv_pitching_placement->value() && supports_prospi_automatic_window(*this) &&
+        (m_prospi_tv_pitching_placement->value() || snapshot->director_probe) && supports_prospi_automatic_window(*this) &&
         base_forward == 0 && legacy.right == 0 && base_up == 0 &&
         !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value();
     const bool strict_cache = repair_enabled || tv_enabled;
@@ -13809,9 +13876,18 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     uevr::prospi::trace::angle_delta(native.pose.rotation[2], input.rotation[2]) < 0.1f) {
                     namespace day = uevr::prospi::matchday;
                     const auto proof = m_prospi_native_focus_probe.capture_tv_pitching(snapshot->native_layout, native,
-                        current.world.address, snapshot->expanded_tv);
-                    const auto placement = day::place(proof,native,decision.dolly,decision.lift,snapshot->tv_tunings,
-                        snapshot->expanded_tv ? m_matchday.trims.get(proof) : std::nullopt);
+                        current.world.address, snapshot->expanded_tv || snapshot->director_probe);
+                    const bool director_only = proof.status == Status::director_only;
+                    if ((proof.status == Status::unchanged || (director_only && snapshot->director_probe)) &&
+                        proof.stadium < park_count(director_only) &&
+                        !proof.batting && proof.frame==native.frame) {
+                        decision.live_pitch_park=proof.stadium;
+                    }
+                    // A director probe must not opt the profile into TV tuning.
+                    const bool tune = !director_only && (!snapshot->director_probe || (m_prospi_tv_pitching_placement->value() &&
+                        (snapshot->expanded_tv || (tunable(proof.view) && !proof.batting))));
+                    const auto placement = tune ? day::place(proof,native,decision.dolly,decision.lift,snapshot->tv_tunings,
+                        snapshot->expanded_tv ? m_matchday.trims.get(proof) : std::nullopt) : day::Placement{};
                     const auto& trim = placement.forward;
                     if (snapshot->expanded_tv && proof.status == Status::unchanged && proof.stadium < day::parks) {
                         m_matchday.current_slot.store(day::slot(proof.stadium,proof.view,proof.batting),std::memory_order_relaxed);
@@ -13839,7 +13915,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         m_prospi_tv_pitching_role.store(decision.tv_role, std::memory_order_relaxed);
     }
     return observed({base_forward + decision.dolly, legacy.right + decision.tv_side,
-        base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason});
+        base_up + decision.lift, decision.status, decision.current_source, decision.repair_reason},decision.live_pitch_park);
 }
 
 void VR::identify_prospi_subject_edition(const uevr::prospi::trace::native::Layout& existing_layout) {
@@ -13848,6 +13924,9 @@ void VR::identify_prospi_subject_edition(const uevr::prospi::trace::native::Layo
     auto layout = existing_layout;
     if (!layout.base) {
         const bool requested = m_prospi_subject_validate_requested.exchange(false, std::memory_order_relaxed) ||
+            (m_matchday.shortcuts.bindings.load(std::memory_order_relaxed)>>28) ||
+            m_matchday.stand.needs_pitch() || m_matchday.recorder.enabled.load(std::memory_order_relaxed) ||
+            m_matchday.comfort.vertical.load() || m_matchday.comfort.turn.load() ||
             m_prospi_subject_modes[0].load(std::memory_order_acquire) != 0 ||
             m_prospi_subject_modes[1].load(std::memory_order_acquire) != 0;
         if (!requested) { return; }
@@ -14437,7 +14516,7 @@ void VR::on_pre_viewport_client_draw(void* viewport_client, void* viewport, void
 
     if (is_prospi_executable()) {
         m_prospi_roof_visibility.update(static_cast<sdk::UObjectBase*>(viewport_client),
-            m_prospi_show_stadium_roofs->value());
+            m_prospi_show_stadium_roofs->value(), m_matchday.roof_check.load(std::memory_order_relaxed));
     }
 }
 

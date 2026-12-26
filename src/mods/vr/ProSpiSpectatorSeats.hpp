@@ -32,21 +32,16 @@ constexpr float rad = std::numbers::pi_v<float> / 180;
 // controller/role inference: an exhibition may currently be in a replay.
 template<class Read>
 unsigned park_id(Read read, const trace::native::Layout& layout) noexcept {
-    if (!tv::supported(layout)) { return unknown; }
+    const auto* fields = tv::match_layout(layout);
+    if (!fields) { return unknown; }
     trace::native::Snapshot<Read, 16> s{read};
     const auto base = layout.base;
-    uintptr_t match{}, vt{}, bridge{}, owner{}, scene{}, factory{};
-    uint8_t active{};
+    uintptr_t match{}, scene{};
+    bool regular{};
     uint32_t frame{}, park{};
-    if (!s.value(base + layout.frame_rva, frame) || !s.value(base + tv::match_live, active) || active != 1 ||
-        !s.ptr(base + tv::match_root, match) || !s.ptr(match, vt) ||
-        (vt != base + tv::match_vtable && vt != base + tv::regular_match_vtable)) { return unknown; }
-    const auto expected = vt == base + tv::match_vtable ? tv::factory_vtable : tv::regular_factory_vtable;
-    if (!s.ptr(match + 0x9c40, bridge) || !s.ptr(bridge, owner) || owner != match ||
-        !s.ptr(bridge + 0x70, scene) || !s.ptr(scene, vt) || vt != base + tv::scene_vtable ||
-        !s.ptr(scene + 0x5910, factory) || !s.ptr(factory, vt) || vt != base + expected ||
-        !s.ptr(factory + 0x50, owner) || owner != match ||
-        !s.value(match + 0x40, park) || park >= parks || !s.verify()) { return unknown; }
+    if (!s.value(base + layout.frame_rva, frame) || !tv::read_match(s,base,*fields,match,scene,regular) ||
+        !s.value(match + 0x40, park) || park >= tv::park_count(fields == &tv::spirits25) ||
+        !s.verify()) { return unknown; }
     return park;
 }
 
@@ -72,8 +67,8 @@ inline Seat neutral(const Seat& s) noexcept {
     return valid(v) ? v : Seat{};
 }
 
-inline Seat preset(unsigned park, unsigned index) noexcept {
-    if (park >= parks || index >= presets) { return {}; }
+inline Seat preset(unsigned park, unsigned index, bool legacy = false) noexcept {
+    if (park >= tv::park_count(legacy) || index >= presets) { return {}; }
     // Starting points from the recorded neutral views (sim03-07), looking
     // into play. The pitcher view is backed off the mound. These are camera
     // locations, not a claim of collision-tested seating in every park.
@@ -81,7 +76,7 @@ inline Seat preset(unsigned park, unsigned index) noexcept {
         {-1.46f,82.67f,95.57f}, {-15,1922,636}, {1678,272,172}, {-1683,280,172},
         {-239,-2180,255}, {967,1537,1174}, {-967,1539,1176}, {}, {-31,2905,1298}
     };
-    const auto pos = index == 7 ? tv::ballpark_rig(park).origin : origins[index];
+    const auto pos = index == 7 ? tv::ballpark_rig(park,legacy).origin : origins[index];
     const trace::Vector target = index == 4 || index == 7 ? trace::Vector{0,0,95} :
         (index == 0 ? trace::Vector{0,-1844,135} : trace::Vector{0,-850,100});
     const auto x = target[0]-pos[0], y = target[1]-pos[1];
@@ -134,12 +129,12 @@ struct Book {
     // Keep park and slot numbers independent of future additions to names.
     static_assert(count < 100);
     template<class Config>
-    void load(const Config& cfg) {
+    void load(const Config& cfg, std::string_view key_prefix = prefix) {
         rows = {};
         for (const auto& [key,text] : cfg.get_key_values()) {
             std::string_view id{key};
-            if (!id.starts_with(prefix)) { continue; }
-            id.remove_prefix(prefix.size());
+            if (!id.starts_with(key_prefix)) { continue; }
+            id.remove_prefix(key_prefix.size());
             if (id.empty() || (id.size() > 1 && id.front() == '0')) { continue; }
             unsigned number{};
             const auto end = id.data() + id.size();
@@ -150,17 +145,37 @@ struct Book {
         }
     }
     template<class Config>
-    void save(Config& cfg) const {
+    void save(Config& cfg, std::string_view key_prefix = prefix) const {
         for (unsigned p=0; p<parks; ++p) {
             for (unsigned i=0; i<count; ++i) {
-                if (valid(rows[p][i])) { cfg.set(std::string(prefix)+std::to_string(p*100+i),encode(rows[p][i])); }
+                if (valid(rows[p][i])) { cfg.set(std::string(key_prefix)+std::to_string(p*100+i),encode(rows[p][i])); }
             }
         }
     }
-    Seat get(unsigned park, unsigned index) const noexcept {
-        if (park >= parks || index >= count) { return {}; }
+    Seat get(unsigned park, unsigned index, bool legacy = false) const noexcept {
+        if (park >= tv::park_count(legacy) || index >= count) { return {}; }
         const auto& v = rows[park][index];
-        return valid(v) ? v : preset(park,index);
+        return valid(v) ? v : preset(park,index,legacy);
+    }
+};
+struct Library {
+    Book book;
+    // One-based so a zeroed or absent row never requests an automatic seat.
+    std::array<unsigned,parks> favorites{};
+    Seat lookup(unsigned park, unsigned index, bool legacy) const noexcept {
+        return book.get(park,index,legacy);
+    }
+    unsigned favorite(unsigned park) const noexcept {
+        return park<parks && favorites[park] && favorites[park]<=count ? favorites[park]-1 : unknown;
+    }
+    unsigned cycle(unsigned park, unsigned index, bool forward, bool legacy) const noexcept {
+        if (park>=parks) { return unknown; }
+        auto i=index<count ? index : forward ? count-1 : 0;
+        for (unsigned n=0;n<count;++n) {
+            i=(i+(forward?1:count-1))%count;
+            if (lookup(park,i,legacy).valid) { return i; }
+        }
+        return unknown;
     }
 };
 } // namespace seats

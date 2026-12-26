@@ -469,8 +469,15 @@ public:
         uevr::prospi::repair::Reason repair_reason{};
         // Consumed synchronously on the same publisher thread as the view.
         const uevr::prospi::matchday::Seat* seat{};
+        const uevr::prospi::matchday::Seat* eased{};
     };
     bool uses_prospi_camera_cut_guard() const;
+    float prospi_relocation_brightness() const {
+        const auto& comfort=m_matchday.comfort;
+        if (!comfort.dim.load(std::memory_order_relaxed) || !m_matchday.stand.active.load(std::memory_order_relaxed)) { return 1; }
+        const auto start=comfort.relocated.load(std::memory_order_relaxed);
+        return start ? comfort.brightness(start,uevr::prospi::trace::Recorder::clock_ns()) : 1;
+    }
     CameraViewOffsets get_camera_view_offsets(const uevr::prospi::trace::Pose& input, uint64_t frame, bool primary_eye, bool right_eye) const;
 
     auto get_world_scale() const {
@@ -747,6 +754,10 @@ public:
     }
     bool can_use_native_rhi_command_page_checks() const;
     void draw_native_rhi_command_page_checks();
+    auto* prospi_check_timing() const {
+        auto& recorder = m_matchday.recorder;
+        return recorder.enabled.load(std::memory_order_relaxed) ? &recorder : nullptr;
+    }
 
     bool is_native_stereo_fix_texture_array_submit_enabled() const;
     bool is_native_stereo_array_ready() const;
@@ -2564,8 +2575,8 @@ private:
     void flush_prospi_subject_observation();
     void draw_prospi_subject_framing();
     void draw_prospi_matchday();
-    void load_prospi_matchday(const utility::Config& cfg, bool defaults);
-    void save_prospi_matchday(utility::Config& cfg);
+    void load_prospi_matchday(const utility::Config& cfg, bool defaults, bool preset = false);
+    void save_prospi_matchday(utility::Config& cfg, bool preset = false);
     mutable uevr::prospi::matchday::State m_matchday;
     void publish_prospi_tv_pitching_tuning();
     std::atomic<int32_t> m_prospi_subject_edition{}; // 0 = pending, -1 = unrecognized.

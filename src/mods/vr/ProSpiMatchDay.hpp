@@ -3,8 +3,11 @@
 #include "ProSpiTvPitching.hpp"
 #include "ProSpiSpectatorSeats.hpp"
 #include "EBaseballSlowShots.hpp"
+#include "ProSpiScorecard.hpp"
+#include "ProSpiCameraComfort.hpp"
 
 #include <atomic>
+#include <future>
 #include <memory>
 #include <mutex>
 
@@ -130,6 +133,8 @@ struct Sample {
     int preshadows{}, instances{}, lods{};
     float cot_in{}, cot_out{}, slope_in{}, slope_out{}, bias_out{};
     uint64_t cull_calls{}, player_calls{}, restored{}, intentional_off{};
+    int seat_index{-1};
+    bool rhi_pages{}, single_roof{}, native_pages{};
     void record_aim(const trace::NativeSource& n, float base) noexcept {
         if (!(base >= 5 && base <= 175 && n.pose.aspect_valid && n.pose.aspect > 0 && n.pose.aspect <= 3)) { return; }
         target = true;
@@ -167,6 +172,9 @@ struct Pressure {
 
 // One bounded producer, no disk IO, formatting or dynamic storage in tick.
 // Keep a running window and context around rare incidents long after they pass.
+enum class Mark : unsigned { automatic, overshot, high, low, outside, jump, fps, unspecified };
+inline constexpr const char* marks[]{"Infer from previous 5 seconds","Overshot","Too high","Too low",
+    "Outside stadium","Jump","Low FPS","Unclassified"};
 struct History {
     static constexpr unsigned before = 15, after = 15, count = 96, capacity = 1024;
     struct Incident {
@@ -176,6 +184,31 @@ struct History {
     };
     std::array<Sample,capacity> ring{};
     std::array<Incident,count> events{};
+    struct Bookmark {
+        uint64_t trigger{};
+        Mark category{};
+        unsigned size{};
+        std::array<Sample,360> context{};
+    };
+    std::array<Bookmark,12> bookmarks{};
+    unsigned marked{};
+    bool mark(Mark category) noexcept {
+        if (!total || unsigned(category)>=std::size(marks)) { return false; }
+        auto& m = bookmarks[marked++ % bookmarks.size()];
+        m.trigger = ring[(total-1)%capacity].ns;
+        m.size = 0;
+        unsigned flags{};
+        for (size_t i=0; i<total && i<m.context.size(); ++i) {
+            const auto& s=ring[(total-1-i)%capacity];
+            if (m.trigger-s.ns > 5'000'000'000) { break; }
+            flags |= s.flags;
+            m.context[m.size++] = s;
+        }
+        m.category = category!=Mark::automatic ? category :
+            (flags&crossing) ? Mark::overshot : (flags&jump) ? Mark::jump :
+            (flags&(slow|sustained)) ? Mark::fps : Mark::unspecified;
+        return true;
+    }
     uint64_t total{}, triggers{};
     unsigned streak{}, remaining{};
     Pressure pressure{};
@@ -227,13 +260,32 @@ public:
     void enable(bool on) {
         std::lock_guard lock{m_mutex};
         if (on && !m_data) { m_data = std::make_unique<History>(); }
+        if (on && !m_rows) { m_rows.reset(new ScoreRow[Scores::capacity]); }
+        rhi.take(); scene.take();
         enabled.store(on,std::memory_order_release);
     }
-    bool push(Sample s) {
+    Timing rhi, scene;
+    std::atomic<unsigned> marked{};
+    bool mark(Mark reason) {
         std::unique_lock lock{m_mutex,std::try_to_lock};
-        if (!lock || !m_data || !enabled.load(std::memory_order_relaxed)) { return false; }
+        if (!lock || !m_data || !m_data->mark(reason)) { return false; }
+        marked.store(unsigned((std::min)(size_t(m_data->marked),m_data->bookmarks.size())));
+        return true;
+    }
+    bool push(Sample s) {
+        const auto r = rhi.take(), v = scene.take();
+        std::unique_lock lock{m_mutex,std::try_to_lock};
+        if (!lock) { m_missed.fetch_add(1,std::memory_order_relaxed); return false; }
+        if (!m_data || !m_rows || !enabled.load(std::memory_order_relaxed)) { return false; }
         const auto before = m_data->pressure.last_trigger;
+        const auto index = m_data->total;
         m_data->push(s);
+        if (index != m_data->total) {
+            s.flags = m_data->ring[index%History::capacity].flags;
+            m_rows[index%Scores::capacity] = {r,v,s.ms,s.source_pos[0],s.source_pos[1],s.source_pos[2],
+                s.preset,s.mode,s.rig,s.shadows,s.preshadows,s.seat_index,s.flags,s.pinned,s.paired,
+                s.source_valid,s.rhi_pages,s.single_roof,s.native_pages};
+        }
         retained.store(unsigned((std::min)(m_data->triggers,uint64_t(History::count))),std::memory_order_relaxed);
         return before != m_data->pressure.last_trigger;
     }
@@ -243,27 +295,56 @@ public:
         if (!m_data) { return {}; }
         *result = *m_data; return result;
     }
+    Scores scores() {
+        Scores result;
+        result.rows.reserve(Scores::capacity);
+        std::lock_guard lock{m_mutex};
+        if (!m_data || !m_rows) { return result; }
+        result.total=m_data->total; result.missed=m_missed.load();
+        const auto end = size_t(result.total%Scores::capacity);
+        if (result.total>=Scores::capacity) {
+            result.rows.insert(result.rows.end(),m_rows.get()+end,m_rows.get()+Scores::capacity);
+        }
+        result.rows.insert(result.rows.end(),m_rows.get(),m_rows.get()+end);
+        return result;
+    }
     void clear() {
         auto fresh = std::make_unique<History>();
         std::lock_guard lock{m_mutex};
-        m_data.swap(fresh); retained.store(0);
+        m_data.swap(fresh); retained.store(0); marked.store(0); m_missed.store(0);
+        rhi.take(); scene.take();
     }
     std::atomic<bool> enabled{};
     std::atomic<unsigned> retained{};
 private:
     std::mutex m_mutex;
     std::unique_ptr<History> m_data;
+    std::unique_ptr<ScoreRow[]> m_rows;
+    std::atomic<uint64_t> m_missed{};
 };
 
-enum class Command : uint8_t { none, pin, release, recall, detect, visit, adjust, store, clear };
+enum class Command : uint8_t { none, pin, release, recall, detect, visit, adjust, store, clear,
+    ticket, direct, favorite, next, previous };
+enum class Mode : uint8_t { manual, season, director };
 enum class Feedback : uint8_t { idle, retry, unavailable, changed, empty, invalid, stored, cleared, applied };
-struct Stand {
+struct Stand : seats::Library {
     // UI posts a command; only the camera publisher consumes it, once per pair.
     std::atomic<Command> command{};
     std::atomic<Feedback> feedback{};
     std::atomic<unsigned> park{seats::unknown};
     std::mutex edit;
-    seats::Book book;
+    seats::Library spirits;
+    std::atomic<Mode> mode{};
+    std::atomic<Mode> armed{};
+    bool needs_pitch() const noexcept {
+        return mode.load(std::memory_order_relaxed)==Mode::director ||
+            armed.load(std::memory_order_relaxed)!=Mode::manual;
+    }
+    std::atomic<unsigned> selected{seats::unknown};
+    seats::Library& library(bool legacy) noexcept { return legacy ? spirits : *this; }
+    void unpin() noexcept {
+        armed.store(Mode::manual); mode.store(Mode::manual); active.store(false);
+    }
     struct Request { uint64_t time{}; unsigned park{}, index{}; seats::Trim trim{}; } pending;
     void post(Command action, uint64_t now, unsigned expected = seats::unknown, unsigned index = 0,
         seats::Trim trim = {}) {
@@ -283,49 +364,72 @@ struct Stand {
         seat_park = seats::unknown;
         park.store(seats::unknown); feedback.store(Feedback::idle);
         saved.store(false); active.store(false); command.store(Command::none);
+        selected.store(seats::unknown); mode.store(Mode::manual);
+        armed.store(Mode::manual);
     }
 
+    bool visit(unsigned current, unsigned index, Mode intent, bool legacy) noexcept {
+        const auto v=library(legacy).lookup(current,index,legacy);
+        if (!v.valid) { feedback.store(Feedback::empty); return false; }
+        seat=anchor=v; seat_park=current; selected.store(index);
+        saved.store(true); mode.store(intent); active.store(intent!=Mode::director);
+        feedback.store(Feedback::applied);
+        return true;
+    }
     template<class Identify>
-    void consume(uint64_t now, const Seat& input, bool camera_cut, Identify identify) noexcept {
+    void consume(uint64_t now, const Seat& input, bool camera_cut, Identify identify, bool legacy) noexcept {
         // Only a pending button press takes this path. Never wait on ImGui,
         // profile serialization or another thread to produce an eye.
         std::unique_lock lock{edit,std::try_to_lock};
         if (!lock) { return; }
         const auto action = command.exchange(Command::none);
         if (action == Command::none) { return; }
-        if (action == Command::release) { active.store(false); feedback.store(Feedback::idle); return; }
+        armed.store(Mode::manual);
+        if (action == Command::release) { unpin(); feedback.store(Feedback::idle); return; }
         if (camera_cut || !pending.time || now < pending.time || now - pending.time > 500'000'000) {
             feedback.store(Feedback::retry); return;
         }
-        const auto current = identify();
+        auto& lib=library(legacy);
+        const auto id = identify();
+        const auto current = id < tv::park_count(legacy) ? id : seats::unknown;
         park.store(current);
         if (seat_park < seats::parks && current != seat_park) {
             seat = anchor = {}; seat_park = seats::unknown;
-            saved.store(false); active.store(false);
+            saved.store(false); unpin(); selected.store(seats::unknown);
         }
         if (action == Command::pin) {
+            mode.store(Mode::manual); selected.store(seats::unknown);
             seat = input; anchor = seats::neutral(input); seat_park = current;
             saved.store(true); active.store(true); return;
         }
         if (action == Command::recall) {
-            if (seat.valid) { active.store(true); }
+            if (seat.valid) { mode.store(Mode::manual); active.store(true); }
             else { feedback.store(Feedback::unavailable); }
             return;
         }
         if (current >= seats::parks) { feedback.store(Feedback::unavailable); return; }
         if (action == Command::detect) { return; }
+        if (action==Command::next || action==Command::previous) {
+            visit(current,lib.cycle(current,selected.load(),action==Command::next,legacy),Mode::manual,legacy);
+            return;
+        }
+        if (action==Command::ticket || action==Command::direct || action==Command::favorite) {
+            if (pending.park!=seats::unknown && pending.park!=current) { feedback.store(Feedback::changed); return; }
+            visit(current,lib.favorite(current),action==Command::direct ? Mode::director :
+                action==Command::ticket ? Mode::season : Mode::manual,legacy);
+            return;
+        }
         if (current != pending.park || pending.index >= seats::count) {
             feedback.store(Feedback::changed); return;
         }
-        auto& row = book.rows[current][pending.index];
+        auto& row = lib.book.rows[current][pending.index];
         if (action == Command::clear) {
-            row = {}; feedback.store(Feedback::cleared); return;
+            row = {};
+            if (lib.favorite(current)==pending.index) { lib.favorites[current]=0; }
+            feedback.store(Feedback::cleared); return;
         }
         if (action == Command::visit) {
-            const auto v = book.get(current,pending.index);
-            if (!v.valid) { feedback.store(Feedback::empty); return; }
-            seat = anchor = v; seat_park = current; saved.store(true); active.store(true);
-            feedback.store(Feedback::applied); return;
+            visit(current,pending.index,Mode::manual,legacy); return;
         }
         if (!active.load() || current != seat_park || !anchor.valid) {
             feedback.store(Feedback::unavailable); return;
@@ -344,7 +448,8 @@ struct Stand {
     struct NoPark { unsigned operator()() const noexcept { return seats::unknown; } };
     template<class Identify = NoPark>
     Seat sample(uintptr_t w, uintptr_t pcm, uint64_t e, uint64_t f, uint64_t now,
-        bool first, Seat input, bool camera_cut = false, Identify identify = {}) noexcept {
+        bool first, Seat input, bool camera_cut = false, Identify identify = {},
+        unsigned live_pitch_park = seats::unknown, bool legacy = false) noexcept {
         if (!w || !pcm || !now || !e || !input.valid || !trace::finite(input.pos) ||
             !trace::finite(input.rotation) || !trace::finite(input.offsets)) {
             if (first) { reset(); }
@@ -358,7 +463,27 @@ struct Stand {
         if (e == epoch && f == frame) { return pair; }
         if (!first) { return {}; }
         if (command.load(std::memory_order_acquire) != Command::none) {
-            consume(now,input,camera_cut,identify);
+            consume(now,input,camera_cut,identify,legacy);
+        } else if (!camera_cut && live_pitch_park<tv::park_count(legacy) && armed.load()!=Mode::manual) {
+            std::unique_lock lock{edit,std::try_to_lock};
+            if (lock && command.load()==Command::none) {
+                const auto request=armed.exchange(Mode::manual);
+                if (request!=Mode::manual) {
+                    park.store(live_pitch_park);
+                    visit(live_pitch_park,library(legacy).favorite(live_pitch_park),request,legacy);
+                }
+            }
+        }
+        // Only a live, replay-excluded TV proof for this pair may take
+        // over. Never hold the seat across a missing proof or infer a
+        // match phase from a wide lens, preset or player location.
+        const auto intent=mode.load(std::memory_order_relaxed);
+        if (intent!=Mode::manual && live_pitch_park<parks && live_pitch_park!=seat_park) {
+            reset(); return {};
+        }
+        if (intent==Mode::director) {
+            const bool wanted=!camera_cut && live_pitch_park<tv::park_count(legacy) && live_pitch_park==seat_park;
+            if (active.load()!=wanted) { active.store(wanted); }
         }
         world = w; manager = pcm; epoch = e; frame = f; last = now;
         pair = active.load() ? seat : Seat{};
@@ -366,7 +491,57 @@ struct Stand {
     }
 };
 
+// Observe the existing physical XInput callback. Never poll or consume buttons.
+struct Shortcuts {
+    enum class Action : uint8_t { none, next, previous, broadcast, favorite, pin, recenter, mark };
+    static constexpr uint16_t keys[]{0,1,2,4,8,0x1000,0x2000,0x4000,0x8000,0x100,0x200};
+    static constexpr uint16_t modifiers[]{0,0x20,0x40,0x80};
+    static constexpr unsigned count = unsigned(Action::mark);
+    std::atomic<uint32_t> bindings{};
+    std::atomic<bool> down{true};
+    std::atomic<uint64_t> pending{};
+    static constexpr unsigned button(uint32_t mapping, unsigned i) {
+        return (mapping>>(4*i)) & 15;
+    }
+    static constexpr bool valid(uint32_t mapping) {
+        unsigned used{};
+        if (mapping>>30) { return false; }
+        for (unsigned i=0;i<count;++i) {
+            const auto key=button(mapping,i);
+            if (!key) { continue; }
+            if (key>=std::size(keys) || (used & (1u<<key))) { return false; }
+            used |= 1u<<key;
+        }
+        return true;
+    }
+    void configure(uint32_t mapping) noexcept {
+        bindings.store(0); pending.store(0); down.store(true);
+        if (valid(mapping)) { bindings.store(mapping); }
+    }
+    void input(uint32_t mapping, unsigned buttons, bool usable, uint64_t now) noexcept {
+        const auto mod=modifiers[mapping>>28];
+        if (!mod || !usable) { down.store(true); pending.store(0); return; }
+        if (!buttons || buttons==mod) { if (down.load()) { down.store(false); } return; }
+        if (!(buttons & mod) || down.exchange(true)) { return; }
+        for (unsigned i=0;i<count;++i) {
+            if ((keys[button(mapping,i)]|mod)==buttons) {
+                pending.store((now & ~uint64_t{255}) | (i+1));
+                break;
+            }
+        }
+    }
+    Action take(uint64_t now) noexcept {
+        const auto stamp=pending.exchange(0);
+        const auto start=stamp & ~uint64_t{255};
+        return stamp && now>=start && now-start<250'000'000 ? Action(stamp&255) : Action::none;
+    }
+};
+
 struct State {
+    Comfort comfort;
+    Shortcuts shortcuts;
+    std::future<bool> report;
+    std::atomic<bool> roof_check{};
     std::atomic<bool> ease{}, extended{}, crowd{}, haptics{};
     std::atomic<bool> extra_shadows{}, preshadows{};
     std::atomic<slow_shots::Status> pre_status{};

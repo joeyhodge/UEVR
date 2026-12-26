@@ -1,7 +1,6 @@
 #pragma once
 
-#include "ProSpiNativeCameraLayout.hpp"
-#include "ProSpiNativeCode.hpp"
+#include "ProSpiMatchLayout.hpp"
 #include <bit>
 
 namespace uevr::prospi::tv_pitching {
@@ -10,13 +9,14 @@ using trace::Vector;
 enum class Preset : uint8_t { unknown, ballpark = 4, close, normal, overhead, side };
 enum class Status : uint8_t {
     off, unsupported, no_owner, not_ready, camera_cut, replay_unknown, replay, different_view,
-    unchanged, clearance_needed, applied, limited,
+    unchanged, clearance_needed, applied, limited, director_only,
 };
 enum class Replay : uint8_t { unknown, live, replay };
 
 inline const char* status_text(Status status) noexcept {
     switch (status) {
-    case Status::unsupported: return "No verified eBaseball layout";
+    case Status::unsupported: return "No verified TV camera layout";
+    case Status::director_only: return "Verified live pitching (Director only)";
     case Status::no_owner: return "Current TV camera owner not verified";
     case Status::not_ready: return "Not in verified live pitching standby";
     case Status::camera_cut: return "Camera cut left unchanged";
@@ -31,24 +31,14 @@ inline const char* status_text(Status status) noexcept {
     }
 }
 
-inline constexpr uint32_t match_root = 0x14326510, match_live = 0x1432650c;
-inline constexpr uint32_t replay_class = 0x13528208, replay_vtable = 0x07b47ac8;
-inline constexpr uint32_t match_vtable = 0x08567898, scene_vtable = 0x0b316fb8;
-inline constexpr uint32_t factory_vtable = 0x0b896470, controller_vtable = 0x0b9841b8;
-inline constexpr uint32_t regular_match_vtable = 0x0ab605e8, regular_factory_vtable = 0x0b925140;
-inline constexpr uint32_t regular_wrapper_vtable = 0x0b9794e8, regular_camera_vtable = 0x0b9a33f8;
-inline constexpr uint32_t regular_input_vtable = 0x0b3123e8;
 inline constexpr uint32_t world_game_instance = 0x180, instance_subsystems = 0xe0;
 inline constexpr uint32_t camera_cut_flags = 0x27e0, camera_cut_mask = 0x400;
 
-inline bool supported(const trace::native::Layout& layout) noexcept {
-    const auto* build = trace::native::layout_owner(layout);
-    return build && build->ebaseball && build->timestamp == 1794475923;
-}
-
 template <class Read>
-bool verify_contract(Read read, const trace::native::Layout& layout) noexcept {
-    if (!supported(layout)) { return false; }
+bool verify_contract(Read read, const trace::native::Layout& layout, bool park_only = false) noexcept {
+    const auto* fields = match_layout(layout);
+    if (!fields) { return false; }
+    if (fields == &spirits25) { return verify_spirits25(read, layout, park_only); }
     constexpr native_code::Proof proofs[]{
         {0x05a17710, "488b0df9ed900e4885c975088d41ff4883c428c3e897ae01008b4824"},
         {0x05a172a0, "48893569f2900ec6055ef2900e01"},
@@ -109,14 +99,14 @@ bool verify_contract(Read read, const trace::native::Layout& layout) noexcept {
     };
     return std::all_of(std::begin(proofs), std::end(proofs), [&](auto proof) {
         return native_code::matches(read, layout.base, (uint32_t)layout.image_size, proof);
-    }) && link(factory_vtable + 0x2c0, 0x06cc7740) && link(controller_vtable + 0xf8, 0x069901f0) &&
+    }) && link(baseball.factory + 0x2c0, 0x06cc7740) && link(baseball.controller + 0xf8, 0x069901f0) &&
         link(0x08259488, 0x05307e20) && link(0x07b48968, 0x03246c40) &&
-        link(regular_factory_vtable + 0x2c0, 0x06cc5290) &&
-        link(regular_wrapper_vtable + 0x58, 0x06e5c5a0) && link(regular_wrapper_vtable + 0x60, 0x06e5c480) &&
-        link(regular_wrapper_vtable + 0xf8, 0x06e5c940) && link(regular_wrapper_vtable + 0x188, 0x06e5c690) &&
-        link(regular_camera_vtable + 0x50, 0x06f74c50) && link(regular_camera_vtable + 0x58, 0x06f715f0) &&
-        link(regular_camera_vtable + 0x140, 0x0698f4b0) && link(regular_camera_vtable + 0xf8, 0x069901f0) &&
-        link(regular_input_vtable + 0x60, 0x061cf2a0);
+        link(baseball.regular_factory + 0x2c0, 0x06cc5290) &&
+        link(baseball.wrapper + 0x58, 0x06e5c5a0) && link(baseball.wrapper + 0x60, 0x06e5c480) &&
+        link(baseball.wrapper + 0xf8, 0x06e5c940) && link(baseball.wrapper + 0x188, 0x06e5c690) &&
+        link(baseball.primary + 0x50, 0x06f74c50) && link(baseball.primary + 0x58, 0x06f715f0) &&
+        link(baseball.primary + 0x140, 0x0698f4b0) && link(baseball.primary + 0xf8, 0x069901f0) &&
+        link(baseball.input + 0x60, 0x061cf2a0);
 }
 
 struct Rig {
@@ -158,8 +148,16 @@ inline constexpr Rig ballpark_variants[]{
     {Preset::ballpark, {-1110.5300f, -11007.8796f, 575.0000f}, {157.4600f, 640.0600f, 42.6400f}, std::bit_cast<float>(0x40066666u)},
 };
 inline constexpr uint8_t ballpark_cases[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 13, 13, 13, 2, 14, 15, 16};
+// 2025's switch at 0x06445a13 has no eBaseball case 19. The final
+// two positions use the same constants but different numeric stadium IDs.
+inline constexpr uint8_t spirits_cases[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 13, 13, 13, 2, 15, 16};
 
-inline constexpr const Rig& ballpark_rig(uint32_t stadium) noexcept {
+inline constexpr size_t park_count(bool legacy) noexcept {
+    return legacy ? std::size(spirits_cases) : std::size(ballpark_cases);
+}
+
+inline constexpr const Rig& ballpark_rig(uint32_t stadium, bool legacy = false) noexcept {
+    if (legacy) { return ballpark_variants[stadium < std::size(spirits_cases) ? spirits_cases[stadium] : 0]; }
     return ballpark_variants[stadium < std::size(ballpark_cases) ? ballpark_cases[stadium] : 0];
 }
 
@@ -222,10 +220,10 @@ static_assert(sizeof(SubsystemMap) == 0x38);
 
 template <class Read, size_t Capacity, class Live>
 Replay replay_status(trace::native::Snapshot<Read, Capacity>& s, Read& read, const trace::native::Layout& layout,
-    uintptr_t world, Live& live) {
+    const MatchLayout& fields, uintptr_t world, Live& live) {
     if (!trace::native::pointer(world)) { return Replay::unknown; }
     uintptr_t instance{}, owner{}, klass{};
-    if (!s.ptr(world + world_game_instance, instance) || !s.ptr(layout.base + replay_class, klass)) {
+    if (!s.ptr(world + world_game_instance, instance) || !s.ptr(layout.base + fields.replay_type, klass)) {
         return Replay::unknown;
     }
     const auto collection = instance + instance_subsystems;
@@ -258,7 +256,7 @@ Replay replay_status(trace::native::Snapshot<Read, Capacity>& s, Read& read, con
     uint8_t replay{};
     const auto subsystem = rows[found][1];
     if (!trace::native::pointer(subsystem) || !s.value(map.rows + found * sizeof(Row), slot) || slot != rows[found] ||
-        !s.value(subsystem, header) || header[0] != layout.base + replay_vtable || header[2] != klass || header[4] != instance ||
+        !s.value(subsystem, header) || header[0] != layout.base + fields.replay_table || header[2] != klass || header[4] != instance ||
         !live(instance) || !live(subsystem) || !s.value(subsystem + 0x65, replay) || replay > 1) { return Replay::unknown; }
     return replay ? Replay::replay : Replay::live;
 }
@@ -266,50 +264,42 @@ Replay replay_status(trace::native::Snapshot<Read, Capacity>& s, Read& read, con
 template <class Read, class Live>
 Evidence observe(Read read, const trace::native::Layout& layout, const trace::NativeSource& source,
     uintptr_t world, Live live, bool expanded = false) {
-    if (!supported(layout)) { return {Status::unsupported}; }
+    const auto* fields = match_layout(layout);
+    const bool legacy = fields == &spirits25;
+    if (!fields || (legacy && !expanded)) { return {Status::unsupported}; }
     const auto degrees = vertical_degrees(source);
     if (!degrees) { return {Status::different_view}; }
     Preset view{};
 
     trace::native::Snapshot<Read, 40> s{read};
     const auto base = layout.base;
-    uintptr_t match{}, bridge{}, owner{}, scene{}, factory{}, controller{}, vt{};
-    uint8_t active{};
+    uintptr_t match{}, owner{}, scene{}, controller{}, vt{};
+    bool regular{};
     uint32_t frame{}, role{UINT32_MAX}, state{}, mode{}, cuts{};
     if (!s.value(base + layout.frame_rva, frame) || frame != source.frame ||
-        !s.value(base + match_live, active) || active != 1 ||
-        !s.ptr(base + match_root, match) || !s.ptr(match, vt) ||
-        (vt != base + match_vtable && vt != base + regular_match_vtable)) {
-        return {Status::no_owner, view};
-    }
-    const bool regular = vt == base + regular_match_vtable;
-    if (!s.ptr(match + 0x9c40, bridge) || !s.ptr(bridge, owner) || owner != match ||
-        !s.ptr(bridge + 0x70, scene) || !s.ptr(scene, vt) || vt != base + scene_vtable ||
-        !s.ptr(scene + 0x5910, factory) || !s.ptr(factory, vt) ||
-        vt != base + (regular ? regular_factory_vtable : factory_vtable) ||
-        !s.ptr(factory + 0x50, owner) || owner != match ||
+        !read_match(s, base, *fields, match, scene, regular) ||
         !s.ptr(scene + 0x59e8, controller) || !s.ptr(controller, vt)) {
         return {Status::no_owner, view};
     }
     if (regular) {
         std::array<uintptr_t, 5> wrapped{}; // Selected, primary, alternate, match, scene.
-        if (vt != base + regular_wrapper_vtable || !s.value(controller + 0x10, wrapped) ||
+        if (vt != base + fields->wrapper || !s.value(controller + 0x10, wrapped) ||
             wrapped[3] != match || wrapped[4] != scene || !trace::native::pointer(wrapped[1]) ||
-            !s.ptr(wrapped[1], vt) || vt != base + regular_camera_vtable) {
+            !s.ptr(wrapped[1], vt) || vt != base + fields->primary) {
             return {Status::no_owner, view};
         }
         if (!s.value(controller + 8, mode) || mode != 0 || wrapped[0] != wrapped[1]) {
             return {Status::not_ready, view, frame};
         }
         controller = wrapped[1];
-    } else if (vt != base + controller_vtable) {
+    } else if (vt != base + fields->controller) {
         return {Status::no_owner, view};
     }
     if (!s.ptr(controller + 8, owner) || owner != match ||
         !s.ptr(controller + 0x288, owner) || owner != scene) {
         return {Status::no_owner, view};
     }
-    if (!s.value(match + 0x8694, role) ||
+    if (!s.value(match + fields->role_offset, role) ||
         !s.value(controller + 0x320, state) || state != 0) {
         return {Status::not_ready, view, frame, role};
     }
@@ -321,11 +311,11 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
         uint8_t phase_flag{};
         // Wrapper state alone is not a role: it can own a non-pitch view too.
         if (role != 0 || !s.value(match + 0x10, match_mode) || match_mode != std::array<uint32_t, 2>{2, 0} ||
-            !s.value(match + 0x8668, phase_flag) || phase_flag != 0 ||
-            !s.ptr(match + 0x30a0, input) || !s.value(input, input_header) ||
-            input_header[0] != base + regular_input_vtable || input_header[1] != match ||
+            !s.value(match + fields->phase_offset, phase_flag) || phase_flag != 0 ||
+            !s.ptr(match + fields->input_offset, input) || !s.value(input, input_header) ||
+            input_header[0] != base + fields->input || input_header[1] != match ||
             !s.value(input + 0x50, local_side) || local_side > 1 ||
-            !s.value(match + 0x46c, batting_flag) || batting_flag > 1 || local_side == uint32_t(batting_flag == 0) ||
+            !s.value(match + fields->batting_offset, batting_flag) || batting_flag > 1 || local_side == uint32_t(batting_flag == 0) ||
             !s.value(controller + 0x10, authored_id) || authored_id < uint32_t(Preset::ballpark) ||
             authored_id > uint32_t(Preset::side)) {
             return {Status::not_ready, view, frame, role};
@@ -333,7 +323,7 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
         // The selected primary child identifies the preset, not a sampled pose
         // from a particular ballpark. Validate its current stadium's rig too.
         view = static_cast<Preset>(authored_id);
-    } else if ((role != 7 && !(expanded && role == 1)) || !s.value(match + 0xd0, mode) || mode == 1) {
+    } else if ((role != 7 && !(expanded && !legacy && role == 1)) || !s.value(match + 0xd0, mode) || mode == 1) {
         return {Status::not_ready, view, frame, role};
     } else {
         view = fixed_preset(source, *degrees);
@@ -341,8 +331,9 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
     }
     uint32_t stadium{UINT32_MAX};
     if ((expanded || view == Preset::ballpark) && !s.value(match + 0x40, stadium)) { return {Status::no_owner, view}; }
+    if (legacy && stadium >= park_count(true)) { return {Status::no_owner, view}; }
     if (view == Preset::ballpark) {
-        if (!matches_rig(source, ballpark_rig(stadium), *degrees)) { return {Status::different_view, view}; }
+        if (!matches_rig(source, ballpark_rig(stadium, legacy), *degrees)) { return {Status::different_view, view}; }
     } else if (regular && !matches_rig(source, rigs[uint32_t(view) - uint32_t(Preset::ballpark)], *degrees)) {
         return {Status::not_ready, view, frame, role};
     }
@@ -359,14 +350,14 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
         trace::distance(aim, source.look_at) >= 0.25f || std::abs(hfov - source.pose.fov) >= 0.01f) {
         return {Status::different_view, view};
     }
-    const auto replay = replay_status(s, read, layout, world, live);
+    const auto replay = replay_status(s, read, layout, *fields, world, live);
     if (replay != Replay::live) {
         return {replay == Replay::replay ? Status::replay : Status::replay_unknown, view, frame, role};
     }
     if (!s.verify() || !read(base + layout.frame_rva, &frame, sizeof(frame)) || frame != source.frame) {
         return {Status::different_view, view};
     }
-    return {Status::unchanged, view, frame, role, stadium, role == 1};
+    return {legacy ? Status::director_only : Status::unchanged, view, frame, role, stadium, role == 1};
 }
 
 inline constexpr int32_t dolly_min_cm = -1200, dolly_max_cm = 1600;

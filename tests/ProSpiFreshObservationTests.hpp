@@ -50,6 +50,17 @@ template<class Expect> void run(const Expect& expect) {
         return uevr::prospi::observation::fresh(value, 0x1000, &layout, &header, policy);
     };
     expect(read() && matches(*read(), value->identity), "fresh SDK observation retains the complete index/serial/table identity");
+    {
+        const auto cached=value->identity;
+        auto witness=cached;
+        using uevr::prospi::observation::same_binding;
+        expect(same_binding(cached,witness,&layout,&header),"setter witness rejected");
+        ++witness.serial;
+        expect(!same_binding(cached,witness,&layout,&header),"reused component accepted");
+        witness=cached; ++witness.vtable;
+        expect(!same_binding(cached,witness,&layout,&header) && !same_binding(cached,cached,&other_layout,&header) &&
+            !same_binding(cached,cached,&layout,&other_header),"setter borrowed another table or layout");
+    }
     for (const int32_t serial : {-1, 0, 23}) {
         value->identity.serial = serial;
         expect(read() && read()->serial == serial, "missing, unassigned and assigned SDK serials retain their exact meaning");

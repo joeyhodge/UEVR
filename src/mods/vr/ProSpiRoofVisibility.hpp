@@ -22,7 +22,7 @@ public:
     VisibilityGuard() = default;
     ~VisibilityGuard();
     // Called only by the game-thread viewport Draw callback, before rendering.
-    void update(sdk::UObjectBase* viewport, bool enabled) noexcept;
+    void update(sdk::UObjectBase* viewport, bool enabled, bool single_observation = false) noexcept;
     Status status() const noexcept { return m_status.load(std::memory_order_relaxed); }
     uint32_t count() const noexcept { return m_count.load(std::memory_order_relaxed); }
     uint32_t learning_count() const noexcept { return m_learning.load(std::memory_order_relaxed); }

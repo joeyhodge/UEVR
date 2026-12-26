@@ -34,6 +34,7 @@ struct Snapshot {
     bool expanded_tv{};
     uintptr_t observation_world{};
     float observation_fov{};
+    bool director_probe{};
 };
 
 enum class Status : uint8_t { unchanged, unavailable, stale, discontinuity, authored_focus, identity_changed, authored_window, revalidated };
@@ -57,6 +58,7 @@ struct Decision {
     tv_pitching::Status tv_status{};
     uint32_t tv_role{UINT32_MAX};
     float tv_side{};
+    unsigned live_pitch_park{UINT32_MAX};
 };
 
 inline Decision evaluate(const Snapshot& s, const trace::Pose& input, uint64_t now, const shot::Identity* current = nullptr) noexcept {

@@ -86,7 +86,7 @@ shadow relief. Performance explicitly opts into both quality trade-offs.
 Restore custom reverts those switches to the values preceding the first
 preset selection in this session. No preset changes TV offsets.
 
-## Stadium seats (eBaseball)
+## Stadium seats (eBaseball and ProSpi 2025)
 
 In a CPU exhibition, expand **Spectator seat (Experimental)** and click
 **Detect stadium** during a steady automatic Mode 3 shot. Select a seat,
@@ -116,8 +116,76 @@ without deleting it. **Recall seat** returns to the last session pin.
   No automatic activation, tracking data or game addresses are saved.
   Failed verification, camera cuts and stale requests cannot select a new
   park seat. If a request is rejected, try again on a steady shot.
-- The original session pin remains available on ProSpi 2025. Its match
-  layout has not been verified for the eBaseball park lookup.
+- ProSpi 2025 v2.9.0 uses its own match, stadium and live TV checks. Its
+  selector has 21 entries rather than 22. Park IDs 19 and 20 use different
+  center-field cameras than the corresponding eBaseball IDs. Saved seats
+  and favorites stay separate even in a shared profile. A failed stadium
+  check leaves the library unavailable; a session pin still works.
+
+## Season Ticket and Director
+
+These modes are for CPU exhibitions, not player-controlled games. They
+do not tell the game to start spectating. Use automatic Mode 3 with Native
+stereo on D3D12 and keep the existing player, roof and crowd settings.
+Neither mode starts automatically from a saved profile.
+
+1. Detect a park, select a starting or stored view and click **Make
+   favorite here**. To keep a custom height, distance or angle, apply
+   the adjustment and store the pose in that slot. Save your profile.
+2. **Use Season Ticket** holds the favorite across eligible camera cuts.
+   **Start Broadcast Director** uses it only during a verified live
+   pitching TV shot. At other times it leaves the normal camera path in
+   place. A parked replay, unknown phase or similar-looking mount is
+   not proof of pitching. There is no guessed between-innings switch.
+3. In either game you can also arm either choice for the next verified TV
+   pitch. This consumes the park from the existing TV proof, not a
+   background object search. With no favorite the game camera stays on.
+   **Return to game camera** cancels the request and releases the seat.
+   Re-arm after travel, lost ownership or leaving automatic Mode 3. In
+   2025 the TV check authorizes seat selection only, never eBaseball's
+   TV adjustments. The regular match requires the selected primary camera
+   and the local fielding side; direct cameras require pitching role 7.
+   Both require a matching current packet and a live, non-replay match.
+
+**Controller shortcuts** are unassigned by default. On physical XInput
+controller 1 hold the configured modifier, then tap an assigned button.
+Each chord fires once until released. Buttons still reach the game. The
+overlay suppresses commands. Seated recenter uses UEVR yaw recenter and
+sets standing height to the current tracked height while pinned. The mark
+shortcut requires recording.
+
+**Camera comfort** is opt-in. The pan controls limit vertical and angular
+jolts on qualifying continuous presentation shots, not a general low-pass
+filter. They never delay safety pullbacks or smooth headset poses.
+Seat dimming requires saving the setting and restarting with a runtime
+supporting XR_KHR_composition_layer_color_scale_bias. A large seat change
+can dim the existing scene projection for up to 160 ms; this does not add
+a layer, draw pass, desktop filter or global compositor fade. No fallback
+is forced on unsupported runtimes.
+
+**Share this park** uses `prospi_matchday/park-NAME.txt` (4 KiB maximum).
+The edition and park must match. A confirmed import replaces that
+one row of seats, favorite and, for eBaseball only, TV trims. It never
+contains a live pin, tracking pose, activation, controller bindings or
+renderer configuration. Save the profile separately to keep these rows.
+
+## Validation experiments
+
+Both are independent and default off. The Native Fix page-check option
+remains separate.
+
+- **RHI command image page checks** (`VR_NativeRHICommandPageChecks`):
+  same per-profile setting as **VR > Unreal**. Does not depend on a
+  camera layout. Native D3D12 only. Only resident, exact read-only
+  vtable and execute-read code pages inside the main Windows image can
+  take this path. Other protections, DLLs, Wine and uncertain mappings
+  keep normal range validation. Command alignment, stack exclusion,
+  whole-command writability and module ownership remain mandatory.
+- **Single stadium observation per setter** (`VR_ProSpiStadiumSingleCheck`):
+  reuse the just-proven component identity for an existing binding in
+  one visibility callback only. Never reuse after a native setter or on
+  another callback. The original ownership, life flags, mesh, level,
+  visibility, world and restoration rules still apply.
 
 ## Incident recording
 
@@ -128,6 +196,26 @@ Positive IDs are incident windows (96 newest, up to 15 preceding and 15
 following samples). Overlapping incidents can share a window. Recording
 continues past capacity. Missing samples are possible if the export thread
 holds the snapshot lock. The producer never waits for export.
+
+**Mark last 5 seconds** retains 12 separate retrospective windows, up to
+360 samples each, even after the rolling ring wraps. Explicit labels take
+priority; automatic labels are estimates from crossings, jumps and timing,
+not proof of the player's location. These rows have a nonempty `bookmark`
+in the flight CSV.
+
+Stop recording before exiting to automatically write a scorecard in
+`prospi_matchday/scorecard-*.csv`, or click **Save scorecard now**.
+The summary uses the last 216,000 accepted ticks (two hours at 30 Hz),
+not overlapping incidents. Clear between matches. Group rows by camera,
+5 m source-mount cells and shadow settings, or the first four ticks of
+a transition. The 1% low inverts the average of the slowest 1% of tick
+intervals and is blank for fewer than 100 samples. Mount groups report
+requested check toggles, not proof a particular fast path qualified.
+Validation columns are elapsed time for checks observed between samples,
+not synchronized GPU costs. Compare like-for-like mounts with the same
+seat, stadium, lighting and shadow settings. Use a separate XR trace to
+measure actual headset submission intervals; correlation alone cannot
+identify what made a pan slow.
 
 - `tick_ms` is the engine tick interval, not a GPU timer or a compositor FPS.
 - Flags are a bit mask: 1 stall (50 ms), 2 sustained below 29 ticks per

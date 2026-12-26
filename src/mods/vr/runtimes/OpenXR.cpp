@@ -4574,7 +4574,22 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().runtime_id = diagnostic_id;
     pacing_end.data().wait_sequence = last_wait_trace_sequence;
     pacing_end.data().display_time = frame_end_info.displayTime;
+    // Extend only the live stereo projection, never an overlay, a dummy
+    // layer or a previously chained layer. Keep alpha and depth intact.
+    XrCompositionLayerColorScaleBiasKHR shade;
+    bool dimmed=false;
+    if (prospi_seat_dim && !mono && !movie_override && projection_layer_cache.size()==1 &&
+        !projection_layer_cache.front().next && projection_layer_views.size()==2 &&
+        session_state==XR_SESSION_STATE_FOCUSED && vr->is_using_native_stereo()) {
+        const float value=vr->prospi_relocation_brightness();
+        if (value<1.f) {
+            shade={XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR,nullptr,{value,value,value,1.f},{}};
+            projection_layer_cache.front().next=&shade;
+            dimmed=true;
+        }
+    }
     auto result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
+    if (dimmed) { projection_layer_cache.front().next=nullptr; }
     pacing_end.finish(static_cast<int32_t>(result));
     if (keep_independent_ui && result == XR_SUCCESS) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;

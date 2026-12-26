@@ -229,6 +229,7 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
     static inline std::atomic<std::shared_ptr<Impl>> active;
     static inline std::atomic<Native> native_entry{};
     std::atomic<bool> enabled{};
+    std::atomic<bool> single_observation{};
     std::atomic<DWORD> thread{};
     safetyhook::InlineHook hook;
     Native original{};
@@ -445,7 +446,7 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
             before.capacity != after.capacity) { return false; }
         return std::find(list.begin(), list.begin() + before.count, level) != list.begin() + before.count;
     }
-    bool eligible(const Entry& entry) const {
+    bool eligible(const Entry& entry, const Identity* just_observed = nullptr) const {
         bool owner_hidden{}, component_hidden{};
         uintptr_t owner{}, level{}, mesh{};
         if (!read(entry.component.object + sdk::UObjectBase::get_outer_private_offset(), owner) || owner != entry.owner.object ||
@@ -455,8 +456,16 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
         // Membership also validates the live viewport/world. Reuse that result
         // within this check, never across game calls or viewport Draws.
         const auto current_scope = level_in_world(entry.level.object);
+        // Only a cache hit immediately following observe_runtime() on this
+        // setter callback may supply a witness. No witness survives a setter.
+        uint32_t flags{};
+        const bool component_live = just_observed ?
+            observation::same_binding(entry.component,*just_observed,&sdk::FUObjectArray::get_layout(),
+                sdk::UObjectBase::published_header_layout()) &&
+            read(entry.component.object + sdk::UObjectBase::get_object_flags_offset(),flags) &&
+            !(flags & non_runtime_flags) : runtime(entry.component);
         return Eligibility{
-            true, GetCurrentThreadId() == thread.load(), current_scope, runtime(entry.component),
+            true, GetCurrentThreadId() == thread.load(), current_scope, component_live,
             runtime(entry.owner), sdk::is_current_object(entry.mesh) && sdk::is_current_object(entry.package),
             runtime(entry.level), current_scope, owner_hidden, component_hidden}.accepted();
     }
@@ -466,7 +475,8 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
         bool inherited_override{};
         const auto existing = entries.find(id->object);
         if (existing != entries.end()) {
-            if (sdk::object_liveness::matches(existing->second.component, *id) && eligible(existing->second)) {
+            if (sdk::object_liveness::matches(existing->second.component, *id) &&
+                eligible(existing->second, requested.has_value() && single_observation.load(std::memory_order_relaxed) ? &*id : nullptr)) {
                 return &existing->second;
             }
             // A different mesh/owner on the same component cannot learn from
@@ -720,13 +730,14 @@ struct VisibilityGuard::Impl : std::enable_shared_from_this<Impl> {
 };
 
 VisibilityGuard::~VisibilityGuard() { if (m_impl) { m_impl->retire(); } }
-void VisibilityGuard::update(sdk::UObjectBase* viewport, bool enabled) noexcept {
+void VisibilityGuard::update(sdk::UObjectBase* viewport, bool enabled, bool single_observation) noexcept {
     if (!enabled && !m_impl) { return; }
     if (!sdk::UObjectBase::has_validated_header_layout()) { m_status.store(Status::waiting); return; }
     try {
         ZoneScopedN("ProSpi/Stadium visibility");
         if (!m_impl) { m_impl = std::make_shared<Impl>(); }
         const auto previous = status();
+        m_impl->single_observation.store(single_observation,std::memory_order_relaxed);
         m_impl->update(viewport, enabled);
         uint32_t learning{}, targets{};
         for (const auto& [_, entry] : m_impl->entries) {

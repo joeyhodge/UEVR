@@ -1,7 +1,9 @@
 #pragma once
 #include "mods/vr/ProSpiMatchDay.hpp"
+#include "mods/vr/ProSpiParkCard.hpp"
 #include "mods/vr/ProSpiProfiles.hpp"
 #include <map>
+#include <sstream>
 
 namespace prospi_matchday_tests {
 namespace md = uevr::prospi::matchday;
@@ -98,8 +100,148 @@ template<class Expect> void seat_library(Expect expect) {
     expect(!sample().valid,"known pose recalled without stadium proof");
 }
 
+template<class Expect> void season(Expect expect) {
+    md::State state;
+    auto& s=state.stand;
+    const auto input=seats::preset(7,0);
+    uint64_t now=1, f=0;
+    unsigned reads{};
+    auto step=[&](unsigned proof=seats::unknown,bool cut=false,bool legacy=false) {
+        ++f; now+=33'333'333;
+        return s.sample(1,2,f,f,now,true,input,cut,[&]{ ++reads; return 7u; },proof,legacy);
+    };
+    using C=md::Command;
+    s.favorites[7]=3;
+    s.armed=md::Mode::director;
+    expect(!step().valid && !step(7,true).valid && reads==0,"unverified shot armed director");
+    const auto anchor=step(7);
+    expect(anchor.valid && anchor.pos==seats::preset(7,2).pos && s.mode==md::Mode::director,"director did not take pitch");
+    expect(s.sample(1,2,f,f,now,false,input).pos==anchor.pos,"director changed within a pair");
+    expect(!step().valid && !s.active && step(7).valid && reads==0,"director leaked into replay or reread stadium");
+    expect(!step(6).valid && !s.saved,"director followed another park");
+    s.armed=md::Mode::season;
+    expect(step(7).valid && step().valid && step(7,true).valid && reads==0,"ticket did not hold through a cut");
+    s.post(C::release,now);
+    expect(!step(7).valid && !step(7).valid && !s.needs_pitch(),"release failed");
+    s.post(C::next,now);
+    expect(step().valid && s.selected==3 && reads==1,"seat cycle missed");
+    s.post(C::favorite,now);
+    expect(step().valid && s.selected==2,"favorite recall");
+    expect(s.cycle(7,0,false,false)==8 && s.cycle(7,8,true,false)==0,"empty slots break wrap");
+    s.book.rows[7][12]=input;
+    state.trims.rows[7*2*md::views].store(md::encode({30,101}));
+    const auto card=md::ParkCard::capture(state,7,false);
+    expect(card.has_value(),"failed to capture active park");
+    if (!card) { return; }
+    const auto text=card->encode_for(7,false);
+    auto ok=md::ParkCard::parse(text,7,false);
+    expect(ok && !md::ParkCard::parse(text,7,true) && !md::ParkCard::parse(text,8,false) &&
+        !md::ParkCard::parse(text+"x",7,false) && !md::ParkCard::parse(text.substr(0,text.size()-1),7,false) &&
+        !md::ParkCard::parse(std::string(4097,'0'),7,false),"cross-park or malformed import");
+    expect(!md::ParkCard::safe_name("../foo") && md::ParkCard::safe_name("Tokyo_1"),"unsafe park file name");
+    s.book.rows[7][12]={};
+    expect(ok && ok->apply(state,7,false) && s.book.rows[7][12].pos==input.pos &&
+        !s.spirits.book.rows[7][12].valid && !ok->apply(state,8,false),"wrong rows on import");
+    if (ok) {
+        ok->tv_rows.back()=123;
+        ok->favorite=4;
+        expect(!ok->apply(state,7,false) && s.favorites[7]==3,"partial import on malformed trim");
+    }
+    s.reset();
+    const auto count=reads;
+    s.post(C::detect,now); step(seats::unknown,false,true);
+    s.spirits.favorites[7]=5;
+    s.post(C::ticket,now,7);
+    expect(step(seats::unknown,false,true).pos==seats::preset(7,4).pos && reads==count+2,
+        "2025 must recheck park on seat requests");
+    expect(s.spirits.lookup(19,7,true).pos==seats::preset(20,7).pos &&
+        s.spirits.lookup(20,7,true).pos==seats::preset(21,7).pos &&
+        !s.spirits.lookup(21,7,true).valid && s.spirits.cycle(7,6,true,true)==7,"2025 center-field table");
+    const auto legacy=md::ParkCard::capture(state,7,true);
+    expect(legacy && md::ParkCard::parse(legacy->encode_for(7,true),7,true),"2025 round trip");
+    expect(legacy && legacy->encode_for(21,true).empty(),"2025 accepted unsupported park");
+    s.reset();
+    s.armed=md::Mode::director;
+    expect(!step(21,false,true).valid && !step(7,true,true).valid &&
+        step(7,false,true).pos==seats::preset(7,4).pos && s.mode==md::Mode::director,
+        "Director used the wrong edition's seat");
+    expect(!step(seats::unknown,false,true).valid && step(7,false,true).valid &&
+        !step(8,false,true).valid && !s.saved && reads==count+2,"2025 stale or repeated park lookup");
+}
+
+template<class Expect> void controls(Expect expect) {
+    using A=md::Shortcuts::Action;
+    md::Shortcuts pad;
+    constexpr unsigned mapping=0x10000021;
+    expect(!pad.bindings && !pad.valid(0x10000011) && !pad.valid(0x1000000f),"shortcuts not opt-in or duplicates");
+    pad.configure(mapping);
+    pad.input(mapping,0x21,true,1000);
+    expect(pad.take(1001)==A::none,"held chord fired on enable");
+    pad.input(mapping,0x20,true,1000);
+    pad.input(mapping,0x21,true,1000);
+    expect(pad.take(1100)==A::next,"chord lost");
+    pad.input(mapping,0x21,true,1200);
+    expect(pad.take(1300)==A::none,"held chord repeated");
+    pad.input(mapping,0,true,1500);
+    pad.input(mapping,0x22,true,1700);
+    expect(pad.take(400'000'000)==A::none,"stale chord fired");
+    const auto a=seats::preset(2,1);
+    auto b=a; b.pos[2]+=20; b.rotation[1]+=5;
+    auto limited=md::Comfort::limit(b,a,.03f,true,true);
+    expect(limited.pos[2]==b.pos[2]-10 && limited.rotation[1]==b.rotation[1]-1.25f,"pan limits");
+    expect(md::Comfort::limit(b,a,.2f,true,true).pos==b.pos,"held across hitch");
+    md::Comfort c;
+    c.vertical=true; c.turn=true;
+    uevr::prospi::shot::Identity id{{1,2,3,4},{5,6,7,8},{9,10,11,12},13,14,true,true,false};
+    expect(!c.sample(true,1,1,1,id,true,false,a),"first pose changed");
+    auto* pan=c.sample(true,2,2,30'000'001,id,true,false,b);
+    expect(pan && pan->pos==limited.pos && c.sample(false,2,2,31'000'000,id,true,false,b)==pan,"comfort split eyes");
+    id.cut=true;
+    expect(!c.sample(true,3,3,60'000'001,id,true,false,a),"comfort crossed cut");
+    expect(!c.sample(true,4,4,90'000'001,id,false,false,b),"comfort changed gameplay");
+    c.dim=true;
+    c.sample(true,5,5,120'000'001,id,false,true,seats::preset(2,2));
+    expect(c.relocated==120'000'001 && c.brightness(c.relocated,120'000'001)<1 &&
+        c.brightness(c.relocated,300'000'000)==1 && c.brightness(0,100)==1,"seat dim duration");
+}
 template<class Expect> void run(Expect expect) {
+    season(expect);
+    controls(expect);
     seat_library(expect);
+    {
+        md::State off;
+        expect(!off.roof_check && !off.recorder.enabled,"performance experiments must default off");
+        auto& r = off.recorder;
+        expect(!r.mark(md::Mark::high),"empty history cannot be marked");
+        r.enable(true);
+        int calls{};
+        md::Sample s{.ms=30,.preset=2,.paired=true,.source_valid=true};
+        for (unsigned i=1;i<=200;++i) {
+            s.ns=i*40'000'000ull; s.frame=i; s.ms=i==161 ? 80.f : 30.f;
+            const auto ok = r.rhi.measure([&]{ ++calls; return i!=177; });
+            expect(ok==(i!=177),"timing altered validation");
+            r.push(s);
+        }
+        r.push(s);
+        expect(r.mark(md::Mark::automatic) && calls==200,"duplicate tick or timing calls");
+        const auto h=r.copy();
+        expect(h->bookmarks[0].size==126 && h->bookmarks[0].context[0].frame==200 &&
+            h->bookmarks[0].context[125].frame==75,"retrospective mark must preserve five seconds");
+        for (int i=0;i<15;++i) { r.mark(md::Mark::outside); }
+        expect(r.marked==12 && !r.mark(md::Mark(255)),"bounded manual retention");
+        r.enable(false);
+        auto scores=r.scores();
+        md::Stats stats;
+        for (auto row:scores.rows) { stats.add(row); }
+        expect(stats.rhi_count==200 && scores.total==200 && std::abs(stats.low()-2000.0/110)<.001,
+            "scorecard duplicates, timings or slowest percentile");
+        std::ostringstream out;
+        md::write_scores(out,scores,md::cut);
+        expect(out.str().find("camera,2,")!=std::string::npos && out.str().find("mount,2,")!=std::string::npos,
+            "scorecard lost source grouping");
+        r.clear();
+        expect(!r.marked && r.scores().rows.empty(),"clear did not reset recording");
+    }
     md::State state{};
     expect(!state.ease && !state.extended && !state.haptics && !state.crowd &&
         !state.recorder.enabled && !state.stand.active, "Match Day must be opt in");

@@ -1,4 +1,5 @@
 // Included by VR.cpp alongside the other ProSpi controls.
+#include "ProSpiParkCardUI.inl"
 namespace uevr::prospi::matchday {
 
 inline unsigned read_number(const utility::Config& cfg, const std::string& key, unsigned fallback) {
@@ -18,8 +19,8 @@ inline bool export_history(Recorder& recorder) noexcept try {
     std::ofstream out{root / ("flight-" + profiles::stamp() + ".csv")};
     out.imbue(std::locale::classic());
     out << "event,trigger_ns,sample_ns,frame,tick_ms,x,y,z,pitch,yaw,fov,dolly,lift,aim_valid,depth,aim_y,preset,mode,guard,repair,rig,shadows,crowd_budget,flags,side,paired,eye_offset_delta,pinned,native_frame,aim_x_cm,aim_y_cm,aim_z_cm,"
-           "source_valid,source_x,source_y,source_z,source_pitch,source_yaw,preshadows,cull_calls,instances,lods,cot_in,cot_out,slope_in,slope_out,bias_out,player_calls,restored,intentional_off\n";
-    const auto row = [&](uint64_t event, uint64_t trigger, const Sample& s) {
+           "source_valid,source_x,source_y,source_z,source_pitch,source_yaw,preshadows,cull_calls,instances,lods,cot_in,cot_out,slope_in,slope_out,bias_out,player_calls,restored,intentional_off,bookmark,seat_index\n";
+    const auto row = [&](uint64_t event, uint64_t trigger, const Sample& s, const char* bookmark = "") {
         out << event << ',' << trigger << ',' << s.ns << ',' << s.frame << ',' << s.ms << ','
             << s.x << ',' << s.y << ',' << s.z << ',' << s.pitch << ',' << s.yaw << ',' << s.fov << ','
             << s.dolly << ',' << s.lift << ',' << s.target << ',' << s.depth << ',' << s.target_y << ','
@@ -29,7 +30,8 @@ inline bool export_history(Recorder& recorder) noexcept try {
             << s.source_valid << ',' << s.source_pos[0] << ',' << s.source_pos[1] << ',' << s.source_pos[2] << ','
             << s.source_rot[0] << ',' << s.source_rot[1] << ',' << s.preshadows << ',' << s.cull_calls << ','
             << s.instances << ',' << s.lods << ',' << s.cot_in << ',' << s.cot_out << ',' << s.slope_in << ','
-            << s.slope_out << ',' << s.bias_out << ',' << s.player_calls << ',' << s.restored << ',' << s.intentional_off << '\n';
+            << s.slope_out << ',' << s.bias_out << ',' << s.player_calls << ',' << s.restored << ',' << s.intentional_off
+            << ',' << bookmark << ',' << s.seat_index << '\n';
     };
     const auto& h = *history;
     for (auto i = h.triggers - (std::min)(h.triggers,uint64_t(History::count)); i < h.triggers; ++i) {
@@ -39,8 +41,30 @@ inline bool export_history(Recorder& recorder) noexcept try {
     for (auto i = h.total - (std::min)(h.total,uint64_t(History::capacity)); i < h.total; ++i) {
         row(0,0,h.ring[i % History::capacity]);
     }
+    for (auto i=h.marked-(std::min)(h.marked,unsigned(h.bookmarks.size())); i<h.marked; ++i) {
+        const auto& m=h.bookmarks[i%h.bookmarks.size()];
+        for (unsigned j=m.size; j; --j) { row(h.triggers+i+1,m.trigger,m.context[j-1],marks[unsigned(m.category)]); }
+    }
     out.close();
     return bool(out);
+} catch (...) { return false; }
+
+inline bool start_report(State& state) noexcept try {
+    if (state.report.valid()) { return false; }
+    auto data = state.recorder.scores();
+    if (data.rows.empty()) { return false; }
+    auto root = profiles::active() / "prospi_matchday";
+    state.report = std::async(std::launch::async,[root,data=std::move(data)]() noexcept {
+        try {
+            std::filesystem::create_directories(root);
+            std::ofstream out{root / ("scorecard-" + profiles::stamp() + ".csv")};
+            out.imbue(std::locale::classic());
+            write_scores(out,data,cut);
+            out.close();
+            return bool(out);
+        } catch (...) { return false; }
+    });
+    return true;
 } catch (...) { return false; }
 
 inline void toggle(const char* label, std::atomic<bool>& option) {
@@ -117,7 +141,30 @@ inline void edit_tv(State& state, tv::Tunings legacy) {
     ImGui::PopID();
     ImGui::TextWrapped("Park overrides win over All parks. FOV changes subject size using dolly, not headset optics. Small offsets have floor limits, not collision detection. No replay or behind-plate overrides.");
 }
-inline void edit_seats(Stand& stand) {
+inline void edit_shortcuts(Shortcuts& pad) {
+    constexpr const char* modifiers[]{"Off","Back","Left stick click","Right stick click"};
+    constexpr const char* buttons[]{"Unbound","Up","Down","Left","Right","A","B","X","Y","LB","RB"};
+    constexpr const char* actions[]{"Next seat","Previous seat","Return to broadcast","Favorite","Pin","Seated recenter","Mark last shot"};
+    static_assert(std::size(actions)==Shortcuts::count && std::size(buttons)==std::size(Shortcuts::keys));
+    auto value=pad.bindings.load();
+    int mod=int(value>>28);
+    ImGui::TextWrapped("Physical XInput controller 1. Hold the modifier and tap a button. Inputs still reach the game. Seated recenter changes UEVR yaw and standing height, only while pinned.");
+    if (ImGui::Combo("Modifier",&mod,modifiers,4)) {
+        value=(value&0x0fffffff)|(unsigned(mod)<<28); pad.configure(value);
+    }
+    for (unsigned i=0;i<Shortcuts::count;++i) {
+        int key=int(Shortcuts::button(value,i));
+        if (ImGui::Combo(actions[i],&key,buttons,int(std::size(buttons)))) {
+            // Rebinding moves the old assignment, never fires two actions.
+            for (unsigned j=0;j<Shortcuts::count;++j) {
+                if (i==j || Shortcuts::button(value,j)==unsigned(key)) { value&=~(15u<<(4*j)); }
+            }
+            value|=unsigned(key)<<(4*i);
+            pad.configure(value);
+        }
+    }
+}
+inline void edit_seats(Stand& stand, bool legacy) {
     static int selected{};
     static seats::Trim trim{};
     static unsigned last_park = seats::unknown;
@@ -128,18 +175,40 @@ inline void edit_seats(Stand& stand) {
         stand.post(action,trace::Recorder::clock_ns(),park,unsigned(selected),trim);
         confirm = false;
     };
+    if (legacy) { ImGui::TextDisabled("ProSpi 2025: separate stadium seats and favorites. No TV trims."); }
     if (ImGui::Button("Detect stadium")) { request(Command::detect); }
-    if (park < seats::parks) {
-        ImGui::SameLine(); ImGui::Text("Last verified park: %u",park);
+    if (!stand.active.load() && stand.mode.load()==Mode::manual) {
+        if (ImGui::Button("Season Ticket at next verified TV pitch")) { stand.armed.store(Mode::season); }
+        if (ImGui::Button("Director at next verified TV pitch")) { stand.armed.store(Mode::director); }
+        if (stand.armed.load()!=Mode::manual) { ImGui::TextDisabled("Waiting for live pitching and a saved favorite"); }
+    }
+    ImGui::TextWrapped("Season Ticket holds your favorite throughout a CPU exhibition. Director uses it only during verified live TV pitching. All other views stay with the game and Mode 3. Return to game camera cancels either.");
+    if (park < tv::park_count(legacy)) {
+        ImGui::Text("Last verified park: %u",park);
         if (ImGui::Combo("Seat",&selected,seats::names,int(seats::count))) { confirm = false; }
         selected = std::clamp(selected,0,int(seats::count)-1);
         bool custom{};
+        unsigned favorite{};
         {
             std::scoped_lock guard{stand.edit};
-            custom = stand.book.rows[park][selected].valid;
+            auto& lib=stand.library(legacy);
+            custom = lib.book.rows[park][selected].valid;
+            favorite = lib.favorite(park);
+        }
+        if (favorite<seats::count) {
+            ImGui::Text("Favorite: %s",seats::names[favorite]);
+            if (ImGui::Button("Use Season Ticket")) { request(Command::ticket); }
+            if (ImGui::Button("Start Broadcast Director")) { request(Command::direct); }
         }
         const bool preset = unsigned(selected) < seats::presets;
         if (preset || custom) {
+            if (ImGui::Button(favorite==unsigned(selected) ? "Remove favorite" : "Make favorite here")) {
+                std::scoped_lock guard{stand.edit};
+                auto& lib=stand.library(legacy);
+                if (lib.lookup(park,selected,legacy).valid) {
+                    lib.favorites[park]=favorite==unsigned(selected) ? 0 : unsigned(selected)+1;
+                }
+            }
             if (ImGui::Button(custom ? "Use saved seat" : "Use starting view")) { request(Command::visit); trim = {}; }
         } else { ImGui::TextDisabled("Empty slot. Pin or adjust a view first."); }
         if (stand.active.load()) {
@@ -164,7 +233,7 @@ inline void edit_seats(Stand& stand) {
             request(Command::clear);
         }
         ImGui::TextWrapped("Save your UEVR profile to keep edited slots. Seats never activate on startup. Starting views are camera positions, not collision-tested stadium seats.");
-    } else { ImGui::TextDisabled("Detect on a steady shot to unlock this park's seats."); }
+    } else if (!legacy) { ImGui::TextDisabled("Detect on a steady shot to unlock this park's seats."); }
     switch (stand.feedback.load()) {
     case Feedback::retry: ImGui::TextWrapped("Camera changed. Retry on a steady shot."); break;
     case Feedback::unavailable: ImGui::TextWrapped("No verified park or usable pin. Try a steady field view."); break;
@@ -179,15 +248,28 @@ inline void edit_seats(Stand& stand) {
 }
 } // namespace uevr::prospi::matchday
 
-void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults) {
+void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults, bool preset) {
     namespace day = uevr::prospi::matchday;
     auto& md = m_matchday;
     // Both editions may share a config. Retain dormant eBaseball values on
     // 2025 saves; actual camera and budget eligibility is edition gated.
-    {
+    if (!preset) {
         std::scoped_lock guard{md.stand.edit};
-        if (defaults) { md.stand.book = {}; }
-        else { md.stand.book.load(cfg); }
+        for (bool legacy : {false,true}) {
+            auto& lib=md.stand.library(legacy);
+            lib={};
+            if (defaults) { continue; }
+            lib.book.load(cfg,legacy ? "VR_ProSpi2025SeatV1_" : day::seats::Book::prefix);
+            for (unsigned p=0;p<day::parks;++p) {
+                const auto index=day::read_number(cfg,(legacy?"VR_ProSpi2025Favorite_":"VR_ProSpiFavorite_")+std::to_string(p),0);
+                if (index && lib.lookup(p,index-1,legacy).valid) { lib.favorites[p]=index; }
+            }
+        }
+        md.shortcuts.configure(defaults ? 0 : day::read_number(cfg,"VR_ProSpiSeatShortcuts",0));
+        md.comfort.vertical.store(!defaults && cfg.get<bool>("VR_ProSpiEaseVertical").value_or(false));
+        md.comfort.turn.store(!defaults && cfg.get<bool>("VR_ProSpiEaseTurn").value_or(false));
+        md.comfort.dim.store(!defaults && cfg.get<bool>("VR_ProSpiSeatDim").value_or(false));
+        md.roof_check.store(!defaults && cfg.get<bool>("VR_ProSpiStadiumSingleCheck").value_or(false));
     }
     md.ease.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayEase").value_or(false));
     md.crowd.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayCrowd").value_or(false));
@@ -205,11 +287,25 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults) {
         md.recorder.enable(false);
     }
 }
-void VR::save_prospi_matchday(utility::Config& cfg) {
+void VR::save_prospi_matchday(utility::Config& cfg, bool preset) {
+    namespace day=uevr::prospi::matchday;
     auto& md = m_matchday;
-    {
+    if (!preset) {
         std::scoped_lock guard{md.stand.edit};
-        md.stand.book.save(cfg);
+        for (bool legacy : {false,true}) {
+            auto& lib=md.stand.library(legacy);
+            lib.book.save(cfg,legacy ? "VR_ProSpi2025SeatV1_" : day::seats::Book::prefix);
+            for (unsigned p=0;p<day::parks;++p) {
+                if (lib.favorites[p]) {
+                    cfg.set<unsigned>((legacy?"VR_ProSpi2025Favorite_":"VR_ProSpiFavorite_")+std::to_string(p),lib.favorites[p]);
+                }
+            }
+        }
+        cfg.set<unsigned>("VR_ProSpiSeatShortcuts",md.shortcuts.bindings.load());
+        cfg.set<bool>("VR_ProSpiEaseVertical",md.comfort.vertical.load());
+        cfg.set<bool>("VR_ProSpiEaseTurn",md.comfort.turn.load());
+        cfg.set<bool>("VR_ProSpiSeatDim",md.comfort.dim.load());
+        cfg.set<bool>("VR_ProSpiStadiumSingleCheck",md.roof_check.load());
     }
     cfg.set<bool>("VR_ProSpiMatchDayHaptics",md.haptics.load());
     cfg.set<int>("VR_ProSpiMatchDayGain",md.strength.load());
@@ -231,6 +327,9 @@ void VR::draw_prospi_matchday() {
     auto& md = m_matchday;
     const bool baseball = is_ebaseball_pro_spirit_variant();
     ImGui::PushID("matchday");
+    draw_native_rhi_command_page_checks();
+    day::toggle("Single stadium observation per setter (Experimental)",md.roof_check);
+    ImGui::TextWrapped("Stadium: reuse only the component check within one roof callback. No visibility rules change.");
     ImGui::TextWrapped("Camera tools require Mode 3 and the automatic camera. Match Day does not switch rendering modes.");
     if (baseball) {
         struct Options { bool ease, haptics, crowd, shadows; };
@@ -294,17 +393,54 @@ void VR::draw_prospi_matchday() {
             if (md.stand.saved.load() && ImGui::Button("Recall seat")) { md.stand.post(day::Command::recall,uevr::prospi::trace::Recorder::clock_ns()); }
         } else { ImGui::TextDisabled("Waiting for a supported automatic Mode 3 camera"); }
         if (ImGui::Button("Return to game camera")) { md.stand.command.store(day::Command::release); }
-        ImGui::TextDisabled("%s",md.stand.active.load() ? "Pinned" : "Game camera");
-        if (baseball && edition == int(uevr::prospi::subject::Edition::ebaseball) && uses_prospi_camera_cut_guard()) {
-            day::edit_seats(md.stand);
+        ImGui::TextDisabled("%s%s",md.stand.mode.load()==day::Mode::director ? "Director: " :
+            md.stand.mode.load()==day::Mode::season ? "Season Ticket: " : "",md.stand.active.load() ? "Pinned" : "Game camera");
+        const bool legacy=edition==int(uevr::prospi::subject::Edition::prospi2025);
+        if ((legacy || (baseball && edition == int(uevr::prospi::subject::Edition::ebaseball))) && uses_prospi_camera_cut_guard()) {
+            day::edit_seats(md.stand,legacy);
+            day::edit_card(md,legacy);
         }
         ImGui::TreePop();
     }
+    if (ImGui::TreeNode("Controller shortcuts")) {
+        day::edit_shortcuts(md.shortcuts);
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNode("Camera comfort (Experimental)")) {
+        day::toggle("Soften vertical jolts in cinematic pans",md.comfort.vertical);
+        day::toggle("Soften fast cinematic turns",md.comfort.turn);
+        ImGui::TextWrapped("Continuous authored pans only. No smoothing on cuts, safety pullbacks, ball follow or headset motion.");
+        day::toggle("Briefly dim large seat moves (OpenXR)",md.comfort.dim);
+        if (md.comfort.dim.load()) {
+            ImGui::TextWrapped(get_openxr_runtime() && get_openxr_runtime()->prospi_seat_dim ?
+                "Projection dimming available. HUD unaffected." :
+                "Inactive. Save and restart with a runtime supporting XR_KHR_composition_layer_color_scale_bias.");
+        }
+        ImGui::TreePop();
+    }
+    static const char* status = "";
+    if (md.report.valid() && md.report.wait_for(std::chrono::seconds{0}) == std::future_status::ready) {
+        status = md.report.get() ? "Scorecard saved in prospi_matchday." : "Scorecard write failed.";
+    }
     bool on = md.recorder.enabled.load();
-    if (ImGui::Checkbox("Record Mode 3 incidents (session only)",&on)) { md.recorder.enable(on); }
+    if (ImGui::Checkbox("Record Mode 3 incidents (session only)",&on)) {
+        md.recorder.enable(on);
+        if (!on) { status = day::start_report(md) ? "Preparing scorecard..." : "No data or report already running."; }
+    }
     if (baseball && on) { ImGui::TextWrapped("Sustained drops mark the log. Run capture-prospi.ps1 separately for CPU/GPU traces."); }
     ImGui::Text("Saved windows: %u / %u, plus last %u samples",md.recorder.retained.load(),day::History::count,day::History::capacity);
-    static const char* status = "";
+    if (on || md.recorder.marked.load()) {
+        static int category{};
+        ImGui::Combo("Last shot",&category,day::marks,int(std::size(day::marks)));
+        if (ImGui::Button("Mark last 5 seconds")) {
+            status = md.recorder.mark(day::Mark(category)) ? "Marked. Export flight CSV to keep." : "No samples.";
+        }
+        ImGui::SameLine(); ImGui::Text("%u / 12 retained",md.recorder.marked.load());
+    }
+    ImGui::TextWrapped("Stop recording to save a scorecard (last 216,000 engine ticks; not headset FPS). Compare like shots; timing does not prove cause. Automatic labels are estimates.");
+    if (!md.report.valid() && ImGui::Button("Save scorecard now")) {
+        status = day::start_report(md) ? "Preparing scorecard..." : "No samples or report unavailable.";
+    }
     if (ImGui::Button("Export flight CSV")) {
         status = day::export_history(md.recorder) ? "Saved in prospi_matchday." : "No samples or export failed.";
     }
@@ -315,12 +451,12 @@ void VR::draw_prospi_matchday() {
         ImGui::InputText("Set name",name,sizeof(name));
         ImGui::TextWrapped("Letters, numbers, - and _ only. Exports TV offsets and Match Day switches, not your whole profile. Import applies immediately. Use Save Config to keep it.");
         if (ImGui::Button("Export new set")) {
-            status = day::exchange_preset(name,true,[&](auto& cfg) { save_prospi_matchday(cfg); })
+            status = day::exchange_preset(name,true,[&](auto& cfg) { save_prospi_matchday(cfg,true); })
                 ? "Saved in prospi_matchday." : "Check name, existing file or folder permissions.";
         }
         ImGui::SameLine();
         if (ImGui::Button("Load set")) {
-            status = day::exchange_preset(name,false,[&](auto& cfg) { load_prospi_matchday(cfg,false); })
+            status = day::exchange_preset(name,false,[&](auto& cfg) { load_prospi_matchday(cfg,false,true); })
                 ? "Match Day set applied." : "Set missing or invalid.";
         }
         ImGui::TreePop();

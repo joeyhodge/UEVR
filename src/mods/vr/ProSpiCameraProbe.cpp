@@ -68,12 +68,13 @@ NativeSource CameraProbe::capture_native(uintptr_t pcm) noexcept {
 }
 
 unsigned CameraProbe::spectator_park(const native::Layout& layout) noexcept {
-    if (!tv_pitching::verify_contract(read_memory,layout)) { return matchday::seats::unknown; }
+    if (!tv_pitching::verify_contract(read_memory,layout,true)) { return matchday::seats::unknown; }
     return matchday::seats::park_id(read_memory,layout);
 }
 
 bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
-    if (!tv_pitching::supported(layout)) { return false; }
+    if (!tv_pitching::match_layout(layout) || !m_native_supported || layout.base != m_native_layout.base ||
+        layout.image_size != m_native_layout.image_size) { return false; }
     if (!m_tv_attempted) {
         m_tv_attempted = true;
         m_tv_supported = tv_pitching::verify_contract(read_memory, layout);
@@ -83,7 +84,9 @@ bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
 
 tv_pitching::Evidence CameraProbe::capture_tv_pitching(const native::Layout& layout, const NativeSource& source,
     uintptr_t world, bool expanded) const noexcept {
-    if (!m_tv_supported || !tv_pitching::supported(layout)) { return {tv_pitching::Status::unsupported}; }
+    if (!m_tv_supported || layout.base != m_native_layout.base || layout.image_size != m_native_layout.image_size) {
+        return {tv_pitching::Status::unsupported};
+    }
     try {
         const auto header = sdk::UObjectBase::published_header_layout();
         if (!sdk::UObjectBase::has_validated_header_layout() || !header || header->uclass != 0x10 || header->outer != 0x20) {

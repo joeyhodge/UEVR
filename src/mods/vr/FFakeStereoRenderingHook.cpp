@@ -23751,7 +23751,9 @@ struct SceneViewExtensionAnalyzer {
         const char* rejection_reason = nullptr;
         const bool image_checks = vr->native_rhi_command_page_checks_requested() &&
             vr->can_use_native_rhi_command_page_checks();
-        if (!is_probable_new_rhi_command(last_command, rejection_reason, image_checks)) {
+        const auto validate = [&] { return is_probable_new_rhi_command(last_command, rejection_reason, image_checks); };
+        auto* const timing = vr->prospi_check_timing();
+        if (!(timing ? timing->rhi.measure(validate) : validate())) {
             if (preserve_pending_identity) {
                 runtime->on_pre_render_render_thread(frame_count);
             }
@@ -27230,6 +27232,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             {
                 std::scoped_lock lock{g_hook->m_sceneview_data.mtx};
                 const auto& metadata = g_hook->m_sceneview_data.native_stereo_views;
+                auto* const timing = vr->prospi_check_timing();
                 auto scene_state_checks = utility::scene_state_validation::batch<2>(
                     [&](uintptr_t address, uintptr_t& value) {
                         return image_pages.read(address, value, [](uintptr_t p, uintptr_t& out) { return safe_read_value(p, out); });
@@ -27263,7 +27266,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                         pair_reject_reason = "PlayerIndex is outside the validated range";
                         break;
                     }
-                    if (item.state == nullptr || !scene_state_checks.check(reinterpret_cast<uintptr_t>(item.state))) {
+                    const auto validate = [&] { return scene_state_checks.check(reinterpret_cast<uintptr_t>(item.state)); };
+                    if (item.state == nullptr || !(timing ? timing->scene.measure(validate) : validate())) {
                         pair_valid = false;
                         pair_reject_reason = "scene state is null or invalid";
                         break;
@@ -32820,6 +32824,15 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         *view_location += camera_forward;
         *view_location += camera_right;
         *view_location += camera_up;
+    }
+
+    // Comfort works on a neutral pose *after* dolly, so a small change
+    // in yaw cannot swing a long camera arm or dampen tracked head motion.
+    if (const auto* pose=camera_offsets.eased; pose && !camera_offsets.seat && !has_double_precision &&
+        !is_full_pass && !mono && !g_hook->m_inside_manual_view_offset) {
+        view_location->z=pose->pos[2];
+        vqi_norm=glm::normalize(glm::quat{glm::yawPitchRoll(glm::radians(-pose->rotation[1]),
+            glm::radians(pose->rotation[0]),0.f)});
     }
 
     // Don't apply any headset transformations
