@@ -8,11 +8,22 @@
 
 #include "Framework.hpp"
 
+#ifdef UEVR_ENABLE_VULKAN
+#include "../vulkan/Target.hpp"
+#endif
+
 #ifdef TRACY_ENABLE
 #include <utility/TracyProfiling.hpp>
 #endif
 
 void startup_thread(HMODULE poc_module) {
+#ifdef UEVR_ENABLE_VULKAN
+    // Phase 1 observes presentation only. Do not start DX discovery in a probe session.
+    if (uevr::vkprobe::is_target()) {
+        OutputDebugStringA("UEVR: Vulkan probe session; no DX backend or VR submission.\n");
+        return;
+    }
+#endif
 #ifdef TRACY_ENABLE
     if (!utility::profiling::start_process_lifetime_profiler(poc_module)) {
         OutputDebugStringA("UEVR Tracy diagnostic backend: cannot pin module; refusing injection.\n");

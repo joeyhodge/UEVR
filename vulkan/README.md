@@ -1,0 +1,112 @@
+# UEVR Vulkan: Win64 Phase 1
+
+This is a diagnostic build, **not a Vulkan VR backend**. The explicit loader layer
+observes startup, queues and window-system presentation. It does not enable
+extensions, submit commands, read pixels, perform stereo conversion, change
+image usage or layouts, or call OpenXR/OpenVR. Do not inject UEVR for this test.
+
+## Build and launch
+
+Configure UEVR normally, adding `-DUEVR_ENABLE_VULKAN=ON`. This is OFF by
+default, including in the regular release pipeline. Only ON builds need Vulkan
+SDK headers (`VULKAN_SDK` or `-DUEVR_VULKAN_INCLUDE_DIR=<SDK>/Include`).
+Build target `uevr-vulkan-layer` or `uevr`. The probe is separate from
+`bin/uevr`: use `<build>/vulkan-probe/Release` for a Release build.
+
+In non-elevated x64 PowerShell 7, in that directory:
+
+```powershell
+.\Start-UEVRVulkanProbe.ps1 -Exe 'D:\Game\Project\Binaries\Win64\Project.exe' -Unreal -Vulkan -ImageNames
+```
+
+* Specify the actual game EXE, not a storefront or bootstrapper. Use only on
+  your own packages or games that allow diagnostic layers. Do not use on
+  protected/anti-cheat titles. If the game relaunches through Steam/Epic, the
+  new process may not inherit this session.
+* Omit `-Vulkan` to use the game's selected RHI. The switch adds `-vulkan` for
+  this run only; it cannot add a missing Vulkan renderer or shader library.
+  Use `-ArgumentList @('ProjectName','-windowed')` if needed, e.g. for a
+  generic UnrealGame.exe. Don't combine different RHI switches.
+* `-Unreal` requests a new engine log using `-abslog`. Shipping may ignore
+  it or omit logging. For a Development package, target Vulkan shaders in
+  Windows platform settings, recook, and keep the matching EXE/PDB. Include a
+  visible menu, gameplay with a HUD and a resize or resolution change.
+* `-ImageNames` additionally observes 2D image creation, destruction and
+  existing debug names. No debug extension or engine setting is forced. A
+  Development game may need its own marker support. The probe logs only
+  categories, not raw labels, handles, addresses, pixel data or call stacks.
+  No labels is a valid result. A named pool allocation may be reused for
+  unrelated passes; never treat its label as proof of its current contents.
+* Requires a modern Vulkan loader with layer interface v2 and explicit layer
+  discovery via VK_ADD_LAYER_PATH (or an existing VK_LAYER_PATH). No registry
+  installation, edits to profiles, persistent environment changes, or system
+  layer changes. Environment variables are scoped to the child process tree;
+  observation requires the exact target path. The Vulkan-enabled backend
+  also skips Direct3D startup in a marked target. No other backend gets this
+  guard. Don't launch another injector.
+
+Logs are saved in `%LOCALAPPDATA%\UEVR\VulkanProbes\<session>`. Exit normally
+to collect summaries. Review before sharing: logs include the adapter UUID
+and Unreal's own log may contain personal details. Repeated loader lifetimes
+get distinct files. Device IDs are file-local; generations are device-local.
+
+## What the results prove
+
+* A successful `event=present` follows a complete swapchain image enumeration,
+  an observed acquire and a known queue on that device. The first match per
+  generation is logged, not every frame. `chain_end` summarizes active chain
+  observations. This is not a GPU completion fence or a displayed-frame count.
+* Track old and new swapchains separately; even failed replacement retires
+  the old chain for diagnostics. Legitimate late presents from retired chains
+  are forwarded unmodified but not counted as fresh. Device loss, missing
+  identity, incomplete enumeration, ambiguous handles and overflow cannot
+  authorize image access. No API in this layer grants such access.
+* Vulkan WSI is not proof of native Unreal Vulkan. Corroborate with the same
+  run's LogRHI and LogVulkanRHI. DXVK, VKD3D, overlays and secondary windows
+  can present through Vulkan. No single window, RHI or stereo source is
+  selected by size, DLL presence, engine version or a command-line flag.
+* `transfer_src` reports the swapchain creation flag only. `enabled` reports
+  requested external-memory/semaphore device extensions, not their usability.
+  `family` and `present` distinguish requested queues from presentation.
+  Swapchain ownership is not render-target ownership.
+* Per device: 64 queue handles, 32 chains, 32 images per chain. Image names,
+  if requested, use 8192 fixed slots, at most eight probes per lookup and
+  128 reported candidates. Lack of capacity loses diagnostics, not game work.
+  Steady presentation uses no per-frame allocation, image scanning, waits
+  on GPU work or logging of repeated success. Short metadata locks are not
+  held across driver calls.
+
+## Coverage and boundaries
+
+The loader protocol has no UE version whitelist. A Windows-source survey
+covered at least one release of every minor from 4.8 through 4.27 and 5.0
+through 5.9. This is not a runtime compatibility matrix.
+
+* 4.8-4.11: no stock VulkanRHI implementation in the checked source packages;
+  command-line parsing alone in 4.9-4.11 is insufficient. Custom builds must
+  show actual Vulkan presentation.
+* 4.12-4.18: Win32 Vulkan WSI paths, including older function-pointer aliases.
+  Do not assume a texture native-resource override. 4.19-4.27 and 5.x
+  include raw Vulkan image returns in the checked texture implementations.
+  Never send those through COM probing. No vtable slot is assumed here.
+* Later stereo work needs a live, verified Unreal scene/UI resource and device,
+  exact usage, format, lifetime, synchronization, layout and XR graphics-device
+  compatibility. No D3D renderer IDs, plugin ABI, headset behavior, controller
+  routing, or Direct3D texture getters are changed.
+
+## Regression checks
+
+With `UEVR_BUILD_COMPATIBILITY_TESTS=ON`, build and run `uevr-vulkan-tests`
+through CTest (no GPU required). With a Vulkan SDK loader library installed,
+there is also a manual `uevr-vulkan-smoke` build target. It creates hidden
+Win32 test windows and GPU work in a **separate test executable** only.
+Use a Vulkan 1.1+ GPU, Win32 presentation and VK_EXT_debug_utils:
+
+```powershell
+.\Start-UEVRVulkanProbe.ps1 -Exe '..\..\vulkan\Release\uevr-vulkan-smoke.exe' -VerifySmoke
+```
+
+Expect two instance lifetimes, four logical devices, four labeled images,
+eight matched presentations, replacement generations and normal teardown.
+Also run with Khronos validation above and below the probe, and without the
+probe. A successful application exit alone does not pass the evidence checks.
