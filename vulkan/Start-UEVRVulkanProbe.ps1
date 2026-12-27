@@ -27,6 +27,8 @@ if ($Vulkan -and ($ArgumentList -match '^[-/](dx1[12]|d3d1[12]|vulkan|opengl|nul
 if ($Unreal -and ($ArgumentList -match '^[-/](abslog|log)=')) {
     throw 'The -Unreal switch supplies its own fresh log path.'
 }
+$requested = @($ArgumentList -match '^[-/]sm[56]$')
+if ($Unreal -and $requested.Count -gt 1) { throw 'Specify at most one of -sm5 and -sm6 per run.' }
 $session = Join-Path $env:LOCALAPPDATA ('UEVR\VulkanProbes\' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $session
 $ueLog = Join-Path $session 'unreal.log'
@@ -74,9 +76,21 @@ try {
             $engine = Select-String -LiteralPath $ueLog -Pattern 'LogInit: Engine Version:\s*(\d+\.\d+\.\d+(?:-\d+)?)' |
                 Select-Object -First 1
             if ($engine) { Write-Host "Unreal Engine: $($engine.Matches[0].Groups[1].Value)" }
-            $rhi = Select-String -LiteralPath $ueLog -Pattern 'LogRHI: Using (Forced|Preferred|Default) RHI:\s*([A-Za-z0-9]+)' |
+            $rhi = Select-String -LiteralPath $ueLog -Pattern 'LogRHI: Using (Forced|Preferred|Default|Device) RHI:\s*([A-Za-z0-9]+)' |
                 Select-Object -Last 1
             if ($rhi) { Write-Host "Unreal RHI selection: $($rhi.Matches[0].Groups[2].Value)" }
+            # A forced RHI can fall back after the selection message.
+            $active = Select-String -LiteralPath $ueLog -Pattern 'LogRHI: RHI (\w+) with Feature Level (\w+) is supported and will be used\.' |
+                Select-Object -Last 1
+            if ($active) {
+                $feature = $active.Matches[0].Groups[2].Value
+                Write-Host "Unreal confirmed: $($active.Matches[0].Groups[1].Value) $feature"
+                if ($requested.Count -and $requested[0].Substring(1) -ne $feature) {
+                    Write-Warning "Requested $($requested[0]), but Unreal selected $feature."
+                }
+            } elseif ($requested.Count) {
+                Write-Warning 'Requested feature level not confirmed by the engine log.'
+            }
         }
         if ($VerifySmoke) {
             $expected = @{
@@ -103,7 +117,8 @@ try {
         } elseif ($Unreal -and (Test-Path -LiteralPath $ueLog)) {
             $vk = Select-String -LiteralPath $ueLog -Quiet -Pattern 'LogVulkanRHI:.*(Initializing (Queue Family|Device) \d+|Creating Vulkan Device|Vulkan RHI ShaderPlatform|Created swapchain|Creating new (VK )?swapchain)'
             $dx = Select-String -LiteralPath $ueLog -Quiet -Pattern 'LogD3D(11|12)RHI:.*(Creating .*Device|Created .*Device|Chosen .*Adapter)'
-            if ($vk -and !$dx -and (!$rhi -or $rhi.Matches[0].Groups[2].Value -eq 'Vulkan')) {
+            if ($vk -and !$dx -and (!$rhi -or $rhi.Matches[0].Groups[2].Value -eq 'Vulkan') -and
+                (!$active -or $active.Matches[0].Groups[1].Value -eq 'Vulkan')) {
                 Write-Host 'Unreal Vulkan RHI evidence and Vulkan presentation observed. Stereo scene ownership is not verified.'
             } else {
                 Write-Warning 'Unreal RHI ambiguous or unconfirmed. Check unreal.log for fallback/translation.'

@@ -1,0 +1,92 @@
+#requires -Version 7.0
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$Simulator,
+    [Parameter(Mandatory)][string]$ProbeLog,
+    [uint64]$DeviceId,
+    [uint64]$Generation,
+    [switch]$SrgbControl,
+    [switch]$Validate
+)
+
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use x64 PowerShell 7 on Windows.' }
+$program = Get-Item -LiteralPath $Exe
+$manifest = Get-Item -LiteralPath $Simulator
+if ($program.PSIsContainer -or $program.Name -ne 'uevr-vulkan-simulator.exe') { throw 'Specify the standalone simulator test EXE.' }
+if ($manifest.PSIsContainer -or $manifest.Name -ne 'openxr_simulator.json') { throw 'Specify the simulator runtime manifest.' }
+$runtime = (Get-Content -Raw -LiteralPath $manifest.FullName | ConvertFrom-Json).runtime
+if ($runtime.name -ne 'OpenXR Simulator' -or $runtime.library_path -ne '.\openxr_simulator.dll' -or
+    !(Test-Path -LiteralPath (Join-Path $manifest.DirectoryName 'openxr_simulator.dll') -PathType Leaf)) {
+    throw 'Expected the portable OpenXR Simulator runtime.'
+}
+if ($env:UEVR_VULKAN_PROBE -or $env:VK_INSTANCE_LAYERS -match 'VK_LAYER_UEVR_presentation_probe') {
+    throw 'Start from a fresh shell outside the game probe.'
+}
+
+# Device IDs and generations are local to a single loader lifetime.
+$lines = Get-Content -LiteralPath $ProbeLog
+$presents = @(foreach ($line in $lines) {
+    if ($line -cmatch '^event=present renderer=vulkan_wsi device=([1-9]\d*) generation=([1-9]\d*) image=\d+ family=\d+ index=\d+ result=0 scene=unverified$') {
+        if ((!$DeviceId -or $DeviceId -eq [uint64]$Matches[1]) -and (!$Generation -or $Generation -eq [uint64]$Matches[2])) {
+            [pscustomobject]@{ Device = $Matches[1]; Generation = $Matches[2] }
+        }
+    }
+})
+if ($presents.Count -ne 1) { throw 'Expected one successful present record. Select a single lifetime, -DeviceId and -Generation.' }
+$id = $presents[0].Device
+$gen = $presents[0].Generation
+$adapters = @($lines -clike "event=adapter device=$id *")
+$chains = @($lines -clike "event=chain device=$id generation=$gen *")
+if ($adapters.Count -ne 1 -or $adapters[0] -cnotmatch ' uuid=([0-9a-f]{32})$') { throw 'No unique adapter UUID.' }
+$uuid = $Matches[1]
+if ($uuid -eq ('0' * 32) -or $chains.Count -ne 1 -or $chains[0] -cnotmatch ' format=(\d+) ') {
+    throw 'Missing adapter identity or ambiguous swapchain format.'
+}
+$format = if ($SrgbControl) { '43' } else { $Matches[1] }
+if ($format -notin '37','43','44','50','64','97') { throw "Untested color format $format." }
+
+$dir = Join-Path $env:LOCALAPPDATA "UEVR\VulkanProbes\sim-$([guid]::NewGuid().ToString('N'))"
+$null = New-Item -ItemType Directory -Path $dir
+Write-Host "Simulator diagnostics: $dir"
+$start = [Diagnostics.ProcessStartInfo]::new($program.FullName)
+$start.WorkingDirectory = $dir
+$start.UseShellExecute = $false
+$start.WindowStyle = 'Hidden'
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+$start.ArgumentList.Add($uuid)
+$start.ArgumentList.Add($format)
+$start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
+$start.Environment['SIMXR_DATA_DIR'] = $dir
+if ($Validate) {
+    $start.Environment['VK_INSTANCE_LAYERS'] = 'VK_LAYER_KHRONOS_validation'
+    $start.Environment['VK_LOADER_DEBUG'] = 'error,warn,layer'
+}
+$process = [Diagnostics.Process]::Start($start)
+try {
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (!$process.WaitForExit(120000)) {
+        $process.Kill()
+        throw 'Standalone simulator test timed out.'
+    }
+    $stdout.Result | Set-Content -LiteralPath "$dir\stdout.log"
+    $stderr.Result | Set-Content -LiteralPath "$dir\stderr.log"
+    Write-Host $stdout.Result
+    if ($process.ExitCode -ne 0 -or $stdout.Result -notmatch 'Simulator teardown complete') {
+        throw "Simulator test failed ($($process.ExitCode)). See $dir."
+    }
+    if ($Validate -and $stderr.Result -notmatch 'Inserted device layer "VK_LAYER_KHRONOS_validation"') {
+        throw 'Khronos validation was not confirmed. Check Vulkan SDK and loader discovery.'
+    }
+    if (($stdout.Result + $stderr.Result) -match 'Validation (Error|Warning)|VUID-') { throw 'Vulkan validation reported a problem.' }
+    $status = Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
+    if ($status.pid -ne $process.Id -or $status.projectionSubmissions -ne 60 -or $status.missingProjectionSubmissions -ne 0) {
+        throw 'Simulator did not confirm 60 uninterrupted stereo projection submissions.'
+    }
+    Write-Host "Verified synthetic Vulkan stereo, format $format. No game pixels were read."
+} finally {
+    $process.Dispose()
+}

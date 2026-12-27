@@ -22,11 +22,18 @@ In non-elevated x64 PowerShell 7, in that directory:
 * Specify the actual game EXE, not a storefront or bootstrapper. Use only on
   your own packages or games that allow diagnostic layers. Do not use on
   protected/anti-cheat titles. If the game relaunches through Steam/Epic, the
-  new process may not inherit this session.
+  new process may not inherit this session. Check for the actual game
+  process's log, not just the bootstrapper's exit. If testing with a launcher
+  already started in a probe environment, fully exit the launcher (including
+  its tray icon) before starting other games or the Unreal Editor. The target
+  check limits observation; it does not prevent layer loading in children.
 * Omit `-Vulkan` to use the game's selected RHI. The switch adds `-vulkan` for
   this run only; it cannot add a missing Vulkan renderer or shader library.
   Use `-ArgumentList @('ProjectName','-windowed')` if needed, e.g. for a
   generic UnrealGame.exe. Don't combine different RHI switches.
+  If the Windows cook actually includes both Vulkan shader models, pass
+  `-ArgumentList @('-sm5')` and `-ArgumentList @('-sm6')` in separate runs.
+  Check the feature level accepted by the engine, not just the launch flag.
 * `-Unreal` requests a new engine log using `-abslog`. Shipping may ignore
   it or omit logging. For a Development package, target Vulkan shaders in
   Windows platform settings, recook, and keep the matching EXE/PDB. Include a
@@ -110,3 +117,30 @@ Expect two instance lifetimes, four logical devices, four labeled images,
 eight matched presentations, replacement generations and normal teardown.
 Also run with Khronos validation above and below the probe, and without the
 probe. A successful application exit alone does not pass the evidence checks.
+
+## Standalone OpenXR Simulator test
+
+With the same test build options and Vulkan SDK loader library, explicitly
+build `uevr-vulkan-simulator`. This is a separate manual test, not linked into
+the probe or UEVR. Use a trusted portable OpenXR Simulator 1.7.1 installation
+and **one** presentation log with an adapter UUID and a successful present.
+From the built probe directory:
+
+```powershell
+.\Test-UEVRVulkanSimulator.ps1 -Exe '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -ProbeLog 'D:\Run\presentation-1234-00000000000000000001.log' -Validate
+```
+
+* Multiple successful chains? Specify `-DeviceId` and `-Generation` from the
+  same log. The adapter selected by OpenXR must match the recorded Vulkan
+  device UUID. Requires Vulkan 1.2, timeline semaphores and
+  `XR_KHR_vulkan_enable2`. No change to the system OpenXR runtime.
+* Tests the exact recorded color format if allowlisted and advertised.
+  `-SrgbControl` explicitly tests RGBA8 sRGB instead; no automatic substitution.
+  `-Validate` requires the Khronos validation layer discoverable by the Vulkan
+  loader. The launcher checks its activation in loader diagnostics.
+* Submits 60 synthetic stereo projections to two eye swapchains, checks the
+  simulator's own submission counters and waits for teardown. Colors come
+  from clears on the simulator device. No game images, headset output,
+  color encoding, cross-device transfer, UE stereo or performance are verified.
+  Test-only fence waits are intentionally serialized. Logs and simulator
+  settings are isolated in a new `%LOCALAPPDATA%\UEVR\VulkanProbes\sim-*` folder.

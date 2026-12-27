@@ -12,7 +12,7 @@ set_target_properties(uevr-vulkan-layer PROPERTIES
     OUTPUT_NAME UEVRVulkanProbe
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>"
     PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>")
-foreach(asset IN ITEMS UEVRVulkanProbe.json Start-UEVRVulkanProbe.ps1 README.md)
+foreach(asset IN ITEMS UEVRVulkanProbe.json Start-UEVRVulkanProbe.ps1 Test-UEVRVulkanSimulator.ps1 README.md)
     configure_file("${asset}" "${CMAKE_CURRENT_BINARY_DIR}/assets/${asset}" COPYONLY)
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>/${asset}"
         INPUT "${CMAKE_CURRENT_BINARY_DIR}/assets/${asset}")
@@ -37,5 +37,10 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
         target_include_directories(uevr-vulkan-smoke PRIVATE "${UEVR_VULKAN_INCLUDE_DIR}")
         target_link_libraries(uevr-vulkan-smoke PRIVATE "${UEVR_VULKAN_LOADER}")
         add_dependencies(uevr-vulkan-smoke uevr-vulkan-layer)
+        add_executable(uevr-vulkan-simulator EXCLUDE_FROM_ALL Simulator.cpp)
+        target_compile_features(uevr-vulkan-simulator PRIVATE cxx_std_20)
+        target_compile_definitions(uevr-vulkan-simulator PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_VULKAN)
+        target_include_directories(uevr-vulkan-simulator PRIVATE "${UEVR_VULKAN_INCLUDE_DIR}")
+        target_link_libraries(uevr-vulkan-simulator PRIVATE "${UEVR_VULKAN_LOADER}" openxr_loader)
     endif()
 endif()
