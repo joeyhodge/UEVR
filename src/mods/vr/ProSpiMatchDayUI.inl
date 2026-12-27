@@ -1,5 +1,6 @@
 // Included by VR.cpp alongside the other ProSpi controls.
 #include "ProSpiParkCardUI.inl"
+#include "ProSpiBroadcastUI.inl"
 namespace uevr::prospi::matchday {
 
 inline unsigned read_number(const utility::Config& cfg, const std::string& key, unsigned fallback) {
@@ -97,7 +98,7 @@ bool exchange_preset(const char* name, bool write, Transfer transfer) noexcept t
     }
     for (unsigned i = 0; i < slots; ++i) {
         const auto key = "VR_ProSpiTVTrim_" + std::to_string(i);
-        if (cfg.get(key) && !decode(read_number(cfg,key,0))) { return false; }
+        if (cfg.get(key) && !decode_row(i,read_number(cfg,key,0))) { return false; }
     }
     transfer(cfg);
     return true;
@@ -123,18 +124,22 @@ inline void edit_tv(State& state, tv::Tunings legacy) {
     park = std::clamp(park,0,int(parks)); view = std::clamp(view,0,int(views)-1);
     const auto id = (park*2 + int(batting))*views + view;
     auto& row = state.trims.rows[id];
-    auto previous = decode(row.load());
+    auto previous = decode_row(id,row.load());
     const auto base = !batting && view == 0 ? legacy.ballpark : !batting && view == 3 ? legacy.overhead : tv::Tuning{};
     auto trim = previous.value_or(Trim{base.dolly_cm,base.fov_percent});
     if (!previous && park != parks) {
-        trim = decode(state.trims.rows[(parks*2+int(batting))*views+view].load()).value_or(trim);
+        const auto inherited=(parks*2+int(batting))*views+view;
+        trim = decode_row(inherited,state.trims.rows[inherited].load()).value_or(trim);
     }
     ImGui::PushID(int(id));
-    bool changed = ImGui::SliderInt("Dolly (cm)", &trim.dolly,tv::dolly_min_cm,tv::dolly_max_cm);
+    bool changed = ImGui::SliderInt("Dolly (cm)", &trim.dolly,tv::dolly_min_cm,row_max(id));
+    if (row_max(id) > tv::dolly_max_cm) {
+        ImGui::TextWrapped("For a closer high pitching view, move Dolly past +1600. The combined travel stops 10 m before the aim point.");
+    }
     changed |= ImGui::SliderInt("Framing FOV (%)", &trim.fov,tv::fov_min_percent,tv::fov_max_percent);
     changed |= ImGui::SliderInt("Lift (cm)", &trim.height,-30,30);
     changed |= ImGui::SliderInt("Side (cm)", &trim.side,-30,30);
-    if (changed && valid(trim)) { row.store(encode(trim)); }
+    if (changed && valid(trim) && trim.dolly <= row_max(id)) { row.store(encode(trim)); }
     if (previous) {
         if (ImGui::Button("Clear this override")) { row.store(0); }
     } else { ImGui::TextDisabled("Inherited until edited"); }
@@ -180,11 +185,15 @@ inline void edit_seats(Stand& stand, bool legacy) {
     if (!stand.active.load() && stand.mode.load()==Mode::manual) {
         if (ImGui::Button("Season Ticket at next verified TV pitch")) { stand.armed.store(Mode::season); }
         if (ImGui::Button("Director at next verified TV pitch")) { stand.armed.store(Mode::director); }
-        if (stand.armed.load()!=Mode::manual) { ImGui::TextDisabled("Waiting for live pitching and a saved favorite"); }
+        if (ImGui::Button("Auto-seat with this park's program at next TV pitch")) { stand.armed.store(Mode::smart); }
+        if (stand.armed.load()!=Mode::manual) { ImGui::TextDisabled("Armed for the next verified TV pitch"); }
     }
     ImGui::TextWrapped("Season Ticket holds your favorite throughout a CPU exhibition. Director uses it only during verified live TV pitching. All other views stay with the game and Mode 3. Return to game camera cancels either.");
+    edit_recent(stand,park);
     if (park < tv::park_count(legacy)) {
         ImGui::Text("Last verified park: %u",park);
+        edit_director(stand,park,legacy);
+        edit_field_seats(stand,park,legacy);
         if (ImGui::Combo("Seat",&selected,seats::names,int(seats::count))) { confirm = false; }
         selected = std::clamp(selected,0,int(seats::count)-1);
         bool custom{};
@@ -222,6 +231,7 @@ inline void edit_seats(Stand& stand, bool legacy) {
                 if (ImGui::Button("Apply adjustment")) { request(Command::adjust); }
                 ImGui::SameLine();
                 if (ImGui::Button("Reset adjustment")) { trim = {}; request(Command::adjust); }
+                if (ImGui::Button("Use current pin as adjustment origin")) { request(Command::rebase); trim={}; }
                 ImGui::TreePop();
             }
         }
@@ -258,6 +268,11 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults, bool pr
         for (bool legacy : {false,true}) {
             auto& lib=md.stand.library(legacy);
             lib={};
+            for (unsigned p=0;p<day::tv::park_count(legacy);++p) {
+                auto& settings=md.stand.setup(legacy,p);
+                if (defaults) { settings={}; }
+                else { settings.load(cfg,day::broadcast::key(legacy,p)); }
+            }
             if (defaults) { continue; }
             lib.book.load(cfg,legacy ? "VR_ProSpi2025SeatV1_" : day::seats::Book::prefix);
             for (unsigned p=0;p<day::parks;++p) {
@@ -279,11 +294,16 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults, bool pr
     md.strength.store(defaults ? 65 : int((std::min)(100u,day::read_number(cfg,"VR_ProSpiMatchDayGain",65))));
     for (unsigned i = 0; i < day::slots; ++i) {
         const auto value = defaults ? 0u : day::read_number(cfg,"VR_ProSpiTVTrim_" + std::to_string(i),0);
-        md.trims.rows[i].store(day::decode(value) ? value : 0);
+        md.trims.rows[i].store(day::decode_row(i,value) ? value : 0);
     }
     md.extended.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayTV").value_or(false));
-    if (defaults) {
+    if (!preset && (md.stand.recording.load() || md.stand.mode.load()==day::Mode::smart ||
+        md.stand.armed.load()==day::Mode::smart)) {
+        md.stand.command.store(day::Command::reset);
+    } else if (defaults) {
         md.stand.command.store(day::Command::release);
+    }
+    if (defaults) {
         md.recorder.enable(false);
     }
 }
@@ -295,6 +315,9 @@ void VR::save_prospi_matchday(utility::Config& cfg, bool preset) {
         for (bool legacy : {false,true}) {
             auto& lib=md.stand.library(legacy);
             lib.book.save(cfg,legacy ? "VR_ProSpi2025SeatV1_" : day::seats::Book::prefix);
+            for (unsigned p=0;p<day::tv::park_count(legacy);++p) {
+                md.stand.setup(legacy,p).save(cfg,day::broadcast::key(legacy,p));
+            }
             for (unsigned p=0;p<day::parks;++p) {
                 if (lib.favorites[p]) {
                     cfg.set<unsigned>((legacy?"VR_ProSpi2025Favorite_":"VR_ProSpiFavorite_")+std::to_string(p),lib.favorites[p]);

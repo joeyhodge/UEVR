@@ -13638,7 +13638,8 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             now < snapshot->time_ns || now - snapshot->time_ns > 250'000'000) { return result; }
         auto& md = m_matchday;
         auto& stand = md.stand;
-        if (stand.saved.load(std::memory_order_relaxed) || stand.armed.load(std::memory_order_relaxed)!=uevr::prospi::matchday::Mode::manual ||
+        if (stand.saved.load(std::memory_order_relaxed) || stand.recording.load(std::memory_order_relaxed) ||
+            stand.armed.load(std::memory_order_relaxed)!=uevr::prospi::matchday::Mode::manual ||
             stand.command.load(std::memory_order_acquire) != uevr::prospi::matchday::Command::none) {
             if (snapshot->automatic && !m_disable_vr && !is_decoupled_pitch_enabled() &&
                 !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
@@ -13646,12 +13647,21 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 result.status != uevr::prospi::cut_guard::Status::unavailable &&
                 result.status != uevr::prospi::cut_guard::Status::identity_changed &&
                 result.status != uevr::prospi::cut_guard::Status::stale) {
+                using Phase = uevr::prospi::matchday::broadcast::Phase;
+                const auto play=ProSpiPlayCameraMode(m_prospi_auto_camera_sequencer_play_mode.load(std::memory_order_relaxed));
+                const auto phase=m_prospi_cutscene_segment_active || snapshot->presentation ||
+                    play==ProSpiPlayCameraMode::ReplayCutscene || play==ProSpiPlayCameraMode::TelephotoBaseline ||
+                    play==ProSpiPlayCameraMode::AerialEstablishing ? Phase::show :
+                    play==ProSpiPlayCameraMode::BallFollow ? Phase::action : Phase::unknown;
                 if (stand.sample(snapshot->observation_world,snapshot->observation_pcm,snapshot->epoch,frame,now,
                     primary_eye,{input.location,input.rotation,{result.forward,result.right,result.up},input.valid},
                     result.status == uevr::prospi::cut_guard::Status::discontinuity,
                     [this]() noexcept {
                         return uevr::prospi::trace::CameraProbe::spectator_park(m_prospi_subject_layout);
-                    },live_pitch_park,m_prospi_subject_edition.load()==int(uevr::prospi::subject::Edition::prospi2025)).valid) {
+                    },live_pitch_park,m_prospi_subject_edition.load()==int(uevr::prospi::subject::Edition::prospi2025),
+                    &snapshot->identity,phase,[&](unsigned park) noexcept {
+                        return m_prospi_native_focus_probe.replay_at_cut(m_prospi_subject_layout,snapshot->observation_world,park);
+                    }).valid) {
                     result.seat = &stand.pair;
                     result.forward = stand.pair.offsets[0];
                     result.right = stand.pair.offsets[1];
@@ -14031,14 +14041,14 @@ void VR::flush_prospi_subject_observation() {
 void VR::publish_prospi_tv_pitching_tuning() {
     using namespace uevr::prospi::tv_pitching;
     static_assert(std::atomic<Tuning>::is_always_lock_free);
-    const auto publish = [](ModSliderInt32& dolly, ModSliderInt32& fov, std::atomic<Tuning>& target) {
-        const auto tuning = clamp_tuning({dolly.value(), fov.value()});
+    const auto publish = [](ModSliderInt32& dolly, ModSliderInt32& fov, std::atomic<Tuning>& target, bool overhead = false) {
+        const auto tuning = clamp_tuning({dolly.value(), fov.value()}, overhead);
         dolly.value() = tuning.dolly_cm;
         fov.value() = tuning.fov_percent;
         if (target.load(std::memory_order_relaxed) != tuning) { target.store(tuning, std::memory_order_relaxed); }
     };
     publish(*m_prospi_tv_ballpark_dolly, *m_prospi_tv_ballpark_fov, m_prospi_tv_ballpark_tuning);
-    publish(*m_prospi_tv_overhead_dolly, *m_prospi_tv_overhead_fov, m_prospi_tv_overhead_tuning);
+    publish(*m_prospi_tv_overhead_dolly, *m_prospi_tv_overhead_fov, m_prospi_tv_overhead_tuning, true);
 }
 
 #include "vr/ProSpiMatchDayUI.inl"

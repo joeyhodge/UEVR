@@ -2,6 +2,7 @@
 
 #include "ProSpiTvPitching.hpp"
 #include "ProSpiSpectatorSeats.hpp"
+#include "ProSpiBroadcast.hpp"
 #include "EBaseballSlowShots.hpp"
 #include "ProSpiScorecard.hpp"
 #include "ProSpiCameraComfort.hpp"
@@ -42,7 +43,7 @@ struct Trim {
     bool operator==(const Trim&) const = default;
 };
 inline constexpr bool valid(Trim t) noexcept {
-    return t.dolly >= tv::dolly_min_cm && t.dolly <= tv::dolly_max_cm &&
+    return t.dolly >= tv::dolly_min_cm && t.dolly <= tv::overhead_max_cm &&
         t.fov >= tv::fov_min_percent && t.fov <= tv::fov_max_percent &&
         t.height >= -30 && t.height <= 30 && t.side >= -30 && t.side <= 30;
 }
@@ -58,6 +59,15 @@ inline constexpr std::optional<Trim> decode(uint64_t value) noexcept {
     return t;
 }
 
+static_assert(tv::overhead_max_cm - tv::dolly_min_cm < 4096);
+inline constexpr int row_max(unsigned row) noexcept {
+    return row % (2*views) == slot(0,tv::Preset::overhead,false) ? tv::overhead_max_cm : tv::dolly_max_cm;
+}
+inline constexpr std::optional<Trim> decode_row(unsigned row, uint64_t value) noexcept {
+    const auto t = decode(value);
+    return t && row < slots && t->dolly <= row_max(row) ? t : std::nullopt;
+}
+
 struct Table {
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
     std::array<std::atomic<uint64_t>, slots> rows{};
@@ -65,9 +75,10 @@ struct Table {
         if (e.status != tv::Status::unchanged || e.view < tv::Preset::ballpark || e.view > tv::Preset::side) { return {}; }
         if (e.stadium < parks) {
             const auto value = rows[slot(e.stadium,e.view,e.batting)].load(std::memory_order_relaxed);
-            if (value) { return decode(value); }
+            if (value) { return decode_row(slot(e.stadium,e.view,e.batting),value); }
         }
-        return decode(rows[slot(parks,e.view,e.batting)].load(std::memory_order_relaxed));
+        const auto row = slot(parks,e.view,e.batting);
+        return decode_row(row,rows[row].load(std::memory_order_relaxed));
     }
 };
 
@@ -77,7 +88,9 @@ struct Placement {
 };
 inline Placement place(const tv::Evidence& e, const trace::NativeSource& n,
     float dolly, float lift, const tv::Tunings& legacy, std::optional<Trim> trim) noexcept {
-    if (!trim || !valid(*trim)) { return {tv::adjust(e,n,dolly,lift,legacy)}; }
+    if (!trim || !valid(*trim) || trim->dolly > row_max(slot(0,e.view,e.batting))) {
+        return {tv::adjust(e,n,dolly,lift,legacy)};
+    }
     auto change = tv::adjust(e,n,dolly,lift,legacy,tv::Tuning{trim->dolly,trim->fov});
     if (e.view < tv::Preset::ballpark || e.view > tv::Preset::side ||
         e.status != tv::Status::unchanged || e.frame != n.frame || !trace::valid_source(n) ||
@@ -90,7 +103,8 @@ inline Placement place(const tv::Evidence& e, const trace::NativeSource& n,
     const auto height = n.pose.location[2] + std::sin(pitch) * distance + std::cos(pitch) * (lift + trim->height);
     if (!std::isfinite(height) || std::abs(n.pose.rotation[2]) > .01f ||
         height < 125 || distance < 5900 || distance > tv::ballpark_max_dolly ||
-        n.focus_distance - distance < 1400 || lift < 0 || lift > 80) {
+        n.focus_distance - distance < (trim->dolly > tv::dolly_max_cm ? tv::overhead_standoff : 1400.f) ||
+        lift < 0 || lift > 80) {
         return {change.applied() ? change : tv::Adjustment{0,tv::Status::clearance_needed}};
     }
     if (change.status == tv::Status::unchanged) { change.status = tv::Status::applied; }
@@ -324,8 +338,9 @@ private:
 };
 
 enum class Command : uint8_t { none, pin, release, recall, detect, visit, adjust, store, clear,
-    ticket, direct, favorite, next, previous };
-enum class Mode : uint8_t { manual, season, director };
+    ticket, direct, favorite, next, previous, program, resume, step,
+    remember, forget, recent, discard, look, save_board, local, store_local, clear_local, rebase, reset };
+enum class Mode : uint8_t { manual, season, director, smart };
 enum class Feedback : uint8_t { idle, retry, unavailable, changed, empty, invalid, stored, cleared, applied };
 struct Stand : seats::Library {
     // UI posts a command; only the camera publisher consumes it, once per pair.
@@ -334,10 +349,20 @@ struct Stand : seats::Library {
     std::atomic<unsigned> park{seats::unknown};
     std::mutex edit;
     seats::Library spirits;
+    std::array<std::array<broadcast::Park,seats::parks>,2> settings{};
+    broadcast::Park& setup(bool legacy, unsigned id) noexcept { return settings[legacy][id]; }
+    broadcast::Show show{};
+    broadcast::Cuts cuts{};
+    broadcast::Recent history{}; // edit protects both history and settings.
+    std::atomic<bool> recording{}, continuous{};
+    std::atomic<unsigned> playing{seats::unknown};
+    unsigned history_park{seats::unknown};
+    bool edition{};
     std::atomic<Mode> mode{};
     std::atomic<Mode> armed{};
     bool needs_pitch() const noexcept {
-        return mode.load(std::memory_order_relaxed)==Mode::director ||
+        const auto intent=mode.load(std::memory_order_relaxed);
+        return intent==Mode::director || (intent==Mode::smart && !continuous.load(std::memory_order_relaxed)) ||
             armed.load(std::memory_order_relaxed)!=Mode::manual;
     }
     std::atomic<unsigned> selected{seats::unknown};
@@ -349,7 +374,7 @@ struct Stand : seats::Library {
     void post(Command action, uint64_t now, unsigned expected = seats::unknown, unsigned index = 0,
         seats::Trim trim = {}) {
         std::scoped_lock guard{edit};
-        if (command.load() == Command::release && action != Command::release) { return; }
+        if (command.load()==Command::reset || (command.load()==Command::release && action!=Command::release)) { return; }
         pending = {now,expected,index,trim};
         feedback.store(Feedback::idle);
         command.store(action,std::memory_order_release);
@@ -357,7 +382,7 @@ struct Stand : seats::Library {
     std::atomic<bool> active{}, saved{};
     uintptr_t world{}, manager{};
     uint64_t last{}, epoch{}, frame{};
-    Seat seat{}, pair{}, anchor{};
+    Seat seat{}, pair{}, anchor{}, before_aim{};
     unsigned seat_park{seats::unknown};
     void reset() noexcept {
         world = manager = last = epoch = frame = 0; seat = pair = anchor = {};
@@ -366,12 +391,35 @@ struct Stand : seats::Library {
         saved.store(false); active.store(false); command.store(Command::none);
         selected.store(seats::unknown); mode.store(Mode::manual);
         armed.store(Mode::manual);
+        stop_history();
+        before_aim={}; playing.store(seats::unknown);
+    }
+    void stop_history() noexcept {
+        recording.store(false); history_park=seats::unknown;
+        cuts.stable=0;
+        if (mode.load()!=Mode::smart) { cuts={}; }
+    }
+    void tune_in() noexcept {
+        seat=anchor=show.poses[show.step]; before_aim={};
+        selected.store(show.plan.order[show.step]-1);
+        playing.store(show.plan.rotation==broadcast::Rotation::off ? seats::unknown : show.step);
+    }
+    void start(unsigned current, bool legacy) noexcept {
+        broadcast::Show candidate{};
+        if (!candidate.prepare(setup(legacy,current),library(legacy),current,legacy)) {
+            feedback.store(Feedback::empty); return;
+        }
+        show=candidate;
+        tune_in(); seat_park=current;
+        continuous.store(show.continuous());
+        saved.store(true); mode.store(Mode::smart);
+        feedback.store(Feedback::applied);
     }
 
     bool visit(unsigned current, unsigned index, Mode intent, bool legacy) noexcept {
         const auto v=library(legacy).lookup(current,index,legacy);
         if (!v.valid) { feedback.store(Feedback::empty); return false; }
-        seat=anchor=v; seat_park=current; selected.store(index);
+        seat=anchor=v; before_aim={}; seat_park=current; selected.store(index);
         saved.store(true); mode.store(intent); active.store(intent!=Mode::director);
         feedback.store(Feedback::applied);
         return true;
@@ -384,8 +432,12 @@ struct Stand : seats::Library {
         if (!lock) { return; }
         const auto action = command.exchange(Command::none);
         if (action == Command::none) { return; }
-        armed.store(Mode::manual);
+        if (action == Command::reset) { reset(); history.rows={}; return; }
         if (action == Command::release) { unpin(); feedback.store(Feedback::idle); return; }
+        if (action == Command::forget) { stop_history(); history.rows={}; return; }
+        if (action!=Command::remember && action!=Command::discard && action!=Command::detect) {
+            armed.store(Mode::manual);
+        }
         if (camera_cut || !pending.time || now < pending.time || now - pending.time > 500'000'000) {
             feedback.store(Feedback::retry); return;
         }
@@ -393,13 +445,15 @@ struct Stand : seats::Library {
         const auto id = identify();
         const auto current = id < tv::park_count(legacy) ? id : seats::unknown;
         park.store(current);
+        if (recording.load() && current!=history_park) { stop_history(); }
         if (seat_park < seats::parks && current != seat_park) {
             seat = anchor = {}; seat_park = seats::unknown;
             saved.store(false); unpin(); selected.store(seats::unknown);
+            if (action!=Command::detect) { feedback.store(Feedback::changed); return; }
         }
         if (action == Command::pin) {
             mode.store(Mode::manual); selected.store(seats::unknown);
-            seat = input; anchor = seats::neutral(input); seat_park = current;
+            seat = input; anchor = seats::neutral(input); before_aim={}; seat_park = current;
             saved.store(true); active.store(true); return;
         }
         if (action == Command::recall) {
@@ -409,7 +463,14 @@ struct Stand : seats::Library {
         }
         if (current >= seats::parks) { feedback.store(Feedback::unavailable); return; }
         if (action == Command::detect) { return; }
+        if (action==Command::remember) {
+            history.rows={}; history_park=current; recording.store(true);
+            cuts.stable=0; return;
+        }
         if (action==Command::next || action==Command::previous) {
+            if (mode.load()==Mode::smart && show.advance(action==Command::next)) {
+                tune_in(); feedback.store(Feedback::applied); return;
+            }
             visit(current,lib.cycle(current,selected.load(),action==Command::next,legacy),Mode::manual,legacy);
             return;
         }
@@ -419,9 +480,58 @@ struct Stand : seats::Library {
                 action==Command::ticket ? Mode::season : Mode::manual,legacy);
             return;
         }
-        if (current != pending.park || pending.index >= seats::count) {
+        if (current != pending.park) {
             feedback.store(Feedback::changed); return;
         }
+        auto& cfg=setup(legacy,current);
+        if (action==Command::program) { start(current,legacy); return; }
+        if (action==Command::resume || action==Command::step) {
+            if (mode.load()!=Mode::smart) { feedback.store(Feedback::unavailable); return; }
+            if (action==Command::resume) { show.started=false; show.latched=false; return; }
+            if (pending.index>=broadcast::steps || !show.poses[pending.index].valid) {
+                feedback.store(Feedback::empty); return;
+            }
+            show.step=pending.index; show.pending_next=false; tune_in(); return;
+        }
+        if (action==Command::recent || action==Command::discard) {
+            auto* row=history.find(pending.index);
+            if (!recording.load() || current!=history_park || !row || !seats::valid(row->pose)) {
+                feedback.store(Feedback::unavailable); return;
+            }
+            if (action==Command::discard) { *row={}; return; }
+            seat=anchor=row->pose; before_aim={}; seat_park=current;
+            selected.store(seats::unknown); mode.store(Mode::manual);
+            saved.store(true); active.store(true); return;
+        }
+        if (action==Command::local || action==Command::clear_local || action==Command::store_local) {
+            if (pending.index>=broadcast::extras) { feedback.store(Feedback::invalid); return; }
+            auto& row=cfg.local[pending.index];
+            if (action==Command::clear_local) { row={}; feedback.store(Feedback::cleared); return; }
+            if (action==Command::local) {
+                if (!seats::valid(row)) { feedback.store(Feedback::empty); return; }
+                seat=anchor=row; before_aim={}; seat_park=current;
+                selected.store(seats::count+pending.index); mode.store(Mode::manual);
+                saved.store(true); active.store(true); return;
+            }
+        }
+        if (action==Command::look || action==Command::save_board || action==Command::store_local || action==Command::rebase) {
+            const auto neutral=seats::neutral(seat);
+            if (!active.load() || current!=seat_park || !neutral.valid) {
+                feedback.store(Feedback::unavailable); return;
+            }
+            if (action==Command::save_board) { cfg.board=neutral; feedback.store(Feedback::stored); return; }
+            if (action==Command::store_local) {
+                cfg.local[pending.index]=neutral; feedback.store(Feedback::stored); return;
+            }
+            if (action==Command::rebase) {
+                seat=anchor=neutral; before_aim={}; feedback.store(Feedback::applied); return;
+            }
+            const auto original=before_aim.valid ? before_aim : neutral;
+            const auto v=broadcast::aim(original,broadcast::Aim(pending.index),cfg.board);
+            if (!v.valid) { feedback.store(Feedback::invalid); return; }
+            before_aim=original; seat=v; feedback.store(Feedback::applied); return;
+        }
+        if (pending.index >= seats::count) { feedback.store(Feedback::invalid); return; }
         auto& row = lib.book.rows[current][pending.index];
         if (action == Command::clear) {
             row = {};
@@ -437,7 +547,7 @@ struct Stand : seats::Library {
         if (action == Command::adjust) {
             const auto v = seats::adjust(anchor,pending.trim);
             if (!v.valid) { feedback.store(Feedback::invalid); return; }
-            seat = v; feedback.store(Feedback::applied);
+            seat = v; before_aim={}; feedback.store(Feedback::applied);
         } else if (action == Command::store) {
             const auto v = seats::neutral(seat);
             if (!v.valid) { feedback.store(Feedback::invalid); return; }
@@ -446,10 +556,13 @@ struct Stand : seats::Library {
     }
 
     struct NoPark { unsigned operator()() const noexcept { return seats::unknown; } };
-    template<class Identify = NoPark>
+    struct NoReplay { tv::Replay operator()(unsigned) const noexcept { return tv::Replay::unknown; } };
+    template<class Identify = NoPark, class Observe = NoReplay>
     Seat sample(uintptr_t w, uintptr_t pcm, uint64_t e, uint64_t f, uint64_t now,
         bool first, Seat input, bool camera_cut = false, Identify identify = {},
-        unsigned live_pitch_park = seats::unknown, bool legacy = false) noexcept {
+        unsigned live_pitch_park = seats::unknown, bool legacy = false,
+        const shot::Identity* identity=nullptr, broadcast::Phase phase=broadcast::Phase::unknown,
+        Observe observe={}) noexcept {
         if (!w || !pcm || !now || !e || !input.valid || !trace::finite(input.pos) ||
             !trace::finite(input.rotation) || !trace::finite(input.offsets)) {
             if (first) { reset(); }
@@ -457,11 +570,13 @@ struct Stand : seats::Library {
         }
         // A park lookup alone does not subscribe to frame updates. Only a
         // retained pose requires uninterrupted samples between button presses.
-        if (world && (world != w || manager != pcm || now < last || (seat.valid && now-last > 250'000'000))) {
+        if (world && (world != w || manager != pcm || legacy!=edition || now < last ||
+            ((seat.valid || recording.load()) && now-last > 250'000'000))) {
             reset(); return {};
         }
         if (e == epoch && f == frame) { return pair; }
         if (!first) { return {}; }
+        edition=legacy;
         if (command.load(std::memory_order_acquire) != Command::none) {
             consume(now,input,camera_cut,identify,legacy);
         } else if (!camera_cut && live_pitch_park<tv::park_count(legacy) && armed.load()!=Mode::manual) {
@@ -470,20 +585,40 @@ struct Stand : seats::Library {
                 const auto request=armed.exchange(Mode::manual);
                 if (request!=Mode::manual) {
                     park.store(live_pitch_park);
-                    visit(live_pitch_park,library(legacy).favorite(live_pitch_park),request,legacy);
+                    if (request==Mode::smart) { start(live_pitch_park,legacy); }
+                    else { visit(live_pitch_park,library(legacy).favorite(live_pitch_park),request,legacy); }
                 }
             }
         }
-        // Only a live, replay-excluded TV proof for this pair may take
-        // over. Never hold the seat across a missing proof or infer a
-        // match phase from a wide lens, preset or player location.
         const auto intent=mode.load(std::memory_order_relaxed);
-        if (intent!=Mode::manual && live_pitch_park<parks && live_pitch_park!=seat_park) {
+        if (live_pitch_park<parks && ((intent!=Mode::manual && live_pitch_park!=seat_park) ||
+            (recording.load() && live_pitch_park!=history_park))) {
             reset(); return {};
         }
+        const bool pitch=!camera_cut && live_pitch_park<tv::park_count(legacy) && live_pitch_park==seat_park;
         if (intent==Mode::director) {
-            const bool wanted=!camera_cut && live_pitch_park<tv::park_count(legacy) && live_pitch_park==seat_park;
-            if (active.load()!=wanted) { active.store(wanted); }
+            if (active.load()!=pitch) { active.store(pitch); }
+        }
+        if ((intent==Mode::smart && !show.continuous()) || recording.load(std::memory_order_relaxed)) {
+            const auto reason=identity ? shot::compare(cuts.previous,*identity) : shot::Change::unavailable;
+            if (reason==shot::Change::owner) { reset(); return {}; }
+            const bool edge=cuts.change(input,camera_cut,identity,reason);
+            if (edge && cuts.stable>=3 && recording.load()) {
+                std::unique_lock lock{edit,std::try_to_lock};
+                if (lock) { history.add(seats::neutral(cuts.last)); }
+            }
+            if (edge || camera_cut) { cuts.stable=0; }
+            if (!camera_cut && cuts.stable<3) { ++cuts.stable; }
+            cuts.last=input;
+            if (intent==Mode::smart) {
+                if (show.pitch_edge(pitch,now)) { tune_in(); }
+                const auto current=pitch ? broadcast::Phase::pitch :
+                    (camera_cut || phase==broadcast::Phase::pitch) ? broadcast::Phase::unknown : phase;
+                const bool wanted=show.choose(current,edge,[&] { return observe(seat_park); });
+                if (active.load()!=wanted) { active.store(wanted); }
+            }
+        } else if (intent==Mode::smart && !active.load()) {
+            active.store(true);
         }
         world = w; manager = pcm; epoch = e; frame = f; last = now;
         pair = active.load() ? seat : Seat{};

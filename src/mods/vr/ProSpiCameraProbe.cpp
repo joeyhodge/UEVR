@@ -82,6 +82,21 @@ bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
     return m_tv_supported;
 }
 
+tv_pitching::Replay CameraProbe::replay_at_cut(const native::Layout& layout, uintptr_t world, unsigned park) const noexcept {
+    if (!m_tv_supported || layout.base!=m_native_layout.base || layout.image_size!=m_native_layout.image_size ||
+        tv_pitching::match_layout(layout)!=tv_pitching::match_layout(m_native_layout)) { return tv_pitching::Replay::unknown; }
+    try {
+        const auto header=sdk::UObjectBase::published_header_layout();
+        if (!sdk::UObjectBase::has_validated_header_layout() || !header || header->uclass!=0x10 || header->outer!=0x20) {
+            return tv_pitching::Replay::unknown;
+        }
+        return tv_pitching::at_cut(read_memory,layout,world,park,[](uintptr_t object) {
+            const auto observed=sdk::observe_uobject(reinterpret_cast<sdk::UObjectBase*>(object));
+            return observed && !sdk::object_liveness::rejected(sdk::object_liveness::current_policy(),observed->flags);
+        });
+    } catch (...) { return tv_pitching::Replay::unknown; }
+}
+
 tv_pitching::Evidence CameraProbe::capture_tv_pitching(const native::Layout& layout, const NativeSource& source,
     uintptr_t world, bool expanded) const noexcept {
     if (!m_tv_supported || layout.base != m_native_layout.base || layout.image_size != m_native_layout.image_size) {

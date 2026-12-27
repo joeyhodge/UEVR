@@ -27,6 +27,11 @@ Manual overrides, emulation, split-screen and 2D are not test targets.
   scenery. Several stadiums use the same authored pose. All five verified
   mounts have independent rows for pitching and direct-owner TV batting.
   Existing By Ballpark and Overhead pitching values remain the fallback.
+  For a closer **Overhead pitching** shot, edit the detected row and move
+  Dolly past +1600 cm. This opens up to +2100 cm, stopping at least 10 m
+  before the game's aim point. The old combined FOV/dolly travel limits
+  still apply at +1600 and below. TV batting and the other four cameras
+  have no extra range. This does not change headset projection.
   Unknown wrapper states, behind-plate views, unverified batting cameras,
   camera cuts, non-standby phases and replays are not eligible. Lift and side
   are limited to 30 cm either way. The floor guard is not collision detection.
@@ -146,6 +151,65 @@ Neither mode starts automatically from a saved profile.
    TV adjustments. The regular match requires the selected primary camera
    and the local fielding side; direct cameras require pitching role 7.
    Both require a matching current packet and a live, non-replay match.
+
+### Smart Broadcast Director and Stadium Fan
+
+Use **Spectator seat > Detect stadium** during a CPU exhibition. Pick a
+starting style under **Smart Broadcast Director / Stadium Fan**:
+
+| Style | Pitching seat | Other views by default |
+|---|---|---|
+| Traditional TV | Behind pitcher | Game / Mode 3 |
+| Immersive | Field level behind home | Game / Mode 3 |
+| Premium | Park favorite | Stay for live action, release for shows and replays |
+| Cinematic | Premium behind home | Game introductions, walk-ups, replays and interviews |
+| Stadium Fan | Park favorite | Remain seated, including unclassified cuts |
+
+Use a TV pitching view in the **game** for pitch detection. These styles
+use the park's own slots, including any customizations. Pick which kinds
+of shot to keep, and when to return. Use **Start / restart this program**
+to apply. When all three hold options are checked, seating is continuous.
+Otherwise only a verified TV pitch starts the program. Action/presentation
+classification uses Mode 3 hints, not exact game event IDs. On an eligible
+handoff the game checks must confirm match, park and replay status. An
+uncertain handoff gives control to the game. **Resume at next pitch** is
+available while the game has control. **Return to game camera** cancels.
+
+To use the detected park's program automatically, arm **Auto-seat** before
+the next verified TV pitch. An unconfigured park uses Traditional TV. Arming
+does not persist. Profiles store separate programs for each edition and
+park; importing a park card or Match Day preset does not import a program.
+
+**Custom seat rotation** replaces the starting seat with a nine-slot list.
+You can repeat seats or skip slots. Save any custom or dugout seats first.
+Starting requires every assigned seat to resolve. Use the numbered buttons
+for manual inning changes or the existing Next/Previous seat controller
+shortcuts to move through the list. Changes to a running list require a
+restart. Automatic rotation waits for at least 1.25 seconds away from
+verified pitching followed by three consecutive pitching samples. This
+is a pitching sequence, **not** identification of an inning or batter.
+
+### Recent cuts, dugouts and aiming
+
+- **Pin previous camera > Remember last 8 cuts** retains bounded, neutral
+  camera poses in memory, not screenshots or headset poses. It uses existing
+  camera identity changes, discontinuities and large changes of pose. It
+  skips short or invalid views. Pin or discard a previous entry on a steady
+  shot. To make a pin permanent, store it in a seat slot and save the
+  profile. Recording is independent of the incident recorder. **Stop and
+  forget views** does not release the active seat.
+- **Dugout experience** provides four calibration slots per side: inside,
+  manager, top step and on deck. Pin a known cut or start from that side's
+  existing baseline seat. Apply small adjustments; **Use current pin as
+  adjustment origin** allows another step. Inspect sightlines, players and
+  the roof before storing. No unverified interior coordinates are supplied.
+  These slots are separate from the nine starting positions and four custom
+  seats, and are not exported in park cards.
+- **Look toward** turns a pinned base camera toward home or the mound.
+  Save a scoreboard heading from an adjusted base view to reuse its
+  direction in that park. This is not an automatically detected scoreboard
+  position. Restore heading returns to the pre-aim pose. Neither head
+  tracking nor the game's audio listener is overridden.
 
 **Controller shortcuts** are unassigned by default. On physical XInput
 controller 1 hold the configured modifier, then tap an assigned button.

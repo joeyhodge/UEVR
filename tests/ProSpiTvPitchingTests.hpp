@@ -67,6 +67,13 @@ void run(Require require) {
     write(subsystem + 0x65, uint8_t{0});
     bool registered = true;
     const auto live = [&](uintptr_t object) { return object == instance || (object == subsystem && registered); };
+    const auto cut_live = [&](uintptr_t object) { return object == world || live(object); };
+    require(at_cut(read,layout,world,0,cut_live)==Replay::live &&
+        at_cut(read,layout,world,1,cut_live)==Replay::unknown &&
+        at_cut(read,layout,world,0,live)==Replay::unknown,"director cut accepted wrong park or retired world");
+    write(subsystem + 0x65,uint8_t{1});
+    require(at_cut(read,layout,world,0,cut_live)==Replay::replay,"director missed a replay on a non-TV handoff");
+    write(subsystem + 0x65,uint8_t{0});
 
     const auto source = [&](const Rig& r) {
         constexpr float rad = 0.017453292519943295f;
@@ -142,6 +149,8 @@ void run(Require require) {
         return true;
     };
     require(observe(torn, layout, sample, world, live).status == Status::different_view, "replay handoff was not rechecked");
+    first_replay_read=true;
+    require(at_cut(torn,layout,world,0,cut_live)==Replay::unknown,"torn director replay status accepted");
     write(match + 0x8694, 1u);
     require(get().status == Status::not_ready, "shared TV Batting preset leaked into pitching");
     write(match + 0x8694, 7u);
@@ -372,6 +381,26 @@ void run(Require require) {
         "narrower FOV did not reproduce the scale at the authored focus");
     tuning.overhead.fov_percent = 115;
     require(adjust(get(), sample, overhead_baseline, 0, tuning).dolly_delta < 0, "wider FOV moved forward");
+    tuning.overhead={1208,78};
+    const auto previous=adjust(get(),sample,7181.49f,0,tuning);
+    require(std::abs(previous.dolly_delta-1600)<.01f,"saved overhead shot moved without opting in");
+    float last=previous.dolly_delta;
+    for (int cm=dolly_max_cm+1;cm<=overhead_max_cm;++cm) {
+        tuning.overhead={cm,78};
+        const auto forward=adjust(get(),sample,7181.49f,0,tuning);
+        require(forward.applied() && forward.dolly_delta>=last && forward.dolly_delta<=last+1.01f &&
+            sample.focus_distance-7181.49f-forward.dolly_delta>=overhead_standoff-.01f,
+            "overhead closer range jumped or exceeded standoff");
+        last=forward.dolly_delta;
+    }
+    require(last>1990,"overhead still hits old shared cap");
+    auto not_pitch=get();
+    not_pitch.batting=true;
+    require(adjust(not_pitch,sample,7181.49f,0,tuning,tuning.overhead).dolly_delta<=dolly_max_cm,
+        "closer range leaked into TV batting");
+    write(subsystem+0x65,uint8_t{1});
+    require(!adjust(get(),sample,7181.49f,0,tuning).applied(),"closer range moved replay");
+    write(subsystem+0x65,uint8_t{0});
     tuning.overhead = {INT32_MAX, INT32_MIN};
     const auto limited = adjust(get(), sample, overhead_baseline, 0, tuning);
     require(limited.applied() && limited.status == Status::limited &&

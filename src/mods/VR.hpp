@@ -1873,7 +1873,7 @@ private:
     const ModSliderInt32::Ptr m_prospi_tv_ballpark_fov{ ModSliderInt32::create(generate_name("ProSpiTVBallparkFOVPercent"),
         uevr::prospi::tv_pitching::fov_min_percent, uevr::prospi::tv_pitching::fov_max_percent, uevr::prospi::tv_pitching::ballpark_default.fov_percent) };
     const ModSliderInt32::Ptr m_prospi_tv_overhead_dolly{ ModSliderInt32::create(generate_name("ProSpiTVOverheadDollyCm"),
-        uevr::prospi::tv_pitching::dolly_min_cm, uevr::prospi::tv_pitching::dolly_max_cm, uevr::prospi::tv_pitching::overhead_default.dolly_cm) };
+        uevr::prospi::tv_pitching::dolly_min_cm, uevr::prospi::tv_pitching::overhead_max_cm, uevr::prospi::tv_pitching::overhead_default.dolly_cm) };
     const ModSliderInt32::Ptr m_prospi_tv_overhead_fov{ ModSliderInt32::create(generate_name("ProSpiTVOverheadFOVPercent"),
         uevr::prospi::tv_pitching::fov_min_percent, uevr::prospi::tv_pitching::fov_max_percent, uevr::prospi::tv_pitching::overhead_default.fov_percent) };
     const ModCombo::Ptr m_prospi_subject_framing_ebaseball{ ModCombo::create(

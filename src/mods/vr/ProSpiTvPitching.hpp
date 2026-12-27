@@ -261,6 +261,25 @@ Replay replay_status(trace::native::Snapshot<Read, Capacity>& s, Read& read, con
     return replay ? Replay::replay : Replay::live;
 }
 
+// Only used on a director handoff. A live replay subsystem alone does not
+// prove the saved seat belongs to the active match, park or world.
+template<class Read, class Live>
+Replay at_cut(Read read, const trace::native::Layout& layout, uintptr_t world, unsigned park, Live live) {
+    const auto* fields=match_layout(layout);
+    if (!fields || park>=park_count(fields==&spirits25)) { return Replay::unknown; }
+    trace::native::Snapshot<Read,32> s{read};
+    uintptr_t match{},scene{};
+    uint32_t frame{},current{},after{};
+    bool regular{};
+    if (!s.value(layout.base+layout.frame_rva,frame) ||
+        !read_match(s,layout.base,*fields,match,scene,regular) ||
+        !s.value(match+0x40,current) || current!=park ||
+        !trace::native::pointer(world) || !live(world)) { return Replay::unknown; }
+    const auto status=replay_status(s,read,layout,*fields,world,live);
+    return status!=Replay::unknown && s.verify() &&
+        read(layout.base+layout.frame_rva,&after,sizeof(after)) && after==frame ? status : Replay::unknown;
+}
+
 template <class Read, class Live>
 Evidence observe(Read read, const trace::native::Layout& layout, const trace::NativeSource& source,
     uintptr_t world, Live live, bool expanded = false) {
@@ -361,6 +380,8 @@ Evidence observe(Read read, const trace::native::Layout& layout, const trace::Na
 }
 
 inline constexpr int32_t dolly_min_cm = -1200, dolly_max_cm = 1600;
+inline constexpr int32_t overhead_max_cm = 2100;
+inline constexpr float overhead_standoff = 1000.0f;
 inline constexpr int32_t fov_min_percent = 70, fov_max_percent = 130;
 // Retain the previous total By Ballpark travel envelope, even when the
 // automatic baseline differs from the originally recorded stadium.
@@ -379,8 +400,10 @@ struct Tunings {
     Tuning ballpark{ballpark_default}, overhead{overhead_default};
 };
 
-inline constexpr Tuning clamp_tuning(Tuning t) noexcept {
-    return {std::clamp(t.dolly_cm, dolly_min_cm, dolly_max_cm),
+inline constexpr Tuning clamp_tuning(Tuning t, bool overhead_pitch = false) noexcept {
+    const bool extended = overhead_pitch && t.dolly_cm <= overhead_max_cm &&
+        t.fov_percent >= fov_min_percent && t.fov_percent <= fov_max_percent;
+    return {std::clamp(t.dolly_cm, dolly_min_cm, extended ? overhead_max_cm : dolly_max_cm),
         std::clamp(t.fov_percent, fov_min_percent, fov_max_percent)};
 }
 
@@ -400,7 +423,8 @@ inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& sourc
         return {0, Status::different_view};
     }
     const bool ballpark = proof.view == Preset::ballpark;
-    const auto tuning = clamp_tuning(custom.value_or(ballpark ? tunings.ballpark : tunings.overhead));
+    const auto tuning = clamp_tuning(custom.value_or(ballpark ? tunings.ballpark : tunings.overhead),
+        proof.view == Preset::overhead && !proof.batting);
     const bool expected = proof.view == Preset::overhead ? dolly >= 7100 && dolly <= 7275 :
         dolly >= ballpark_min_dolly && dolly <= ballpark_max_dolly;
     if (!expected || lift < 0 || lift > 80) {
@@ -422,9 +446,13 @@ inline Adjustment adjust(const Evidence& proof, const trace::NativeSource& sourc
     if (!std::isfinite(requested) || !std::isfinite(drop) || drop <= 0) { return {0, Status::clearance_needed}; }
     const bool low = proof.view != Preset::overhead;
     const auto back = (std::max)(low ? ballpark_min_dolly : 0.0f, dolly + float(dolly_min_cm));
-    const auto forward_limit = dolly + float(dolly_max_cm);
+    // Existing profiles keep the original combined FOV/dolly envelope. Only
+    // deliberate additional travel on the high pitching rig opens it further.
+    const auto extra = float((std::max)(0, tuning.dolly_cm - dolly_max_cm));
+    const auto forward_limit = dolly + float(dolly_max_cm) + extra;
+    const auto standoff = (std::max)(overhead_standoff, 1400.0f - extra);
     const auto front = (std::min)({low ? (std::min)(ballpark_max_dolly, forward_limit) : forward_limit,
-        source.focus_distance - 1400.0f,
+        source.focus_distance - standoff,
         (source.pose.location[2] + lift - 120.0f) / drop});
     if (!std::isfinite(front) || front < dolly) { return {0, Status::clearance_needed}; }
     const auto target = std::clamp(requested, back, front);

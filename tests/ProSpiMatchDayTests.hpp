@@ -204,10 +204,188 @@ template<class Expect> void controls(Expect expect) {
     expect(c.relocated==120'000'001 && c.brightness(c.relocated,120'000'001)<1 &&
         c.brightness(c.relocated,300'000'000)==1 && c.brightness(0,100)==1,"seat dim duration");
 }
+template<class Expect> void broadcast_controls(Expect expect) {
+    namespace b=uevr::prospi::matchday::broadcast;
+    using C=md::Command;
+    constexpr auto overhead=md::slot(2,tv::Preset::overhead,false);
+    constexpr md::Trim close{2100,78,-20,0};
+    static_assert(md::decode_row(overhead,md::encode(close))==close);
+    static_assert(!md::decode_row(overhead+1,md::encode(close)));
+    static_assert(!md::decode_row(overhead+md::views,md::encode(close)));
+    static_assert(!md::encode({2101}));
+    md::ParkCard card{};
+    card.tv_rows[3]=md::encode(close);
+    const auto card_text=card.encode_for(2,false);
+    expect(md::ParkCard::parse(card_text,2,false).has_value(),"extended pitch row lost on export");
+    card.tv_rows[8]=md::encode(close);
+    expect(!card.valid_for(2,false),"batting row imported extended range");
+
+    struct Config {
+        std::map<std::string,std::string> data;
+        void set(std::string k,std::string v) { data[k]=v; }
+        std::optional<std::string> get(const std::string& k) const {
+            const auto it=data.find(k);
+            if (it==data.end()) { return {}; }
+            return it->second;
+        }
+    } cfg;
+    b::Park setup;
+    setup.save(cfg,b::key(false,2));
+    expect(cfg.data.empty(),"untouched director saved data");
+    setup.plan.preset(b::Style::fan);
+    setup.plan.rotation=b::Rotation::manual;
+    setup.plan.order={1,0,seats::count+1,5};
+    setup.board=seats::preset(2,7);
+    setup.local[0]=seats::preset(2,2);
+    setup.save(cfg,b::key(false,2));
+    b::Park restored;
+    restored.load(cfg,b::key(false,2));
+    expect(restored.plan==setup.plan && restored.local[0].pos==setup.local[0].pos &&
+        restored.board.rotation==setup.board.rotation,"park program round trip");
+    restored.load(cfg,b::key(true,2));
+    expect(!restored.board.valid && !restored.local[0].valid && restored.plan==b::Plan{},"program crossed editions");
+    const auto encoded=b::encode_plan(setup.plan);
+    expect(!b::decode_plan(encoded+",1") && !b::decode_plan(encoded.substr(2)) &&
+        !b::decode_plan("8"+encoded.substr(1)) && !b::decode_plan(encoded+"999999999999"),
+        "bad program accepted");
+    for (const bool legacy:{false,true}) {
+        md::Stand s;
+        unsigned park=2, ids{}, checks{};
+        auto status=tv::Replay::live;
+        uint64_t now=1, frame{};
+        const auto a=seats::preset(2,1), bseat=seats::preset(2,2);
+        auto input=a;
+        auto take=[&](bool pitch=false, b::Phase phase=b::Phase::unknown, bool gap=false) {
+            ++frame; now+=33'333'333;
+            return s.sample(1,2,frame,frame,now,true,input,gap,[&]{ ++ids; return park; },
+                pitch ? park : seats::unknown,legacy,nullptr,phase,[&](unsigned id){
+                    ++checks; return id==park ? status : tv::Replay::unknown;
+                });
+        };
+        auto cmd=[&](C c,unsigned index=0) { s.post(c,now,park,index); };
+        auto& settings=s.setup(legacy,park);
+        auto& lib=s.library(legacy);
+        lib.favorites[park]=2;
+        expect(!s.recording && !s.needs_pitch() && !take().valid && !ids && !checks,"director enabled on startup");
+        settings.plan.preset(b::Style::traditional);
+        s.armed=md::Mode::smart;
+        expect(!take().valid && take(true).pos==seats::preset(2,4).pos && !take().valid &&
+            !checks && !ids,"traditional TV took over a non-pitch");
+        settings.plan.preset(b::Style::immersive);
+        cmd(C::program);
+        expect(take(true).pos==seats::preset(2,0).pos && !take(false,b::Phase::action).valid,
+            "immersive overwrote ball follow");
+        settings.plan.preset(b::Style::cinematic);
+        cmd(C::program);
+        expect(take(true).pos==a.pos && !take(false,b::Phase::show).valid && !checks,"cinematic took over presentation");
+        settings.plan.preset(b::Style::premium);
+        cmd(C::program);
+        expect(take(true).pos==a.pos && take(false,b::Phase::action).valid && checks==1,"live handoff");
+        const auto before=ids;
+        for (unsigned i=0;i<1000;++i) { take(false,b::Phase::action); }
+        expect(checks==1 && ids==before,"steady play reread the match or replay subsystem");
+        input=bseat; status=tv::Replay::replay;
+        expect(!take(false,b::Phase::action).valid && checks==2,"replay stayed seated");
+        status=tv::Replay::unknown; input=a;
+        expect(!take(false,b::Phase::action).valid,"unverified cut resumed seat");
+        status=tv::Replay::live; input=bseat;
+        expect(take(false,b::Phase::action).valid,"eligible live cut failed to return");
+        settings.plan.resume=b::Return::manual;
+        cmd(C::program);
+        expect(take(true).valid && !take().valid && !take(true).valid,"manual return resumed itself");
+        cmd(C::resume);
+        expect(take(true).valid,"manual resume");
+        settings=setup;
+        cmd(C::program);
+        expect(take().pos==seats::preset(2,0).pos && take(false,b::Phase::show,true).valid &&
+            !s.needs_pitch(),"continuous fan lost seat or unnecessarily requested TV proof");
+        cmd(C::next);
+        expect(s.sample(1,2,frame,frame,now,false,input,false,md::Stand::NoPark{},seats::unknown,legacy).pos==
+            seats::preset(2,0).pos,"playlist moved second eye");
+        expect(take().pos==bseat.pos && s.playing==2,"manual playlist skip empty");
+        cmd(C::previous); take();
+        cmd(C::previous);
+        expect(take().pos==seats::preset(2,4).pos && s.playing==3,"manual playlist wrap");
+        cmd(C::step,1);
+        expect(take().valid && s.playing==3 && s.feedback==md::Feedback::empty,"invalid inning slot");
+        settings.local[0]={}; cmd(C::program);
+        expect(take().valid && s.playing==3 && s.feedback==md::Feedback::empty,"partial program replaced running show");
+        cmd(C::store_local,0);
+        const auto saved=take();
+        expect(settings.local[0].pos==saved.pos && !s.setup(!legacy,2).local[0].valid,"dugout calibration crossed editions");
+        cmd(C::local,0);
+        expect(take().pos==saved.pos && s.mode==md::Mode::manual,"recall calibrated dugout");
+        cmd(C::look,unsigned(b::Aim::board));
+        const auto board=take();
+        expect(board.pos==saved.pos && board.rotation==settings.board.rotation,"scoreboard moved position");
+        cmd(C::look,unsigned(b::Aim::mound));
+        expect(take().pos==saved.pos,"aim changed position");
+        cmd(C::look,unsigned(b::Aim::original));
+        expect(take().rotation==saved.rotation,"aim failed to restore orientation");
+        cmd(C::release); take();
+        input=a;
+        cmd(C::remember);
+        take(); take(); take();
+        input=bseat;
+        expect(!take().valid && s.history.rows[0].pose.pos==a.pos,"previous camera used incoming pose");
+        const auto token=s.history.rows[0].id;
+        cmd(C::recent,token);
+        expect(take().pos==a.pos,"could not pin previous camera");
+        take(); input=a; take();
+        expect(s.history.rows[0].pose.pos==bseat.pos,"history recorded the pin instead of the game");
+        cmd(C::discard,token); take();
+        cmd(C::recent,token); take();
+        expect(s.feedback==md::Feedback::unavailable,"discarded camera could be selected");
+        cmd(C::forget); take();
+        expect(!s.recording && s.active,"stopping history moved camera");
+        settings.plan.rotation=b::Rotation::pitching;
+        cmd(C::program); take(true); take(true); take(true);
+        take(); take(true); take(true); take(true);
+        expect(s.playing==0,"single missed pitch advanced playlist");
+        for (int i=0;i<45;++i) { take(); }
+        take(true); take(true);
+        expect(s.playing==0,"unconfirmed pitch advanced");
+        take(true); take(true);
+        expect(s.playing==2,"confirmed return failed or double advanced");
+        park=3;
+        expect(!take(true).valid && !s.saved && !s.recording && !s.needs_pitch(),"director crossed active stadium");
+        uevr::prospi::shot::Identity identity{};
+        identity.valid=true;
+        identity.world={1,2,3,4}; identity.manager={2,3,4,5};
+        const auto owned=[&] {
+            ++frame; now+=33'333'333;
+            return s.sample(1,2,frame,frame,now,true,input,false,[&] { return park; },
+                seats::unknown,legacy,&identity);
+        };
+        cmd(C::remember); owned(); owned(); owned();
+        ++identity.manager.serial;
+        expect(!owned().valid && !s.recording && !s.saved,"reused camera manager retained previous cuts");
+        cmd(C::remember); owned(); owned(); owned();
+        now+=300'000'000;
+        expect(!owned().valid && !s.recording,"history crossed time gap");
+        cmd(C::remember); owned(); owned(); owned();
+        cmd(C::pin); owned();
+        cmd(C::reset); owned();
+        expect(!s.active && !s.saved && !s.recording && !s.needs_pitch(),"profile reset kept a pin or history");
+    }
+    b::Recent ring;
+    const auto home=seats::preset(2,0);
+    ring.add(home);
+    const auto stale=ring.rows[0].id;
+    for (unsigned i=0;i<b::capacity;++i) { ring.add(home); }
+    expect(!ring.find(stale) && !ring.find(0),"stale history selection reused newer pose");
+    auto unsafe=home;
+    unsafe.pos[2]=30;
+    const auto serial=ring.serial;
+    ring.add(unsafe);
+    expect(serial==ring.serial,"out-of-bounds camera stored");
+}
+
 template<class Expect> void run(Expect expect) {
     season(expect);
     controls(expect);
     seat_library(expect);
+    broadcast_controls(expect);
     {
         md::State off;
         expect(!off.roof_check && !off.recorder.enabled,"performance experiments must default off");

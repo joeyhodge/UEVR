@@ -20,8 +20,8 @@ struct ParkCard {
             if (pose.valid && !seats::valid(pose)) { return false; }
         }
         if (favorite>seats::presets && !poses[favorite-1].valid) { return false; }
-        for (const auto value:tv_rows) {
-            if (value && (legacy || !decode(value))) { return false; }
+        for (unsigned i=0; i<tv_rows.size(); ++i) {
+            if (tv_rows[i] && (legacy || !decode_row(i,tv_rows[i]))) { return false; }
         }
         return true;
     }
