@@ -224,7 +224,10 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const auto* manifest = std::getenv("XR_RUNTIME_JSON");
-    REQUIRE(manifest && argc == 3);
+    REQUIRE(manifest && (argc == 3 || argc == 4));
+    const char* api = argc == 4 ? argv[3] : "1.2";
+    REQUIRE(std::strlen(api) == 3 && api[0] == '1' && api[1] == '.' && api[2] >= '1' && api[2] <= '4');
+    const uint32_t minor = uint32_t(api[2] - '0');
     const auto* filename = std::strrchr(manifest, '\\');
     REQUIRE(filename && _stricmp(filename + 1, "openxr_simulator.json") == 0);
     REQUIRE(std::strlen(argv[1]) == VK_UUID_SIZE * 2 && std::strspn(argv[1], "0123456789abcdef") == VK_UUID_SIZE * 2);
@@ -253,11 +256,19 @@ int main(int argc, char** argv) {
 #define EXT(name) resolve<PFN_##name>(xr, #name)
     XrGraphicsRequirementsVulkan2KHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
     OK(EXT(xrGetVulkanGraphicsRequirements2KHR)(xr, system, &requirements));
-    constexpr auto version = XR_MAKE_VERSION(1, 2, 0);
+    const auto version = XR_MAKE_VERSION(1, minor, 0);
+    std::printf("OpenXR Vulkan range: %u.%u to %u.%u\n",
+                unsigned(XR_VERSION_MAJOR(requirements.minApiVersionSupported)),
+                unsigned(XR_VERSION_MINOR(requirements.minApiVersionSupported)),
+                unsigned(XR_VERSION_MAJOR(requirements.maxApiVersionSupported)),
+                unsigned(XR_VERSION_MINOR(requirements.maxApiVersionSupported)));
     REQUIRE(requirements.minApiVersionSupported <= version && version <= requirements.maxApiVersionSupported);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "UEVR Vulkan test";
-    app.apiVersion = VK_API_VERSION_1_2;
+    app.apiVersion = VK_MAKE_API_VERSION(0, 1, minor, 0);
+    uint32_t loader{};
+    OK(vkEnumerateInstanceVersion(&loader));
+    REQUIRE(loader >= app.apiVersion);
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_info.pApplicationInfo = &app;
     XrVulkanInstanceCreateInfoKHR create{XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
@@ -268,6 +279,7 @@ int main(int argc, char** argv) {
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     OK(EXT(xrCreateVulkanInstanceKHR)(xr, &create, &instance, &result));
     OK(result);
+    std::printf("Vulkan instance API requested: %s\n", api);
     XrVulkanGraphicsDeviceGetInfoKHR gpu_info{XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
     gpu_info.systemId = system;
     gpu_info.vulkanInstance = instance;
@@ -310,6 +322,17 @@ int main(int argc, char** argv) {
     q.queueCount = 1;
     q.pQueuePriorities = &priority;
     // Simulator 1.7 imports a D3D12 fence as a timeline semaphore on this device.
+    const char* timeline_extension = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    const bool needs_extension = app.apiVersion < VK_API_VERSION_1_2;
+    if (needs_extension) {
+        uint32_t ext_count{};
+        OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, nullptr));
+        std::vector<VkExtensionProperties> extensions(ext_count);
+        OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, extensions.data()));
+        REQUIRE(std::any_of(extensions.begin(), extensions.end(), [&](const auto& ext) {
+            return std::strcmp(ext.extensionName, timeline_extension) == 0;
+        }));
+    }
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
     vkGetPhysicalDeviceFeatures2(gpu, &features);
@@ -317,6 +340,10 @@ int main(int argc, char** argv) {
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &timeline};
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &q;
+    if (needs_extension) {
+        device_info.enabledExtensionCount = 1;
+        device_info.ppEnabledExtensionNames = &timeline_extension;
+    }
     XrVulkanDeviceCreateInfoKHR make{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
     make.systemId = system;
     make.pfnGetInstanceProcAddr = vkGetInstanceProcAddr;

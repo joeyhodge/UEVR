@@ -7,6 +7,7 @@ param(
     [uint64]$DeviceId,
     [uint64]$Generation,
     [switch]$SrgbControl,
+    [switch]$MatchGameApi,
     [switch]$Validate
 )
 
@@ -47,6 +48,22 @@ if ($uuid -eq ('0' * 32) -or $chains.Count -ne 1 -or $chains[0] -cnotmatch ' for
 $format = if ($SrgbControl) { '43' } else { $Matches[1] }
 if ($format -notin '37','43','44','50','64','97') { throw "Untested color format $format." }
 
+# The device's api field is the driver's ceiling, not the game's requested API.
+$api = '1.2'
+if ($MatchGameApi) {
+    $devices = @($lines -clike "event=device device=$id *")
+    if ($devices.Count -ne 1 -or $devices[0] -cnotmatch "^event=device device=$id instance=([1-9][0-9]*) ") {
+        throw 'Missing or ambiguous Vulkan device-to-instance mapping.'
+    }
+    $instance = $Matches[1]
+    $instances = @($lines -clike "event=instance id=$instance *")
+    if ($instances.Count -ne 1 -or $instances[0] -cnotmatch "^event=instance id=$instance pid=[0-9]+ api=(1\.[1-4])\.[0-9]+ ") {
+        throw 'Expected one matching game instance requesting Vulkan 1.1 through 1.4.'
+    }
+    $api = $Matches[1]
+    Write-Host "Matching game instance $instance on device $id, generation $gen (Vulkan $api)."
+}
+
 $dir = Join-Path $env:LOCALAPPDATA "UEVR\VulkanProbes\sim-$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $dir
 Write-Host "Simulator diagnostics: $dir"
@@ -58,6 +75,7 @@ $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $start.ArgumentList.Add($uuid)
 $start.ArgumentList.Add($format)
+if ($MatchGameApi) { $start.ArgumentList.Add($api) }
 $start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
 $start.Environment['SIMXR_DATA_DIR'] = $dir
 if ($Validate) {
@@ -77,6 +95,9 @@ try {
     Write-Host $stdout.Result
     if ($process.ExitCode -ne 0 -or $stdout.Result -notmatch 'Simulator teardown complete') {
         throw "Simulator test failed ($($process.ExitCode)). See $dir."
+    }
+    if ($MatchGameApi -and ($stdout.Result -split '\r?\n') -cnotcontains "Vulkan instance API requested: $api") {
+        throw 'Simulator test did not confirm the requested game API.'
     }
     if ($Validate -and $stderr.Result -notmatch 'Inserted device layer "VK_LAYER_KHRONOS_validation"') {
         throw 'Khronos validation was not confirmed. Check Vulkan SDK and loader discovery.'

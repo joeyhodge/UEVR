@@ -154,8 +154,21 @@ From the built probe directory:
 
 * Multiple successful chains? Specify `-DeviceId` and `-Generation` from the
   same log. The adapter selected by OpenXR must match the recorded Vulkan
-  device UUID. Requires Vulkan 1.2, timeline semaphores and
-  `XR_KHR_vulkan_enable2`. No change to the system OpenXR runtime.
+  device UUID. Requires timeline semaphores and `XR_KHR_vulkan_enable2`.
+  No change to the system OpenXR runtime.
+* The default simulator control requests Vulkan 1.2. Add `-MatchGameApi`
+  to follow the chosen presentation device back to its game instance and
+  request the same Vulkan major/minor (1.1 through 1.4), not the driver's
+  maximum. Reject ambiguous logs or unsupported versions without falling
+  back. The 1.1 simulator device requires `VK_KHR_timeline_semaphore`.
+  Matching the API does not reproduce the game's other enabled features,
+  queue selection or device lifetime. The probe's older WSI coverage is
+  independent of this standalone test.
+* A UE 5.8.4 Development test package requested Vulkan 1.1 in SM5 and
+  1.3 in SM6. Both used a 10-bit window swapchain without transfer-source
+  usage, including after a resize. The separate `RenderingBackBuffer`
+  had transfer-source usage. Do not assume either path from the shader
+  model or try to copy from a swapchain lacking the required usage.
 * Tests the exact recorded color format if allowlisted and advertised.
   `-SrgbControl` explicitly tests RGBA8 sRGB instead; no automatic substitution.
   `-Validate` requires the Khronos validation layer discoverable by the Vulkan
