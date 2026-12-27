@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <vulkan/vulkan.h>
 #include <sdk/VulkanPresentation.hpp>
 
@@ -9,6 +10,42 @@ namespace uevr::vkprobe {
 using sdk::vulkan::ImageId;
 using sdk::vulkan::PresentationImage;
 using sdk::vulkan::PresentationImages;
+
+// On 1.0 the properties query and the ID structure both need an enabled
+// instance extension. Never enable either on behalf of the application.
+inline bool legacy_identity_enabled(const VkInstanceCreateInfo& info) noexcept {
+    bool query{}, identity{};
+    for (uint32_t i = 0; i < info.enabledExtensionCount; ++i) {
+        const auto* name = info.ppEnabledExtensionNames[i];
+        query |= std::strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0;
+        identity |= std::strcmp(name, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME) == 0;
+    }
+    return query && identity;
+}
+
+inline const char* identity_query(uint32_t api, uint32_t physical_api, bool legacy_enabled) noexcept {
+    if (api >= VK_API_VERSION_1_1 && physical_api >= VK_API_VERSION_1_1) {
+        return "vkGetPhysicalDeviceProperties2";
+    }
+    return legacy_enabled ? "vkGetPhysicalDeviceProperties2KHR" : nullptr;
+}
+
+// A capable driver doesn't imply the application enabled timeline semaphores.
+// Inspect only the creation chain, never any submitted work.
+inline const char* timeline_request(const void* chain) noexcept {
+    auto* item = static_cast<const VkBaseInStructure*>(chain);
+    for (unsigned i = 0; item && i < 64; ++i, item = item->pNext) {
+        if (item->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+            return reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures*>(item)->timelineSemaphore
+                ? "enabled" : "disabled";
+        }
+        if (item->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            return reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(item)->timelineSemaphore
+                ? "enabled" : "disabled";
+        }
+    }
+    return item ? "unknown" : "absent";
+}
 
 inline VkResult chain_result(VkResult overall, const VkResult* results, uint32_t i) noexcept {
     // These failures still enqueue the set of operations. Other chains can
@@ -44,6 +81,7 @@ struct Chain {
     uint64_t matched{};
     bool warned{};
     bool suboptimal{};
+    uint32_t labeled{};
 };
 
 struct Pending {
@@ -119,6 +157,36 @@ struct DeviceProbe {
         if (auto* entry = find(handle)) {
             *entry = {};
         }
+    }
+
+    // WSI images aren't created by the application's vkCreateImage. Correlate
+    // a debug label with a unique live enumeration, never with an acquire.
+    PresentationImage label_wsi(uint64_t handle) noexcept {
+        static_assert(PresentationImages::capacity <= 32);
+        if (!handle || lost) {
+            return {};
+        }
+        PresentationImage match{};
+        Chain* owner{};
+        for (auto& entry : chains) {
+            if (!entry.handle || entry.images.retired()) {
+                continue;
+            }
+            for (uint32_t i = 0; i < entry.images.count(); ++i) {
+                PresentationImage image{id, entry.images.generation(), i, ImageId{handle}};
+                if (entry.images.owns(image)) {
+                    if (owner || (entry.labeled & (1u << i))) {
+                        return {};
+                    }
+                    owner = &entry;
+                    match = image;
+                }
+            }
+        }
+        if (owner) {
+            owner->labeled |= 1u << match.index;
+        }
+        return match;
     }
 
     bool enumerate(VkSwapchainKHR handle, VkResult result, uint32_t count, const VkImage* raw) noexcept {

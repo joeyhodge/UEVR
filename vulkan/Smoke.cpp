@@ -26,8 +26,17 @@ struct Window {
     VkSwapchainKHR chain{};
     PFN_vkQueuePresentKHR present{};
     PFN_vkAcquireNextImage2KHR acquire2{};
+    PFN_vkSetDebugUtilsObjectNameEXT set_name{};
 
-    void open(VkInstance instance, VkPhysicalDevice gpu, uint32_t family, bool via_instance) {
+    void name(VkImage image, const char* text) {
+        VkDebugUtilsObjectNameInfoEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
+        label.objectType = VK_OBJECT_TYPE_IMAGE;
+        label.objectHandle = reinterpret_cast<uint64_t>(image);
+        label.pObjectName = text;
+        VK(set_name(device, &label));
+    }
+
+    void open(VkInstance instance, VkPhysicalDevice gpu, uint32_t family, bool via_instance, bool legacy) {
         hwnd = CreateWindowW(L"STATIC", L"UEVR Vulkan test", WS_POPUP, 0, 0, 256, 144,
                              nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         CHECK(hwnd != nullptr);
@@ -60,17 +69,16 @@ struct Window {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage image{};
         VK(vkCreateImage(device, &ii, nullptr, &image));
-        auto set_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
+        set_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
             via_instance ? vkGetInstanceProcAddr(instance, "vkSetDebugUtilsObjectNameEXT") :
                            vkGetDeviceProcAddr(device, "vkSetDebugUtilsObjectNameEXT"));
         CHECK(set_name != nullptr);
-        VkDebugUtilsObjectNameInfoEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
-        label.objectType = VK_OBJECT_TYPE_IMAGE;
-        label.objectHandle = reinterpret_cast<uint64_t>(image);
-        label.pObjectName = "SceneColor.ProbeOnly";
-        VK(set_name(device, &label));
+        name(image, "SceneColor.ProbeOnly");
         vkDestroyImage(device, image, nullptr);
-        if (via_instance) {
+        VK(vkCreateImage(device, &ii, nullptr, &image));
+        name(image, "RenderingBackBuffer");
+        vkDestroyImage(device, image, nullptr);
+        if (via_instance || legacy) {
             vkGetDeviceQueue(device, family, 0, &queue);
             present = reinterpret_cast<PFN_vkQueuePresentKHR>(vkGetInstanceProcAddr(instance, "vkQueuePresentKHR"));
         } else {
@@ -133,6 +141,8 @@ struct Window {
                       vkAcquireNextImageKHR(device, chain, ai.timeout, VK_NULL_HANDLE, fence, &index));
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, ai.timeout));
         vkDestroyFence(device, fence, nullptr);
+        name(images[index], "VulkanBackBuffer");
+        name(images[index], "VulkanBackBuffer"); // Exactly one WSI record, no consumed acquire.
 
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocate.commandPool = pool;
@@ -175,15 +185,17 @@ struct Window {
     }
 };
 
-void exercise() {
+void exercise(bool legacy) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = legacy ? VK_API_VERSION_1_0 : VK_API_VERSION_1_1;
     app.pEngineName = "UEVR smoke";
     const char* names[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
-                           VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+                           VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+                           VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME};
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &app;
-    ci.enabledExtensionCount = 3;
+    ci.enabledExtensionCount = legacy ? 5 : 3;
     ci.ppEnabledExtensionNames = names;
     VkInstance instance{};
     VK(vkCreateInstance(&ci, nullptr, &instance));
@@ -203,8 +215,8 @@ void exercise() {
     }
     CHECK(family < n);
     Window a, b;
-    a.open(instance, gpu, family, true);
-    b.open(instance, gpu, family, false);
+    a.open(instance, gpu, family, true, legacy);
+    b.open(instance, gpu, family, false, legacy);
     a.render(gpu);
     b.render(gpu);
     a.render(gpu);
@@ -216,7 +228,7 @@ void exercise() {
 } // namespace
 
 int main() {
-    exercise();
-    exercise();
+    exercise(true);
+    exercise(false);
     return 0;
 }

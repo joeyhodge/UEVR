@@ -28,7 +28,8 @@ struct ImageNames {
 
     static const char* classify(const char* label) noexcept {
         if (label && *label) {
-            for (auto name : {"SceneColor", "SceneColour", "Slate", "BackBuffer", "Backbuffer",
+            for (auto name : {"RenderingBackBuffer", "VulkanBackBuffer",
+                              "SceneColor", "SceneColour", "Slate", "BackBuffer", "Backbuffer",
                               "Viewport", "Stereo", "SceneCapture", "FinalColor", "EyeTexture"}) {
                 if (std::strstr(label, name)) {
                     return name;

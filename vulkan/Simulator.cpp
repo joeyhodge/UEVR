@@ -128,6 +128,9 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
     OK(vkCreateFence(device, &fi, nullptr, &fence));
 
     bool running{}, requested{}, ended{};
+    // Simulator status is sampled, not flushed synchronously by xrEndFrame.
+    // Leave a tail so the verifier can observe at least 60 full projections.
+    constexpr uint32_t test_frames = 90;
     uint32_t frames{};
     const auto deadline = GetTickCount64() + 20000;
     while (!ended && GetTickCount64() < deadline) {
@@ -202,12 +205,12 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
             }
         }
         OK(xrEndFrame(session, &end));
-        if (end.layerCount && ++frames == 60) {
+        if (end.layerCount && ++frames == test_frames) {
             OK(xrRequestExitSession(session));
             requested = true;
         }
     }
-    REQUIRE(ended && requested && frames == 60);
+    REQUIRE(ended && requested && frames == test_frames);
     std::printf("submitted %u synthetic stereo frames\n", frames);
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);

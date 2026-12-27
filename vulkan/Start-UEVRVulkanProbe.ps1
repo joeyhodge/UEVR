@@ -95,11 +95,17 @@ try {
         if ($VerifySmoke) {
             $expected = @{
                 '^event=instance ' = 2
+                '^event=instance .* api=1\.0\.0 ' = 1
+                '^event=instance .* api=1\.1\.0 ' = 1
                 '^event=instance_end ' = 2
                 '^event=device ' = 4
+                '^event=adapter device=\d+ uuid=[0-9a-f]{32}$' = 4
+                '^event=enabled .* timeline=absent$' = 4
                 '^event=device_end ' = 4
                 '^event=image_label .* category=SceneColor ' = 4
-                '^event=image_end ' = 4
+                '^event=image_label .* category=RenderingBackBuffer ' = 4
+                '^event=wsi_label .* category=VulkanBackBuffer ' = 8
+                '^event=image_end ' = 8
                 '^event=chain .* generation=2 old=1 ' = 4
                 '^event=present renderer=vulkan_wsi ' = 8
                 '^event=chain_end .* presents=1 matched=1 retired=1$' = 4
@@ -111,7 +117,7 @@ try {
                     throw "Smoke evidence mismatch for $pattern. See $session"
                 }
             }
-            Write-Host 'Verified two instance lifetimes, four logical devices, four image labels and eight matched swapchains.'
+            Write-Host 'Verified Vulkan 1.0/1.1, four logical devices, eight application images and eight labeled swapchains.'
         } elseif (!($events -match '^event=present ')) {
             Write-Warning 'No matched acquire/present. Device creation alone is not evidence of rendering.'
         } elseif ($Unreal -and (Test-Path -LiteralPath $ueLog)) {

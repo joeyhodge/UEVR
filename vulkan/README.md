@@ -40,10 +40,16 @@ In non-elevated x64 PowerShell 7, in that directory:
   visible menu, gameplay with a HUD and a resize or resolution change.
 * `-ImageNames` additionally observes 2D image creation, destruction and
   existing debug names. No debug extension or engine setting is forced. A
-  Development game may need its own marker support. The probe logs only
+  Development game may need its own marker support. On a UE 5.8.4 Development
+  **diagnostic** run, try adding `-forcevulkandrawmarkers` to `-ArgumentList`
+  if names are missing. Do not use that run as a performance baseline.
+  The probe logs only
   categories, not raw labels, handles, addresses, pixel data or call stacks.
   No labels is a valid result. A named pool allocation may be reused for
   unrelated passes; never treat its label as proof of its current contents.
+  `image_label` identifies an application-created image. A `wsi_label`
+  additionally needs a unique match in an enumerated live swapchain. Naming
+  does not consume an acquire. A missing label is not a missing frame.
 * Requires a modern Vulkan loader with layer interface v2 and explicit layer
   discovery via VK_ADD_LAYER_PATH (or an existing VK_LAYER_PATH). No registry
   installation, edits to profiles, persistent environment changes, or system
@@ -73,7 +79,9 @@ get distinct files. Device IDs are file-local; generations are device-local.
   can present through Vulkan. No single window, RHI or stereo source is
   selected by size, DLL presence, engine version or a command-line flag.
 * `transfer_src` reports the swapchain creation flag only. `enabled` reports
-  requested external-memory/semaphore device extensions, not their usability.
+  requested external-memory/semaphore device extensions and the timeline
+  feature request, not their usability. No adapter UUID is guessed on
+  Vulkan 1.0 if the application did not enable the required KHR extensions.
   `family` and `present` distinguish requested queues from presentation.
   Swapchain ownership is not render-target ownership.
 * Per device: 64 queue handles, 32 chains, 32 images per chain. Image names,
@@ -86,16 +94,28 @@ get distinct files. Device IDs are file-local; generations are device-local.
 ## Coverage and boundaries
 
 The loader protocol has no UE version whitelist. A Windows-source survey
-covered at least one release of every minor from 4.8 through 4.27 and 5.0
-through 5.9. This is not a runtime compatibility matrix.
+covered 50 snapshots across all 30 minors from 4.8 through 4.27 and 5.0
+through 5.9, including 4.25 Plus and Plus M1. These are source landmarks,
+not a runtime compatibility matrix or a table of callable engine offsets.
 
 * 4.8-4.11: no stock VulkanRHI implementation in the checked source packages;
   command-line parsing alone in 4.9-4.11 is insufficient. Custom builds must
   show actual Vulkan presentation.
 * 4.12-4.18: Win32 Vulkan WSI paths, including older function-pointer aliases.
-  Do not assume a texture native-resource override. 4.19-4.27 and 5.x
-  include raw Vulkan image returns in the checked texture implementations.
-  Never send those through COM probing. No vtable slot is assumed here.
+  Do not assume a texture native-resource override or a core 1.1 properties query.
+* 4.19-4.27 and 5.0: checked Vulkan texture overrides return the surface's
+  raw image. 5.1-5.9: the texture holds the image directly; the checked
+  sources also have Vulkan image and queue-index accessors. Never treat an
+  image as COM, or rely on a vtable index from another title.
+* 5.1-5.7: the Windows RHI extension list includes Win32 external memory;
+  don't infer external semaphore support from it. Game plugins may change
+  the list. 5.6-5.9 also have a graphics queue callback path. The queue
+  that presents a window is not proof of the rendering queue.
+* 5.8-5.9: the Windows list includes both Win32 extension requests. For
+  parallel translation the command buffer is tied to the executing command
+  list. Do not borrow a global active command buffer. In 5.8.4 the default
+  delayed acquire path can copy or blit from `RenderingBackBuffer` to
+  `VulkanBackBuffer` just before Present. Neither name proves scene/UI content.
 * Later stereo work needs a live, verified Unreal scene/UI resource and device,
   exact usage, format, lifetime, synchronization, layout and XR graphics-device
   compatibility. No D3D renderer IDs, plugin ABI, headset behavior, controller
@@ -107,14 +127,16 @@ With `UEVR_BUILD_COMPATIBILITY_TESTS=ON`, build and run `uevr-vulkan-tests`
 through CTest (no GPU required). With a Vulkan SDK loader library installed,
 there is also a manual `uevr-vulkan-smoke` build target. It creates hidden
 Win32 test windows and GPU work in a **separate test executable** only.
-Use a Vulkan 1.1+ GPU, Win32 presentation and VK_EXT_debug_utils:
+Use a Vulkan 1.1+ GPU, Win32 presentation, VK_EXT_debug_utils and the Vulkan
+1.0 KHR properties2 and external memory capabilities instance extensions:
 
 ```powershell
 .\Start-UEVRVulkanProbe.ps1 -Exe '..\..\vulkan\Release\uevr-vulkan-smoke.exe' -VerifySmoke
 ```
 
-Expect two instance lifetimes, four logical devices, four labeled images,
-eight matched presentations, replacement generations and normal teardown.
+Expect 1.0 and 1.1 instance lifetimes, four logical devices, eight labeled
+application images, eight labeled WSI images, eight matched presentations,
+replacement generations and normal teardown.
 Also run with Khronos validation above and below the probe, and without the
 probe. A successful application exit alone does not pass the evidence checks.
 
@@ -138,8 +160,10 @@ From the built probe directory:
   `-SrgbControl` explicitly tests RGBA8 sRGB instead; no automatic substitution.
   `-Validate` requires the Khronos validation layer discoverable by the Vulkan
   loader. The launcher checks its activation in loader diagnostics.
-* Submits 60 synthetic stereo projections to two eye swapchains, checks the
-  simulator's own submission counters and waits for teardown. Colors come
+* Submits 90 synthetic stereo projections to two eye swapchains. The simulator
+  writes periodic status samples, not a synchronous final count. Require
+  at least 60 confirmed projections from that process with zero missing
+  submissions and clean application teardown. Colors come
   from clears on the simulator device. No game images, headset output,
   color encoding, cross-device transfer, UE stereo or performance are verified.
   Test-only fence waits are intentionally serialized. Logs and simulator

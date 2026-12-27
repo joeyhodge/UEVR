@@ -83,10 +83,18 @@ try {
     }
     if (($stdout.Result + $stderr.Result) -match 'Validation (Error|Warning)|VUID-') { throw 'Vulkan validation reported a problem.' }
     $status = Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
-    if ($status.pid -ne $process.Id -or $status.projectionSubmissions -ne 60 -or $status.missingProjectionSubmissions -ne 0) {
-        throw 'Simulator did not confirm 60 uninterrupted stereo projection submissions.'
+    # flicker_status.json can lag the final frame. Check both independent counts.
+    if ($stdout.Result -notmatch '(?m)^submitted (\d+) synthetic stereo frames\r?$') {
+        throw 'Missing completed projection count.'
     }
-    Write-Host "Verified synthetic Vulkan stereo, format $format. No game pixels were read."
+    $submitted = [int]$Matches[1]
+    $confirmed = [int]$status.projectionSubmissions
+    if ($status.pid -ne $process.Id -or $confirmed -lt 60 -or $confirmed -gt $submitted -or
+        $status.totalSubmissions -ne $confirmed -or $status.missingProjectionSubmissions -ne 0 -or
+        $status.projectionPresenceTransitions -ne 0) {
+        throw "Simulator did not confirm at least 60 uninterrupted projections (sampled $confirmed of $submitted)."
+    }
+    Write-Host "Verified synthetic Vulkan stereo, format $format. Runtime sampled $confirmed of $submitted projections. No game pixels were read."
 } finally {
     $process.Dispose()
 }

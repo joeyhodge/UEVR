@@ -136,6 +136,7 @@ struct Instance : Dispatch<Instance> {
     std::atomic<PFN_vkSetDebugUtilsObjectNameEXT> debug_name{};
     std::atomic<PFN_vkDebugMarkerSetObjectNameEXT> marker_name{};
     uint32_t api{};
+    bool legacy_identity{};
     bool observing{};
     bool track_images{};
 };
@@ -176,6 +177,11 @@ struct Device : Dispatch<Device> {
                                 "format=%d layers=%u samples=%u usage=0x%x scene=unverified\n",
                                 probe.id, image->id, category, image->extent.width, image->extent.height,
                                 int(image->format), image->layers, unsigned(image->samples), image->usage);
+                } else if (std::strcmp(category, "VulkanBackBuffer") == 0) {
+                    if (const auto wsi = probe.label_wsi(handle)) {
+                        trace.write("event=wsi_label device=%llu generation=%llu image=%u category=VulkanBackBuffer scene=unverified\n",
+                                    probe.id, wsi.generation, wsi.index);
+                    }
                 }
             }
         }
@@ -261,6 +267,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
     state->destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(*out, "vkDestroyInstance"));
     state->api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
     if (state->observing) {
+        state->legacy_identity = legacy_identity_enabled(*info);
         state->id = next_id.fetch_add(1, std::memory_order_relaxed);
         wchar_t enabled[2]{};
         state->track_images = GetEnvironmentVariableW(L"UEVR_VULKAN_IMAGE_NAMES", enabled, 2) == 1 && enabled[0] == L'1';
@@ -300,9 +307,9 @@ void log_adapter(const Instance& i, VkPhysicalDevice physical, uint64_t id, cons
                 id, i.id, p.deviceName, p.vendorID, p.deviceID, VK_API_VERSION_MAJOR(p.apiVersion),
                 VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion);
 
-    if (i.api >= VK_API_VERSION_1_1 && p.apiVersion >= VK_API_VERSION_1_1) {
+    if (const auto* name = identity_query(i.api, p.apiVersion, i.legacy_identity)) {
         const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-            i.gipa(i.instance, "vkGetPhysicalDeviceProperties2"));
+            i.gipa(i.instance, name));
         if (query) {
             VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
             VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &identity};
@@ -320,8 +327,8 @@ void log_adapter(const Instance& i, VkPhysicalDevice physical, uint64_t id, cons
         memory |= std::strcmp(name, "VK_KHR_external_memory_win32") == 0;
         semaphore |= std::strcmp(name, "VK_KHR_external_semaphore_win32") == 0;
     }
-    trace.write("event=enabled device=%llu external_memory_win32=%u external_semaphore_win32=%u\n",
-                id, unsigned(memory), unsigned(semaphore));
+    trace.write("event=enabled device=%llu external_memory_win32=%u external_semaphore_win32=%u timeline=%s\n",
+                id, unsigned(memory), unsigned(semaphore), timeline_request(info.pNext));
 
     // A presentation queue is not necessarily a graphics queue. Record what
     // the driver offered for each requested family without choosing one.
