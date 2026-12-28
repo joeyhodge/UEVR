@@ -34,6 +34,8 @@ struct Transfer {
         uint64_t acquired{}, recorded{}, submitted{}, presented{}, linked{};
         uint64_t last_source{}, last_generation{};
         bool named_copy{};
+        uint64_t rejected_waits{};
+        VkPipelineStageFlags last_rejected_mask{};
     } stats;
 
     uint64_t serial{};
@@ -166,14 +168,13 @@ struct Transfer {
                     flight = {};
                     return {};
                 }
-                bool waited{};
+                VkPipelineStageFlags stages{};
                 for (uint32_t k = 0; k < s.waitSemaphoreCount; ++k) {
-                    if (s.pWaitSemaphores[k] == flight.acquired &&
-                        (s.pWaitDstStageMask[k] & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))) {
-                        waited = true;
-                    }
+                    if (s.pWaitSemaphores[k] == flight.acquired) stages |= s.pWaitDstStageMask[k];
                 }
-                if (!waited) {
+                if (!(stages & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))) {
+                    ++stats.rejected_waits;
+                    stats.last_rejected_mask=stages;
                     flight = {};
                     return {};
                 }

@@ -1,6 +1,10 @@
-// Standalone hardware test. Uses test colors or one offline desktop frame;
+// Standalone hardware test. Uses test colors, an offline frame or a live mailbox;
 // never opens the game's Vulkan device, resources or synchronization objects.
 #include "Frame.hpp"
+#include "VulkanComponent.hpp"
+#include "SimulatorOverlay.hpp"
+#include "GpuControl.hpp"
+#include "GpuReceiver.hpp"
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -8,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +21,11 @@
 
 namespace {
 using uevr::vkprobe::FrameHeader;
+using uevr::vkprobe::VulkanComponent;
+using uevr::vkprobe::SimulatorOverlay;
+using uevr::vkprobe::GpuControl;
+using uevr::vkprobe::GpuReceiver;
+using uevr::vkprobe::TransferPlan;
 void check(int result, const char* expression, int line) {
     if (result != 0) {
         std::fprintf(stderr, "Simulator test failed at %d: %s (%d)\n", line, expression, result);
@@ -38,6 +48,7 @@ struct Replay {
     bool split{};
     VkBuffer buffer{};
     VkDeviceMemory memory{};
+    unsigned char* mapped{};
 
     uint32_t eye_width() const noexcept { return split ? header.width / 2 : header.width; }
 
@@ -55,9 +66,19 @@ struct Replay {
         REQUIRE(bytes && header.format == uint32_t(format) && GetFileSizeEx(file, &length) &&
                 length.QuadPart == LONGLONG(sizeof(header) + bytes));
         REQUIRE(!split || (header.width % 2 == 0));
+        allocate(device, gpu, false);
+        REQUIRE(ReadFile(file, mapped, bytes, &count, nullptr) && count == bytes);
+        REQUIRE(CloseHandle(file));
+        std::printf("desktop replay extent=%ux%u format=%u bytes=%u\n",
+                    header.width, header.height, header.format, bytes);
+    }
+
+    void allocate(VkDevice device, VkPhysicalDevice gpu, bool live, bool gpu_input=false) {
+        const auto bytes = header.bytes();
+        REQUIRE(bytes);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        // One upload and a disjoint first-frame verification range per eye.
-        bi.size = 3ull * bytes;
+        // Scene upload, disjoint eye readbacks, optional UI upload + readback.
+        bi.size = (gpu_input ? 7ull : live ? 5ull : 3ull) * bytes;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         OK(vkCreateBuffer(device, &bi, nullptr, &buffer));
@@ -65,7 +86,8 @@ struct Replay {
         vkGetBufferMemoryRequirements(device, buffer, &req);
         VkPhysicalDeviceMemoryProperties props{};
         vkGetPhysicalDeviceMemoryProperties(gpu, &props);
-        constexpr auto wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const auto wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+            (live ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
         VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         dedicated.buffer = buffer;
         VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated};
@@ -76,25 +98,21 @@ struct Replay {
                 !(flags & VK_MEMORY_PROPERTY_PROTECTED_BIT)) break;
         }
         REQUIRE(mi.memoryTypeIndex < props.memoryTypeCount);
+        if (live) std::printf("live staging memory type=%u flags=0x%x\n", mi.memoryTypeIndex,
+                              props.memoryTypes[mi.memoryTypeIndex].propertyFlags);
         OK(vkAllocateMemory(device, &mi, nullptr, &memory));
         OK(vkBindBufferMemory(device, buffer, memory, 0));
         void* data{};
         OK(vkMapMemory(device, memory, 0, bi.size, 0, &data));
-        REQUIRE(ReadFile(file, data, bytes, &count, nullptr) && count == bytes);
-        auto* pixels = static_cast<unsigned char*>(data);
-        std::memset(pixels + bytes, 0x55, bytes);
-        std::memset(pixels + 2 * bytes, 0xaa, bytes);
-        REQUIRE(CloseHandle(file));
-        vkUnmapMemory(device, memory);
-        std::printf("desktop replay extent=%ux%u format=%u bytes=%u\n",
-                    header.width, header.height, header.format, bytes);
+        mapped = static_cast<unsigned char*>(data);
+        std::memset(mapped + bytes, 0x55, bytes);
+        std::memset(mapped + 2 * bytes, 0xaa, bytes);
+        if (live) std::memset(mapped + 4 * bytes, 0x55, bytes);
     }
 
-    void verify(VkDevice device) const {
+    void verify() const {
         const auto bytes = header.bytes();
-        void* data{};
-        OK(vkMapMemory(device, memory, 0, 3ull * bytes, 0, &data));
-        const auto* pixels = static_cast<const unsigned char*>(data);
+        const auto* pixels = mapped;
         if (split) {
             REQUIRE(uevr::vkprobe::matches_emulated_eyes(header, {pixels, bytes},
                     {pixels + bytes, bytes / 2}, {pixels + 2 * bytes, bytes / 2}));
@@ -102,12 +120,12 @@ struct Replay {
             REQUIRE(std::memcmp(pixels, pixels + bytes, bytes) == 0);
             REQUIRE(std::memcmp(pixels, pixels + 2 * bytes, bytes) == 0);
         }
-        vkUnmapMemory(device, memory);
         std::puts(split ? "Verified first projection: distinct left and right images match their original desktop halves"
                         : "Verified first projection: both acquired images match the desktop bytes");
     }
 
     void release(VkDevice device) {
+        if (mapped) vkUnmapMemory(device, memory);
         if (buffer) vkDestroyBuffer(device, buffer, nullptr);
         if (memory) vkFreeMemory(device, memory, nullptr);
     }
@@ -118,15 +136,18 @@ struct Eye {
     std::vector<XrSwapchainImageVulkan2KHR> images;
     XrCompositionLayerProjectionView projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
 
-    void init(XrSession session, int64_t format, const XrViewConfigurationView& view, const Replay& replay) {
+    void init(XrSession session, int64_t format, const XrViewConfigurationView& view, const Replay& replay,
+              bool ui = false, bool overlay = false, bool shared = false) {
         XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
         info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        if (overlay && !shared && !replay.buffer)
+            info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
         info.format = format;
         info.width = (std::min)(view.recommendedImageRectWidth, 512u);
         info.height = (std::min)(view.recommendedImageRectHeight, 512u);
-        if (replay.buffer) {
+        if (replay.buffer || shared) {
             info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
-            info.width = replay.eye_width();
+            info.width = ui ? replay.header.width : replay.eye_width();
             info.height = replay.header.height;
             REQUIRE(info.width <= view.maxImageRectWidth && info.height <= view.maxImageRectHeight);
         }
@@ -147,8 +168,7 @@ struct Eye {
         std::printf("eye swapchain format=%lld size=%ux%u images=%u\n", format, info.width, info.height, count);
     }
 
-    void record(VkCommandBuffer cmd, const XrView& view, const Replay& replay,
-                uint32_t eye, bool first) {
+    uint32_t acquire() const {
         XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wait.timeout = 5000000000ll;
@@ -156,6 +176,13 @@ struct Eye {
         OK(xrAcquireSwapchainImage(chain, &acquire, &index));
         OK(xrWaitSwapchainImage(chain, &wait));
         REQUIRE(index < images.size());
+        return index;
+    }
+
+    uint32_t record(VkCommandBuffer cmd, const XrView& view, const Replay& replay,
+                    uint32_t eye, bool verify, const GpuControl* shared = nullptr,
+                    const GpuReceiver* input=nullptr) {
+        const auto index=acquire();
         projection.pose = view.pose;
         projection.fov = view.fov;
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -167,23 +194,37 @@ struct Eye {
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
-        if (replay.buffer) {
+        if (shared) {
+            const auto copy=shared->layout.region(eye);
+            vkCmdCopyBufferToImage(cmd,shared->link.consumer.buffer,barrier.image,barrier.newLayout,1,&copy);
+            barrier.oldLayout=barrier.newLayout;
+            barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0,0,nullptr,0,nullptr,1,&barrier);
+            shared->sample(cmd,barrier.image,eye);
+        } else if (replay.buffer) {
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.imageExtent = {replay.eye_width(), replay.header.height, 1};
-            if (replay.split) {
+            if (eye == 2) {
+                copy.imageExtent.width = replay.header.width;
+                copy.bufferOffset = input ? 0 : 3ull * replay.header.bytes();
+            } else if (replay.split) {
                 copy.bufferRowLength = replay.header.width;
                 copy.bufferOffset = eye * replay.eye_width() * 4ull;
             }
-            vkCmdCopyBufferToImage(cmd, replay.buffer, barrier.image, barrier.newLayout, 1, &copy);
-            if (first) {
+            const auto source=input ? (eye==2 ? input->ui : input->link.buffer) : replay.buffer;
+            vkCmdCopyBufferToImage(cmd, source, barrier.image, barrier.newLayout, 1, &copy);
+            if (verify) {
                 barrier.oldLayout = barrier.newLayout;
                 barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                 barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &barrier);
-                copy.bufferOffset = (eye + 1) * replay.header.bytes();
+                copy.bufferOffset = (eye == 2 ? 4 : eye + 1) * replay.header.bytes();
                 copy.bufferRowLength = 0;
                 vkCmdCopyImageToBuffer(cmd, barrier.image, barrier.newLayout, replay.buffer, 1, &copy);
                 VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -206,14 +247,109 @@ struct Eye {
         barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &barrier);
+        return index;
     }
 };
 
 constexpr auto stereo = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 constexpr auto opaque = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 
-void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, VkQueue queue, uint32_t family,
-         VkFormat format, const Replay& replay) {
+uevr::vkprobe::TrackingSample from_views(const XrView (&view)[2], XrTime predicted) noexcept {
+    uevr::vkprobe::TrackingSample sample{};
+    sample.predicted = predicted;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& p = view[i].pose.position;
+        const auto& q = view[i].pose.orientation;
+        const auto& f = view[i].fov;
+        sample.eyes[i] = {p.x,p.y,p.z,q.x,q.y,q.z,q.w,f.angleLeft,f.angleRight,f.angleUp,f.angleDown};
+    }
+    return sample;
+}
+
+// Closed-loop camera test: no fabricated image, no desktop capture. A
+// successful report requires complete game-thread acknowledgements.
+bool camera_control(XrInstance xr, XrSession session, VulkanComponent& client) {
+    auto& f = *client.channel.frame;
+    XrReferenceSpaceCreateInfo ci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    ci.poseInReferenceSpace.orientation.w = 1;
+    ci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    XrSpace space{};
+    OK(xrCreateReferenceSpace(session, &ci, &space));
+    bool running{}, exit{}, ended{};
+    unsigned centered{}, moved{}, returned{};
+    const auto deadline = GetTickCount64()+15000;
+    while (!ended && GetTickCount64() < deadline+3000) {
+        XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+        auto result = xrPollEvent(xr,&event);
+        if (result!=XR_EVENT_UNAVAILABLE) {
+            OK(result);
+            if (event.type!=XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
+            const auto state = reinterpret_cast<const XrEventDataSessionStateChanged*>(&event)->state;
+            if (state==XR_SESSION_STATE_READY && !running) {
+                XrSessionBeginInfo info{XR_TYPE_SESSION_BEGIN_INFO};
+                info.primaryViewConfigurationType=stereo;
+                OK(xrBeginSession(session,&info));
+                running=true;
+            } else if (state==XR_SESSION_STATE_STOPPING && running) {
+                OK(xrEndSession(session));
+                ended=true;
+            } else if (state==XR_SESSION_STATE_LOSS_PENDING || state==XR_SESSION_STATE_EXITING) break;
+            continue;
+        }
+        if (!running || exit) { Sleep(5); continue; }
+        if (f.stopped() || GetTickCount64()>=deadline || returned>=10) {
+            OK(xrRequestExitSession(session));
+            exit=true;
+            continue;
+        }
+        XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
+        XrFrameState state{XR_TYPE_FRAME_STATE};
+        OK(xrWaitFrame(session,&wait,&state));
+        XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+        OK(xrBeginFrame(session,&begin));
+        XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+        locate.viewConfigurationType=stereo;
+        locate.displayTime=state.predictedDisplayTime;
+        locate.space=space;
+        XrViewState views{XR_TYPE_VIEW_STATE};
+        XrView view[2]{{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
+        uint32_t count{};
+        OK(xrLocateViews(session,&locate,&views,2,&count,view));
+        constexpr auto valid=XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT;
+        if (count==2 && (views.viewStateFlags & valid)==valid) {
+            auto s = from_views(view,state.predictedDisplayTime);
+            client.send(s);
+        }
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+        end.environmentBlendMode=opaque;
+        end.displayTime=state.predictedDisplayTime;
+        OK(xrEndFrame(session,&end));
+        uevr::vkprobe::TrackedPair pair{};
+        if (f.camera_pair(pair,false) && client.poses.accept(pair, GetTickCount64())) {
+            const auto& left=pair.sample.eyes[0];
+            const auto dx=(left.x+pair.sample.eyes[1].x)*.5f-pair.sample.origin[0];
+            const bool home=std::abs(dx)<.01f && std::abs(left.qy)<.01f;
+            if (home && !moved) ++centered;
+            if (centered && std::abs(dx)>.05f && std::abs(left.qy)>.07f) ++moved;
+            if (moved && home) ++returned;
+            std::printf("ack frame=%llu request=%llu dx=%.4f qy=%.4f yaw=%.3f left=(%.2f,%.2f,%.2f) right=(%.2f,%.2f,%.2f)\n",
+                pair.frame,pair.sample.sequence,dx,left.qy,pair.yaw,
+                pair.game_origin[0][0],pair.game_origin[0][1],pair.game_origin[0][2],
+                pair.game_origin[1][0],pair.game_origin[1][1],pair.game_origin[1][2]);
+        }
+    }
+    f.close();
+    OK(xrDestroySpace(space));
+    const auto retire_by = GetTickCount64() + 2000;
+    while (InterlockedCompareExchange(&f.tracking,0,0)==1 && GetTickCount64()<retire_by) Sleep(5);
+    const bool retired = InterlockedCompareExchange(&f.tracking,0,0)==2;
+    std::printf("camera only centered=%u moved=%u returned=%u projections=0 restored=%d\n",centered,moved,returned,retired);
+    return ended && centered && moved && returned>=10 && retired;
+}
+
+void run(XrInstance xr, XrSystemId system, XrSession session, VkInstance instance, VkPhysicalDevice gpu,
+         VkDevice device, VkQueue queue, uint32_t family, VkFormat format, const Replay& replay,
+         VulkanComponent* live, bool test_overlay, bool sampled, GpuControl* shared,GpuReceiver* input) {
     uint32_t count{};
     OK(xrEnumerateSwapchainFormats(session, 0, &count, nullptr));
     std::vector<int64_t> formats(count);
@@ -227,15 +363,37 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
     XrViewConfigurationView config[2]{{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     OK(xrEnumerateViewConfigurationViews(xr, system, stereo, 2, &count, config));
     REQUIRE(count == 2);
-    Eye eyes[2];
+    Eye eyes[3];
     for (int j = 0; j < 2; ++j) {
-        eyes[j].init(session, format, config[j], replay);
+        eyes[j].init(session, format, config[j], replay,false,false,shared!=nullptr);
     }
     XrReferenceSpaceCreateInfo space_info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     space_info.poseInReferenceSpace.orientation.w = 1;
     XrSpace space{};
     OK(xrCreateReferenceSpace(session, &space_info, &space));
+    XrCompositionLayerQuad ui{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    SimulatorOverlay overlay;
+    const bool have_ui = live || test_overlay || shared;
+    if (have_ui) {
+        XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+        OK(xrGetSystemProperties(xr, system, &properties));
+        REQUIRE(properties.graphicsProperties.maxLayerCount >= 2);
+        const auto ui_format=(test_overlay || shared) ? SimulatorOverlay::format : format;
+        REQUIRE(std::find(formats.begin(),formats.end(),ui_format)!=formats.end());
+        eyes[2].init(session, ui_format, config[0], replay, true, test_overlay,shared!=nullptr);
+        const auto size=eyes[2].projection.subImage.imageRect.extent;
+        if (test_overlay) REQUIRE(overlay.init(instance,gpu,device,queue,family,
+            {uint32_t(size.width),uint32_t(size.height)},eyes[2].images,shared || live));
+        space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+        OK(xrCreateReferenceSpace(session, &space_info, &ui.space));
+        ui.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        ui.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        ui.subImage = eyes[2].projection.subImage;
+        ui.pose.orientation.w = 1;
+        ui.pose.position.z = -1.5f;
+        ui.size = {1.6f, 1.6f * size.height / size.width};
+    }
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.queueFamilyIndex = family;
     VkCommandPool pool{};
@@ -254,7 +412,13 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
     // Leave a tail so the verifier can observe at least 60 full projections.
     constexpr uint32_t test_frames = 90;
     uint32_t frames{};
-    const auto deadline = GetTickCount64() + 20000;
+    unsigned submitted_copies{};
+    const bool tracking = live && live->tracking;
+    uint64_t awaiting_since{};
+    unsigned missed{};
+    unsigned refreshed{};
+    unsigned moved{}, returned{};
+    const auto deadline = GetTickCount64() + (live ? 75000 : 20000);
     while (!ended && GetTickCount64() < deadline) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         auto polled = xrPollEvent(xr, &event);
@@ -280,17 +444,31 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
             Sleep(5);
             continue;
         }
+        const auto started = live ? GetTickCount64() : 0;
+        if (live && !tracking && !live->acquire(replay.mapped, 3000)) {
+            OK(xrRequestExitSession(session));
+            requested = true;
+            continue;
+        }
+        const auto received = live ? GetTickCount64() : 0;
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState state{XR_TYPE_FRAME_STATE};
         OK(xrWaitFrame(session, &wait, &state));
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
         OK(xrBeginFrame(session, &begin));
+        const auto began = live ? GetTickCount64() : 0;
+        using Clock=std::chrono::steady_clock;
+        const auto begin_work=live ? Clock::now() : Clock::time_point{};
+        auto matched_at=begin_work, submitted_at=begin_work, retired_at=begin_work;
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.environmentBlendMode = opaque;
         end.displayTime = state.predictedDisplayTime;
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        const auto* header = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer);
+        const XrCompositionLayerBaseHeader* layers[]{
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer),
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ui)};
         XrCompositionLayerProjectionView projections[2]{};
+        bool retire_after_end{};
         if (state.shouldRender) {
             XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
             locate.viewConfigurationType = stereo;
@@ -301,61 +479,246 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
             OK(xrLocateViews(session, &locate, &views, 2, &count, view));
             constexpr auto valid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
             if (count == 2 && (views.viewStateFlags & valid) == valid) {
+                if (tracking) {
+                    auto sample = from_views(view,state.predictedDisplayTime);
+                    // Let Unreal consume the prediction before waiting for the
+                    // first rendered pair. Never label lagged images with it.
+                    if (!awaiting_since) awaiting_since = GetTickCount64();
+                    bool matched = false;
+                    const auto period = state.predictedDisplayPeriod;
+                    const uint64_t slice_ms = period > 0 ? std::clamp<int64_t>(period/1000000,8,150) : 150;
+                    // At startup the first tracked work still has to drain
+                    // earlier untracked game commands. This is a bootstrap
+                    // deadline only; every received pose still expires at 150 ms.
+                    const auto budget = uevr::vkprobe::pair_wait_ms(frames == 0);
+                    bool issued = live->send(sample);
+                    while (issued && !live->channel.frame->stopped()) {
+                        const auto elapsed = GetTickCount64() - began;
+                        if (elapsed >= budget) break;
+                        if (live->acquire(replay.mapped, (std::min)(slice_ms, uint64_t(budget - elapsed)))) {
+                            matched = true;
+                            break;
+                        }
+                        // Don't strand a slow GPU behind a single old request.
+                        // Locate a new pair for the game; the compositor still
+                        // gets exactly the pair acknowledged for this image.
+                        const auto next = uevr::vkprobe::refresh_prediction(state.predictedDisplayTime, period,
+                            GetTickCount64() - began, frames == 0);
+                        if (next <= locate.displayTime || live->channel.frame->stopped()) continue;
+                        locate.displayTime = next;
+                        OK(xrLocateViews(session, &locate, &views, 2, &count, view));
+                        if (count != 2 || (views.viewStateFlags & valid) != valid) break;
+                        sample = from_views(view, next);
+                        issued = live->send(sample);
+                        refreshed += issued;
+                    }
+                    if (!matched) {
+                        // Never wait two seconds on one prediction that expires
+                        // after 150 ms. End empty and locate fresh views instead.
+                        OK(xrEndFrame(session, &end));
+                        ++missed;
+                        if (live->channel.frame->stopped() || GetTickCount64()-awaiting_since >= 2000) {
+                            // Signal the game before any XR teardown or test
+                            // assertion. It must not keep copying for a dead peer.
+                            live->channel.frame->close();
+                            std::fprintf(stderr, "No verified pose/image pair for request %llu (valid=%u)\n",
+                                sample.sequence, unsigned(sample.valid()));
+                            OK(xrRequestExitSession(session));
+                            requested = true;
+                        }
+                        continue;
+                    }
+                    awaiting_since = 0;
+                    const auto& pair = live->poses.last;
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const auto& e = pair.sample.eyes[i];
+                        view[i].pose = {{e.qx,e.qy,e.qz,e.qw}, {e.x,e.y,e.z}};
+                        view[i].fov = {e.left,e.right,e.up,e.down};
+                    }
+                    const auto& l = pair.sample.eyes[0];
+                    const auto dx = .5f * (l.x + pair.sample.eyes[1].x) - pair.sample.origin[0];
+                    if (std::abs(dx) > .05f && std::abs(l.qy) > .07f) ++moved;
+                    if (moved && std::abs(dx) < .01f && std::abs(l.qy) < .01f) ++returned;
+                    if (!(frames % 10)) {
+                        std::printf("tracked game=%llu pose=%llu age_ms=%llu dx=%.4f qy=%.4f yaw=%.3f "
+                            "left=(%.2f %.2f %.2f) right=(%.2f %.2f %.2f)\n", pair.frame, pair.sample.sequence,
+                            GetTickCount64()-pair.sample.tick, dx, l.qy, pair.yaw,
+                            pair.game_origin[0][0], pair.game_origin[0][1], pair.game_origin[0][2],
+                            pair.game_origin[1][0], pair.game_origin[1][1], pair.game_origin[1][2]);
+                    }
+                }
+                if (live) matched_at=Clock::now();
                 OK(vkResetCommandPool(device, pool, 0));
                 VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 OK(vkBeginCommandBuffer(cmd, &start));
-                for (uint32_t i = 0; i < 2; ++i) eyes[i].record(cmd, view[i], replay, i, !frames);
+                const bool readback = live ? VulkanComponent::readback_required(sampled, frames, test_frames) : !frames;
+                if (shared) {
+                    REQUIRE(shared->submit(frames));
+                    shared->link.barrier(cmd,false,true);
+                }
+                if (input) input->prepare(cmd,replay.buffer,replay.header.width,readback);
+                for (uint32_t i = 0; i < 2; ++i) eyes[i].record(cmd, view[i], replay, i, readback,shared,input);
+                if (have_ui) {
+                    const auto index=(live || shared) ? eyes[2].record(cmd,view[0],replay,2,readback,shared,input)
+                                                      : eyes[2].acquire();
+                    if (test_overlay) REQUIRE(overlay.draw(cmd,eyes[2].images[index].image,index,frames));
+                }
+                if (shared) shared->finish(cmd);
+                if (input) input->link.ownership(cmd,false,false);
                 OK(vkEndCommandBuffer(cmd));
                 VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &cmd;
-                OK(vkQueueSubmit(queue, 1, &submit, fence));
-                // Deliberately serialized for a finite standalone test only.
-                OK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
-                if (!frames && replay.buffer) replay.verify(device);
-                OK(vkResetFences(device, 1, &fence));
-                for (int j = 0; j < 2; ++j) {
+                if (shared) shared->link.synchronize(submit,false);
+                if (input) REQUIRE(input->link.send(false,queue,cmd,fence,live->last));
+                else OK(vkQueueSubmit(queue, 1, &submit, fence));
+                if (live) submitted_at=Clock::now();
+                // The bound graphics queue is also the sole submission queue.
+                // All commands (including the layout restores) are submitted
+                // before release. Only CPU readback needs a fence here.
+                retire_after_end = live && !test_overlay && !readback;
+                if (!retire_after_end) {
+                    OK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
+                    if (live) retired_at=Clock::now();
+                    if (input) {
+                        // The GPU has released both source planes. It no longer
+                        // needs the offer; verification uses local copies only.
+                        if (frames+1==test_frames) live->channel.frame->close();
+                        else REQUIRE(live->channel.frame->take(uevr::vkprobe::LiveFrame::reading,
+                                                               uevr::vkprobe::LiveFrame::available));
+                        ++input->verified;
+                        if (readback) {
+                            const auto* planes=replay.mapped+5ull*replay.header.bytes();
+                            live->prepare<true>(replay.mapped,planes,replay.header.bytes());
+                            REQUIRE(live->inspect_alpha(planes,input->translucent ?
+                                    replay.mapped+3ull*replay.header.bytes() : nullptr));
+                        }
+                    }
+                    if (test_overlay) {
+                        const auto pixel=[&](unsigned x) -> uint32_t {
+                            if (!live) return shared ? GpuControl::value(frames,2) : 0;
+                            uint32_t value{};
+                            const auto offset=3ull*replay.header.bytes()+4ull*(16*replay.header.width+x);
+                            std::memcpy(&value,replay.mapped+offset,sizeof(value));
+                            return value;
+                        };
+                        REQUIRE(overlay.verify(pixel(16),pixel(overlay.previous_x)));
+                    }
+                    if (shared) REQUIRE(shared->verify(frames));
+                    if (live && readback) REQUIRE(live->verify(replay.mapped));
+                    else if (!frames && replay.buffer) replay.verify();
+                    OK(vkResetFences(device, 1, &fence));
+                }
+                if (live) ++submitted_copies;
+                for (int j = 0; j < (have_ui ? 3 : 2); ++j) {
                     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                     OK(xrReleaseSwapchainImage(eyes[j].chain, &release));
-                    projections[j] = eyes[j].projection;
+                    if (j < 2) projections[j] = eyes[j].projection;
                 }
                 layer.space = space;
                 layer.viewCount = 2;
                 layer.views = projections;
-                end.layerCount = 1;
-                end.layers = &header;
+                end.layerCount = have_ui ? 2 : 1;
+                end.layers = layers;
             }
         }
+        const auto copied = live ? GetTickCount64() : 0;
         OK(xrEndFrame(session, &end));
+        if (retire_after_end) {
+            // No CPU overwrite, command pool reset or teardown before retirement.
+            OK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
+            retired_at=Clock::now();
+            OK(vkResetFences(device, 1, &fence));
+        }
+        if (live && end.layerCount && (input ? VulkanComponent::readback_required(true,frames,test_frames)
+                                             : live->dark || !(frames % 15))) {
+            const auto ms=[](auto x) { return std::chrono::duration<double,std::milli>(x).count(); };
+            std::printf("live frame=%u serial=%llu tick=%llu age_ms=%llu dark_before_slate=%u ui_pixels=%u "
+                        "receive_ms=%llu wait_ms=%llu pair_ms=%.3f record_submit_ms=%.3f retire_ms=%.3f end_ms=%llu\n",
+                        frames + 1, live->last, live->timestamp, GetTickCount64() - live->timestamp,
+                        unsigned(live->dark), live->covered_pixels, received - started, began - received,
+                        ms(matched_at-begin_work),ms(submitted_at-matched_at),ms(retired_at-submitted_at),
+                        GetTickCount64() - copied);
+        }
         if (end.layerCount && ++frames == test_frames) {
             OK(xrRequestExitSession(session));
             requested = true;
         }
     }
-    REQUIRE(ended && requested && frames == test_frames);
-    std::printf("submitted %u %s frames\n", frames, replay.buffer ? "desktop replay" : "synthetic stereo");
+    REQUIRE(ended && requested);
+    std::printf("submitted %u %s frames\n", frames, tracking ? "live tracked" :
+        live ? "live emulated" : replay.buffer ? "desktop replay" : "synthetic stereo");
+    if (tracking) std::printf("tracking moved=%u returned=%u\n", moved, returned);
+    if (tracking) std::printf("tracking empty=%u rejected=%u refreshed=%u\n", missed, live->rejected, refreshed);
+    if (live) std::printf("live verified=%u distinct=%u with_ui=%u last_serial=%llu\n",
+                          live->verified, live->distinct, live->overlays, live->last);
+    if (live) std::printf("transfer mode=%s copies=%u readbacks=%u readback_bytes=%llu\n",
+        sampled ? "sampled" : "full", submitted_copies, live->verified, 2ull * live->verified * replay.header.bytes());
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);
-    OK(xrDestroySpace(space));
-    for (auto& eye : eyes) {
-        OK(xrDestroySwapchain(eye.chain));
+    if (test_overlay) {
+        REQUIRE(overlay.clicked && frames == test_frames &&
+            std::any_of(overlay.images.begin(),overlay.images.end(),[](const auto& a){ return a.draws > 1; }));
+        overlay.shutdown(device);
+        std::printf("ImGui verified alpha/clear/input=%u\n",frames);
     }
+    OK(xrDestroySpace(space));
+    if (ui.space) OK(xrDestroySpace(ui.space));
+    for (auto& eye : eyes) {
+        if (eye.chain) OK(xrDestroySwapchain(eye.chain));
+    }
+    REQUIRE(frames == test_frames);
 }
 } // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const auto* manifest = std::getenv("XR_RUNTIME_JSON");
+    // check() terminates on hard validation failures via std::exit.
+    // Static storage also closes the channel on that exit path.
+    static VulkanComponent component;
+    const bool ui_sampled = argc == 2 && !std::strcmp(argv[1], "--live-ui-sampled");
+    const bool live_ui = ui_sampled || (argc == 2 && !std::strcmp(argv[1], "--live-ui"));
+    const bool sampled = ui_sampled || (argc == 2 && !std::strcmp(argv[1], "--live-sampled"));
+    const bool live = live_ui || sampled || (argc == 2 && !std::strcmp(argv[1], "--live"));
+    const bool camera = argc == 5 && !std::strcmp(argv[4],"camera");
+    const bool combined = argc == 5 && !std::strcmp(argv[4],"gpu-overlay");
+    const bool overlay = live_ui || combined || (argc == 5 && !std::strcmp(argv[4],"overlay"));
+    const bool shared = combined || (argc == 5 && !std::strcmp(argv[4],"gpu-transfer"));
     const bool split = argc == 5 && std::strcmp(argv[4], "split-emulated") == 0;
-    REQUIRE(manifest && (argc == 3 || argc == 4 || split || (argc == 5 && std::strcmp(argv[4], "replay") == 0)));
-    const char* api = argc >= 4 ? argv[3] : "1.2";
+    REQUIRE(manifest && (camera || overlay || shared || live || argc == 3 || argc == 4 || split || (argc == 5 && std::strcmp(argv[4], "replay") == 0)));
+    if (camera) {
+        REQUIRE(component.channel.open());
+        auto& f=*component.channel.frame;
+        const auto* target = std::getenv("UEVR_VULKAN_CAMERA_PID");
+        REQUIRE(target && *target && std::strlen(target)<=10 && !target[std::strspn(target,"0123456789")]);
+        const auto pid = std::strtoull(target,nullptr,10);
+        REQUIRE(pid && pid<=MAXDWORD);
+        f.camera_pid=DWORD(pid);
+        REQUIRE(!f.owner && !f.tracking && !f.stopped() && !InterlockedCompareExchange(&f.camera_test,1,0));
+        std::puts("Camera mailbox ready; waiting for UEVRBackend.");
+        const auto end = GetTickCount64()+240000;
+        while (!f.tracking && !f.stopped() && GetTickCount64()<end) Sleep(25);
+        REQUIRE(InterlockedCompareExchange(&f.tracking,0,0)==1 && DWORD(f.owner)==pid && !f.stopped());
+        std::printf("UEVRBackend camera owner=%lu\n",DWORD(f.owner));
+    }
+    if (live) {
+        wchar_t track[2]{};
+        component.rgba_preview=live_ui;
+        component.gpu_mode=uevr::vkprobe::LiveGpu::requested();
+        component.tracking = GetEnvironmentVariableW(L"UEVR_VULKAN_TRACK", track, 2) == 1 && track[0] == L'1';
+        REQUIRE(!component.gpu_mode || (component.tracking && ui_sampled));
+        REQUIRE(component.channel.open() && component.acquire(nullptr, 75000));
+    }
+    const char* api = live ? (component.api == VK_API_VERSION_1_1 ? "1.1" : "1.3") : argc >= 4 ? argv[3] : "1.2";
     REQUIRE(std::strlen(api) == 3 && api[0] == '1' && api[1] == '.' && api[2] >= '1' && api[2] <= '4');
     const uint32_t minor = uint32_t(api[2] - '0');
     const auto* filename = std::strrchr(manifest, '\\');
     REQUIRE(filename && _stricmp(filename + 1, "openxr_simulator.json") == 0);
-    REQUIRE(std::strlen(argv[1]) == VK_UUID_SIZE * 2 && std::strspn(argv[1], "0123456789abcdef") == VK_UUID_SIZE * 2);
-    REQUIRE(std::strlen(argv[2]) == 2 && std::strspn(argv[2], "0123456789") == 2);
-    const auto format = static_cast<VkFormat>(std::atoi(argv[2]));
+    const auto* expected = live ? component.uuid : argv[1];
+    REQUIRE(std::strlen(expected) == VK_UUID_SIZE * 2 && std::strspn(expected, "0123456789abcdef") == VK_UUID_SIZE * 2);
+    REQUIRE(live || (std::strlen(argv[2]) == 2 && std::strspn(argv[2], "0123456789") == 2));
+    const auto format = static_cast<VkFormat>(live ? component.header.format : std::atoi(argv[2]));
     REQUIRE(format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB ||
             format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
             format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -416,7 +779,7 @@ int main(int argc, char** argv) {
         sprintf_s(uuid + 2 * n, 3, "%02x", unsigned(id.deviceUUID[n]));
     }
     REQUIRE(props.properties.apiVersion >= app.apiVersion);
-    REQUIRE(id.deviceLUIDValid && std::strcmp(uuid, argv[1]) == 0);
+    REQUIRE(id.deviceLUIDValid && std::strcmp(uuid, expected) == 0);
     std::printf("GPU matched game probe: %s\n", props.properties.deviceName);
 
     VkPhysicalDeviceExternalBufferInfo bi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
@@ -439,6 +802,7 @@ int main(int argc, char** argv) {
         ++family;
     }
     REQUIRE(family < count);
+    if (component.gpu_mode) REQUIRE(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT);
     float priority = 1.0f;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family;
@@ -447,14 +811,24 @@ int main(int argc, char** argv) {
     // Simulator 1.7 imports a D3D12 fence as a timeline semaphore on this device.
     const char* timeline_extension = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
     const bool needs_extension = app.apiVersion < VK_API_VERSION_1_2;
-    if (needs_extension) {
+    const char* extensions_needed[]{VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+                                   VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,timeline_extension};
+    const bool external=shared || component.gpu_mode;
+    const unsigned extension_count=(external ? 2u : 0u) + unsigned(needs_extension);
+    const auto extension_names=extensions_needed+(external ? 0 : 2);
+    if (shared) {
+        REQUIRE(format==VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        REQUIRE(TransferPlan::supported(bp.externalMemoryProperties,sp));
+    }
+    if (extension_count) {
         uint32_t ext_count{};
         OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, nullptr));
         std::vector<VkExtensionProperties> extensions(ext_count);
         OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, extensions.data()));
-        REQUIRE(std::any_of(extensions.begin(), extensions.end(), [&](const auto& ext) {
-            return std::strcmp(ext.extensionName, timeline_extension) == 0;
-        }));
+        for (unsigned i=0;i<extension_count;++i)
+            REQUIRE(std::any_of(extensions.begin(), extensions.end(), [&](const auto& ext) {
+                return std::strcmp(ext.extensionName,extension_names[i])==0;
+            }));
     }
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
@@ -463,10 +837,8 @@ int main(int argc, char** argv) {
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &timeline};
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &q;
-    if (needs_extension) {
-        device_info.enabledExtensionCount = 1;
-        device_info.ppEnabledExtensionNames = &timeline_extension;
-    }
+    device_info.enabledExtensionCount=extension_count;
+    device_info.ppEnabledExtensionNames=extension_count ? extension_names : nullptr;
     XrVulkanDeviceCreateInfoKHR make{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
     make.systemId = system;
     make.pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -489,14 +861,63 @@ int main(int argc, char** argv) {
     XrSession session{};
     OK(xrCreateSession(xr, &sci, &session));
     Replay replay{};
-    replay.split = split;
-    if (argc == 5) replay.load(device, gpu, format);
-    run(xr, system, session, device, queue, family, format, replay);
+    replay.split = live || split || shared;
+    GpuControl control;
+    auto input_shape=GpuControl::Shape::packed;
+    const char* source_name="packed";
+    if (shared) {
+        if (const auto* source=std::getenv("UEVR_VULKAN_TEST_SOURCE")) {
+            if (!std::strcmp(source,"separate")) input_shape=GpuControl::Shape::separate;
+            else if (!std::strcmp(source,"sequential")) input_shape=GpuControl::Shape::sequential;
+            else REQUIRE(!std::strcmp(source,"packed"));
+            source_name=source;
+        }
+    }
+    GpuReceiver input;
+    if (shared) {
+        replay.header=GpuControl::layout.scene;
+        REQUIRE(control.init(gpu,device,device_info,family,input_shape));
+    }
+    if (live) {
+        replay.header = component.header;
+        replay.allocate(device,gpu,true,component.gpu_mode);
+        if (component.gpu_mode) {
+            wchar_t option[2]{};
+            input.translucent=GetEnvironmentVariableW(L"UEVR_VULKAN_ALPHA",option,2)==1 && option[0]==L'1';
+            REQUIRE(input.init(component.offer,gpu,device,instance,app.apiVersion,id.driverUUID,family,replay.header));
+            InterlockedExchange(&component.channel.frame->gpu_ready,1);
+        }
+    }
+    bool verified=true;
+    if (camera) verified=camera_control(xr,session,component);
+    else {
+        if (argc == 5 && !overlay && !shared) replay.load(device, gpu, format);
+        run(xr, system, session, instance, gpu, device, queue, family, format, replay,
+            live ? &component : nullptr,overlay,sampled,shared ? &control : nullptr,
+            component.gpu_mode ? &input : nullptr);
+    }
+    if (component.gpu_mode) {
+        component.channel.frame->close();
+        std::printf("Sampled A2 changed_rgb=%llu changed_alpha=%llu transparent_base=%llu partial_output=%llu\n",
+                    component.changed,component.alpha_changed,component.transparent_base,component.partial_alpha);
+        if (input.translucent)
+            std::printf("Translucent preview verified=%llu fallback=%llu\n",component.reconstructed,
+                        component.partial_alpha-component.reconstructed);
+        std::printf("Live GPU frames=%u cpu_pixel_mailbox_bytes=0 input_verification_bytes=%llu\n",
+                    input.verified,input.validation_bytes);
+        input.release();
+    }
+    if (shared) {
+        REQUIRE(control.shutdown());
+        std::printf("Synthetic eye source=%s verified=%u\n",source_name,control.verified);
+        std::printf("GPU handoff verified=%u planes=3 readback_bytes=%u\n",control.verified,
+                    control.verified*GpuControl::sample_bytes);
+    }
     replay.release(device);
     OK(xrDestroySession(session));
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
     OK(xrDestroyInstance(xr));
     std::puts("Simulator teardown complete");
-    return 0;
+    return verified ? 0 : 1;
 }

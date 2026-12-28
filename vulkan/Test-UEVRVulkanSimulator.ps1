@@ -10,10 +10,22 @@ param(
     [switch]$MatchGameApi,
     [switch]$ReplayFrame,
     [switch]$SplitEmulatedEyes,
+    [switch]$ImGuiOverlay,
+    [switch]$GpuTransfer,
+    [ValidateSet('packed','separate','sequential')][string]$EyeSource = 'packed',
     [switch]$Validate
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$GpuTransfer -and $PSBoundParameters.ContainsKey('EyeSource')) {
+    throw 'EyeSource exercises synthetic transfers only; specify -GpuTransfer.'
+}
+if ($GpuTransfer -and (!$MatchGameApi -or !$Validate -or $ReplayFrame -or $SrgbControl)) {
+    throw 'The two-device control requires -MatchGameApi -Validate and the original format, without replay.'
+}
+if ($ImGuiOverlay -and (!$MatchGameApi -or !$Validate -or $ReplayFrame)) {
+    throw 'The ImGui control requires -MatchGameApi -Validate and synthetic eye images.'
+}
 if ($SplitEmulatedEyes -and !$ReplayFrame) { throw 'Split emulation requires -ReplayFrame.' }
 if ($ReplayFrame -and (!$MatchGameApi -or !$Validate -or $SrgbControl)) {
     throw 'Replay requires -MatchGameApi -Validate with the original format.'
@@ -52,6 +64,11 @@ if ($uuid -eq ('0' * 32) -or $chains.Count -ne 1 -or $chains[0] -cnotmatch ' for
     throw 'Missing adapter identity or ambiguous swapchain format.'
 }
 $format = if ($SrgbControl) { '43' } else { $Matches[1] }
+if ($GpuTransfer) {
+    if ($format -ne '64' -or @($lines -ceq "event=enabled device=$id external_memory_win32=1 external_semaphore_win32=1 timeline=enabled").Count -ne 1) {
+        throw 'Expected format 64 and one device enabling opaque Win32 memory, semaphore and timeline features.'
+    }
+}
 if ($format -notin '37','43','44','50','64','97') { throw "Untested color format $format." }
 
 # The device's api field is the driver's ceiling, not the game's requested API.
@@ -119,6 +136,9 @@ $start.RedirectStandardError = $true
 $start.ArgumentList.Add($uuid)
 $start.ArgumentList.Add($format)
 if ($MatchGameApi) { $start.ArgumentList.Add($api) }
+if ($GpuTransfer -and $ImGuiOverlay) { $start.ArgumentList.Add('gpu-overlay') }
+elseif ($ImGuiOverlay) { $start.ArgumentList.Add('overlay') }
+elseif ($GpuTransfer) { $start.ArgumentList.Add('gpu-transfer') }
 if ($ReplayFrame) {
     if ($SplitEmulatedEyes) { $start.ArgumentList.Add('split-emulated') }
     else { $start.ArgumentList.Add('replay') }
@@ -126,7 +146,9 @@ if ($ReplayFrame) {
 }
 $start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
 $start.Environment['SIMXR_DATA_DIR'] = $dir
+if ($GpuTransfer) { $start.Environment['UEVR_VULKAN_TEST_SOURCE'] = $EyeSource.ToLowerInvariant() }
 if ($Validate) {
+    if ($GpuTransfer) { $start.Environment['VK_LAYER_VALIDATE_SYNC'] = '1' }
     $start.Environment['VK_INSTANCE_LAYERS'] = 'VK_LAYER_KHRONOS_validation'
     $start.Environment['VK_LOADER_DEBUG'] = 'error,warn,layer'
 }
@@ -147,8 +169,9 @@ try {
     if ($MatchGameApi -and ($stdout.Result -split '\r?\n') -cnotcontains "Vulkan instance API requested: $api") {
         throw 'Simulator test did not confirm the requested game API.'
     }
-    if ($Validate -and $stderr.Result -notmatch 'Inserted device layer "VK_LAYER_KHRONOS_validation"') {
-        throw 'Khronos validation was not confirmed. Check Vulkan SDK and loader discovery.'
+    $expectedDevices = if ($GpuTransfer) { 2 } else { 1 }
+    if ($Validate -and [regex]::Matches($stderr.Result,'Inserted device layer "VK_LAYER_KHRONOS_validation"').Count -lt $expectedDevices) {
+        throw "Khronos validation was not confirmed on $expectedDevices device(s). Check Vulkan SDK and loader discovery."
     }
     if (($stdout.Result + $stderr.Result) -match 'Validation (Error|Warning)|VUID-') { throw 'Vulkan validation reported a problem.' }
     $status = Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
@@ -169,6 +192,20 @@ try {
     }
     $submitted = [int]$Matches[1]
     $confirmed = [int]$status.projectionSubmissions
+    if ($GpuTransfer -and ($stdout.Result -notmatch '(?m)^GPU handoff verified=90 planes=3 readback_bytes=2160\r?$' -or
+        $stdout.Result -notmatch "(?m)^Synthetic eye source=$EyeSource verified=90\r?$")) {
+        throw 'Incomplete GPU handoff or projection/quad verification.'
+    }
+    if ($ImGuiOverlay -or $GpuTransfer) {
+        $ui=Get-Content -Raw -LiteralPath "$dir\ui_flicker_status.json" | ConvertFrom-Json
+        if ($submitted -ne 90 -or ($ImGuiOverlay -and $stdout.Result -notmatch '(?m)^ImGui verified alpha/clear/input=90\r?$') -or
+            $status.lastLayerCount -ne 2 -or $status.anomalyCount -ne 0 -or $status.failedPaints -ne 0 -or
+            $ui.pid -ne $process.Id -or $ui.quadSubmittedFrames -lt 60 -or
+            $ui.freshCompositions -ne $ui.quadSubmittedFrames -or $ui.missingAfterProjection -ne 0 -or
+            $ui.lastQuadLayers -ne 1 -or $ui.compositionFailures -ne 0 -or $ui.anomalyCount -ne 0) {
+            throw "Incomplete projection / quad evidence. Inspect $dir."
+        }
+    }
     if ($ReplayFrame -and ($submitted -ne 90 -or $status.anomalyCount -ne 0 -or $status.failedPaints -ne 0)) {
         throw ("Desktop replay failed after byte verification: submitted=$submitted anomalies=$($status.anomalyCount) " +
                "failedPaints=$($status.failedPaints) reason=$($status.lastReason). Inspect the local simulator diagnostics.")

@@ -1,11 +1,105 @@
 # UEVR Vulkan: Win64 presentation and frame transfer diagnostics
 
-This is a diagnostic build, **not a Vulkan VR backend**. The explicit loader layer
+This is a diagnostic build, **not a general Vulkan headset release**. The explicit loader layer
 observes startup, queues and window-system presentation. By default it
-does not record commands or read pixels. Only the explicit Phase 2 snapshot
-test below adds a one-shot readback. No mode enables device extensions,
-changes game image usage or layouts, submits its own work, or calls
-OpenXR/OpenVR in the game. Do not inject UEVR for these tests.
+does not record commands or read pixels. The explicit Phase 2 snapshot
+adds a one-shot readback. The live simulator fixture also records temporary
+image transitions and copies, and submits completion fences. Neither enables
+device extensions, changes image creation flags or calls OpenXR/OpenVR in
+the game. Do not inject UEVR alongside the layer. The Development-only
+-BackendLayer test and the opt-in Epic menu observer replace the probe
+with the Vulkan-enabled UEVR backend itself. They use a separate simulator consumer,
+not the normal Framework, desktop injector, profile, or HMD compositor.
+
+## Renderer choice and Satisfactory
+
+Select the renderer in the game and restart it before loading a backend.
+There is no in-place DX/Vulkan device switch. An explicit Vulkan launch
+is never a request to start DXGI. The experimental backend checks the
+command line and, on modular FactoryGame builds, the owner of the active
+RHI's virtual table once at startup. A loaded D3D or Vulkan loader by itself
+is not sufficient. Unknown layouts never authorize a camera hook.
+
+* A verified DirectX renderer without a conflicting Vulkan flag follows
+  normal UEVR startup. The standard build does not contain this experiment.
+* Explicit Vulkan without authorization stops before Framework, DX hooks,
+  input and profile writes. No UEVR in-game overlay is expected. The initial
+  scope is **not** automatic detection of ini-selected Vulkan on every game.
+* Epic and Steam share the startup policy, not the authorization to use
+  private layouts. For a new distribution run Get-UEVRVulkanInventory.ps1
+  with -GameDirectory pointing at the game root or Engine\Binaries\Win64
+  in PowerShell 7. The JSON contains PE identities only. No DLL is loaded,
+  the game need not run, and the output contains no PDB paths or command
+  lines. The same changelist or file names are not proof of compatible code.
+* Standalone camera exercise: Epic CL 588266 only. Use a separate injector folder with
+  the experimental DLL and no active probe. Start at the menu with
+  -vulkan -emulatestereo -NoHMD -windowed -ResX=1280 -ResY=720. Run
+  Test-UEVRVulkanCamera.ps1 with -Backend (isolated DLL), -Consumer (test
+  simulator executable), -Simulator (portable simulator JSON) and
+  -AdapterUUID (32 lowercase hex characters from a previous capture).
+  Wait for the PID, then use that injector once on the matching process.
+  The temporary lease is bound to that game PID. The script exercises a
+  short pose excursion and return and requires confirmed hook restoration.
+  Camera-only means **zero** XR projection layers. Exit normally and remove
+  test launch options before returning to ordinary play.
+
+### Combined Epic camera and presentation check
+
+For the same reviewed build and flags, fully exit Epic first. From the
+staged vulkan-probe/Release directory in PowerShell 7, use the following
+**instead of** an injector. Only launch Satisfactory in this Epic session.
+The isolated backend watches metadata; the camera remains idle until
+the script claims a fresh PID-bound lease and signals the observer within
+five minutes of device creation. A missing lease, mismatched module, DX
+RHI, second backend or probe is not a fallback to injection.
+
+```powershell
+$test = .\Start-UEVRVulkanFactory.ps1 -GameDirectory 'D:\Games\Satisfactory' -CorrelatePresent
+# Launch Satisfactory in Epic and wait for the split menu.
+.\Test-UEVRVulkanCamera.ps1 -ObserverSession $test.ObserverSession -RequirePresentMarkers -Backend $test.Backend -Consumer '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json'
+```
+
+Omit both -CorrelatePresent and -RequirePresentMarkers for the original
+direct render-thread check. With them
+the test verifies SlateRHIRenderer, RHI, Engine and Core identities and
+temporarily observes just Slate's two present latency imports. It forwards
+both original calls. The camera and marker slots must be restored before
+success. A bounded journal correlates an exact pose request at **both**
+markers with one successful, generation-matched queue presentation. An
+RHI worker handoff is counted separately; it does not authorize pixels.
+Rejected or missing evidence, a stale catalog entry or a failed present
+cannot produce a match. The test independently checks the exported
+frame/request pairs against the simulator log and requires at least one
+acknowledged moving pose. This measures the presentation, not the completion
+of rendering or the ownership of the repeated right-eye draw.
+
+For a non-destructive UI comparison, let the menu settle, open Options
+without editing anything, close Options, and inspect the exit confirmation.
+Allow each state to settle for several frames. Compare the classic_sequence
+entries in the observer session, not a screenshot of the side-by-side
+desktop window. See [Compatibility.md](Compatibility.md) for field meanings
+and limitations. To require at least one menu-pattern sample during a
+verified camera move, add `-RequireSlateSamples` to the combined camera test.
+The script writes slate-observations.csv in its camera session. This is an
+offline join by presentation number, game frame and simulator request.
+A nearby frame, a camera move without a receipt or evidence from another
+swapchain generation cannot satisfy it. These summaries are metadata,
+not a Slate capture. Missing overlap is inconclusive, not a broken camera.
+
+To include menu changes made **after** the camera exercise, rerun just
+the report with the finished observer log (the one with backend_observer)
+and the matching camera session's stdout.log. No game or SDK required:
+
+~~~powershell
+.\Get-UEVRVulkanSlateReport.ps1 -Events (Get-Content -LiteralPath $observerLog) -SimulatorLines (Get-Content -LiteralPath $cameraLog) | Format-Table
+~~~
+
+Exit the game, fully quit this Epic instance, and reopen Epic normally
+afterward. This build has a known shutdown fault in RHIFinalizeContext
+even without the observer. Remove the stereo test flags before ordinary
+play. Neither camera check submits projections or changes the XR runtime.
+
+See [candidate titles and version boundaries](Compatibility.md).
 
 ## Build and launch
 
@@ -14,6 +108,22 @@ default, including in the regular release pipeline. Only ON builds need Vulkan
 SDK headers (`VULKAN_SDK` or `-DUEVR_VULKAN_INCLUDE_DIR=<SDK>/Include`).
 Build target `uevr-vulkan-layer` or `uevr`. The probe is separate from
 `bin/uevr`: use `<build>/vulkan-probe/Release` for a Release build.
+For the integrated test, build `uevr-vulkan-backend` in the same configuration.
+It stages a byte-identical copy of the backend under the reserved basename
+`UEVRBackendVulkan.dll` plus one explicit manifest in `vulkan-backend/Release`.
+The reserved name prevents the DirectX startup thread from starting during
+Vulkan loader discovery. Do not rename, register, or inject this copy.
+The launcher checks the copy against this build's backend before use.
+
+Do **not** bundle the SDK, `vulkan-1.dll`, a GPU driver or validation layers
+with the backend. The Windows graphics driver provides the loader. The
+probe and opt-in backend use Vulkan headers, not loader imports. The probe
+requires its own `UEVRVulkanProbe.dll` and matching `UEVRVulkanProbe.json`
+side by side before the game creates the instance. The launcher adds these
+only to the child environment. The ordinary DX package does not need them.
+The manual smoke and simulator targets link the loader import library;
+only the optional live GPU shader requires glslc at build time. Validated
+tests also require a discoverable Khronos validation layer at test time.
 
 In non-elevated x64 PowerShell 7, in that directory:
 
@@ -195,6 +305,165 @@ If independent byte verification passes but the simulator flags asymmetric
 brightness, inspect its local preview for one-sided desktop widgets. The
 test still fails; don't turn off the anomaly check to make it pass.
 
+## Live emulation test (not headset stereo)
+
+This manual test is restricted to the reviewed Win64 UE 5.8.4 Development
+UnrealGame binary by digest, in the Robot Wars fixture. It needs the Vulkan
+SDK validation layer, the standalone simulator target below and an isolated
+test save. Use the package's actual project argument and an unused userdir:
+
+~~~powershell
+$gameArgs = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
+    '-sm6','-NoHMD','-emulatestereo','-windowed','-ResX=1280','-ResY=720',
+    '-NoSaveConfig','-forcevulkandrawmarkers','-ini:Engine:[SystemSettings]:r.RDG.Events=3',
+    '-userdir=D:\Tests\NewRobotSession','-Seconds=45')
+.\Test-UEVRVulkanLive.ps1 -Exe 'D:\Package\Windows\Engine\Binaries\Win64\UnrealGame.exe' -ArgumentList $gameArgs -Consumer '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -DelaySeconds 20
+~~~
+
+* Use either -sm5 or -sm6. The delay only places a finite measurement
+  window after startup. It does not substitute for verifying the source.
+  A resize or source change after locking stops the channel. Restart the test.
+* VulkanHook requires a consistent named packed 10-bit intermediate, two
+  half-width tonemap draws in submission order, then a full-width Slate
+  ElementBatch and a matching acquired/submitted/presented image. Recording
+  and publication are separate: every displayed ticket must pass the checks
+  again. A rejected but submitted command retires without publication.
+* Copies bracket Slate dynamic rendering, outside the rendering scopes. The
+  layer restores the attachment layout. Two cached, coherent staging slots
+  are reused only after their own same-queue fences signal. No per-frame
+  device idle, game fence reuse or waiting for the simulator. Occupied slots
+  skip captures. The shared memory mailbox is local to this launch.
+* VulkanComponent uses a separate device on the same adapter. It verifies
+  GPU readbacks for both pre-Slate eyes and one full-width UI quad. It uses
+  the changed composited RGB with binary coverage, **not** an independent
+  alpha-correct Slate source. Translucent elements can retain the desktop
+  background. Default emulation uses Unreal's camera. With -Tracking the
+  simulator sends exact view pairs to the reviewed UnrealGame camera path;
+  add -ExerciseTracking for a controlled move and return. Acknowledged frame
+  labels and submitted images must agree. During slow game frames the
+  consumer can locate a fresh pose on a subsequent predicted interval
+  inside a bounded wait. It never substitutes that newer pose for the one
+  recorded with a received frame. Empty projections still fail the test.
+  On the test machine SM5 showed repeated late images with the normal
+  render-ahead setting. For an isolated comparison add
+  ,[SystemSettings]:r.OneFrameThreadLag=0 to the existing Engine ini
+  argument (same string, not a second override). This is not an automatic
+  setting or a recommendation to change other games. Do not relax the
+  150 ms pose limit to hide an over-budget result.
+  The simulator can save local diagnostic previews on anomalies.
+* The test requires 90 verified submissions, distinct-eye and UI evidence,
+  validation and independent simulator status. It is not a performance mode.
+  Always inspect game and consumer logs. If Unreal creates its debug
+  messenger with both masks empty, the default test fails. Optionally pass
+  -ControlDirectory for a matching no-probe launch with Khronos validation
+  and game-stdout.log, game-stderr.log and unreal.log. Only identical
+  messenger mask messages for the same engine and shader level are reported
+  as pre-existing; they remain warnings, not clean validation. No simulator
+  errors or differences from the control are allowed.
+* -SampleTransfer is diagnostic only. It still validates each frame identity
+  and submits all three copies every time. It reads back both eyes and the
+  quad together on the first, every fifteenth and last frame (7 sets).
+  All commands are issued on the bound queue before release. On frames
+  without readback the consumer waits for retirement after ending the XR
+  frame but before reusing buffers. This reduces verification traffic,
+  not game-side readback costs in the default CPU path.
+* -ImGuiOverlay on **Test-UEVRVulkanLive.ps1** converts the packed UI
+  preview to RGBA8 and layers premultiplied ImGui over each fresh quad.
+  Four control pixels check alpha, opaque output and the current/previous
+  cursor positions on that specific swapchain image. This is simulated input
+  and a clean overlay test, not UEVR's full Win32 in-game menu.
+* -GpuMailbox on the **live** launcher requires -Tracking -SampleTransfer
+  -ImGuiOverlay, a matching build of both processes and a compute-capable
+  graphics family. It is distinct from the synthetic -GpuTransfer below.
+  The game must already have enabled Win32 external memory, Win32 external
+  semaphores and timeline semaphores. No extension is enabled for the game.
+  No implicit fallback to the CPU path is allowed.
+
+  For the verified Robot Wars Development package only, add `-BackendLayer`
+  to the live GPU command. This requires the exact executable, one SM
+  selection, stereo emulation, NoHMD, Vulkan, the per-session GPU channel
+  and matching runtime identities. The test checks the loaded device layer,
+  camera owner, restoration and absence of the standalone UEVR probe.
+  `-NoRenderAhead` adds `r.OneFrameThreadLag=0` for just this process.
+  `-PropagateAlpha` separately requests `r.PostProcessing.PropagateAlpha=1`.
+  Both require a single existing Engine ini argument as in the example,
+  and check Unreal's own response. Neither is a default or a profile edit.
+  Alpha propagation changes scene alpha; it cannot isolate Slate or repair
+  a shader that is missing in one eye.
+
+  A tracked GPU packet over 150 ms old is retired locally before export;
+  an expired packet on receipt stops the channel. The producer does not
+  reuse an exported serial or assign a newer pose to old pixels. Inspect
+  `tracking_age` for the sum of request-to-Slate and Slate-to-present
+  intervals over n pairs. These include game queues and CPU timing; they
+  are not GPU timestamps or headset latency.
+
+  Example with the same fixture arguments and matching control logs:
+
+  ~~~powershell
+  .\Test-UEVRVulkanLive.ps1 -Exe 'D:\Package\Windows\Engine\Binaries\Win64\UnrealGame.exe' -ArgumentList $gameArgs -Consumer '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -DelaySeconds 15 -Tracking -ExerciseTracking -SampleTransfer -ImGuiOverlay -GpuMailbox -TranslucentPreview
+  ~~~
+
+  The game layer copies pre/post Slate into private device-local storage.
+  Only a matching presentation and exact pose permit a subsequent GPU copy
+  to the one dedicated export buffer. The consumer checks device and driver
+  UUIDs, allocation size, alignment and memory type. A launch-specific name
+  identifies the buffer and a separate timeline. Odd signals hand data to
+  the simulator; even signals return ownership. Each queue first confirms
+  its wait value has already been reached. There is no game queue wait
+  for a future XR frame. While busy the layer skips capture. Unexpected
+  serials, retirements, lost tracking and mismatches stop the GPU test.
+  Neither engine objects nor game handles are exported.
+
+  The consumer splits the packed image, computes the preview, and loads
+  ImGui over that output. No pixel data crosses the CPU mailbox. There are
+  still GPU copies and verification readbacks: both original planes and
+  all three acquired images on seven frames, and small overlay probes on
+  other frames. The diagnostic waits for fences; it is not a benchmark.
+  `pair_ms` includes waiting for the matching game image. `record_submit_ms`
+  includes acquiring XR images. `retire_ms` is a CPU interval, not GPU time.
+* -TranslucentPreview is a separate opt-in on -GpuMailbox only. On a
+  transparent A2 background and a changed RGB pixel with intermediate A2,
+  infer a premultiplied RGBA8 pixel within that alpha bucket. Fall back to
+  opaque coverage if the colors are incompatible. The CPU independently
+  recomposes every reconstructed sample against the original background
+  (within two 10-bit codes) and compares GPU output byte for byte before
+  ImGui. A2 has only four values. This is **not** lossless Slate extraction;
+  unchanged RGB, effects with additive blending and unknown background
+  alpha still need a separate authored UI source for full fidelity.
+* -ImGuiOverlay on Test-UEVRVulkanSimulator.ps1 is an independent synthetic
+  exercise. It draws premultiplied translucent ImGui to a separate RGBA8
+  quad. Four pixels check half coverage, opaque content, a cursor marker
+  and transparent clearing at the prior position of that same swapchain
+  image. It exercises button input, not the game's Win32 message loop.
+* -GpuTransfer uses the probed adapter, instance API and packed 10-bit
+  format, but **two fresh logical devices in the simulator process**. It
+  requires -Validate -MatchGameApi and a log showing enabled Win32 external
+  memory, semaphore and timeline support. It also requests synchronization
+  validation. No Windows registry or system runtime changes are required.
+  Example from the probe directory:
+
+  ```powershell
+  .\Test-UEVRVulkanSimulator.ps1 -Exe '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -ProbeLog 'D:\Run\presentation.log' -MatchGameApi -Validate -GpuTransfer -ImGuiOverlay
+  ```
+
+  `-EyeSource packed` (default) tests a side-by-side image. `separate`
+  uses independent eye targets in a single draw transaction. `sequential`
+  preserves the first eye before replacing the contents of the same
+  image in a second command buffer. These test transport, not the engine's
+  Native Fix or Synchronized Sequential renderer. No UEVR mode is changed.
+  The producer transfers a changing synthetic packed 1280x720 scene and
+  premultiplied RGBA8 layer into an unmapped dedicated device-local buffer.
+  Each side owns its own Vulkan objects. The shared payload moves via
+  OPAQUE_WIN32 memory, EXTERNAL ownership transfers and separate binary
+  ready/return semaphores. The XR device splits it into 640x720 projections
+  and one 1280x720 view-space quad. Two pixels per acquired image verify
+  the current serial, eye and UI coverage. With -ImGuiOverlay the freshly
+  copied quad is loaded, not cleared, and four more pixels verify blending
+  and cursor erasure against the changing background. This control waits
+  for verification fences; it is not a frame-time benchmark. This synthetic
+  control does not authorize cross-process transfer or any Shipping image.
+
 ## Coverage and boundaries
 
 The loader protocol has no UE version whitelist. A Windows-source survey
@@ -241,6 +510,9 @@ Use a Vulkan 1.1+ GPU, Win32 presentation, VK_EXT_debug_utils and the Vulkan
 Expect 1.0 and 1.1 instance lifetimes, four logical devices, eight labeled
 application images, eight labeled WSI images, eight matched presentations,
 replacement generations and normal teardown.
+Add `-RuntimeOnly` to that smoke command to exclude SDK paths in the child,
+verify the system loader and reject an active Khronos validation DLL. This
+switch cannot be used with a game. It does not uninstall anything.
 Also run with Khronos validation above and below the probe, and without the
 probe. A successful application exit alone does not pass the evidence checks.
 

@@ -2,12 +2,331 @@
 #include "ImageNames.hpp"
 #include "Readback.hpp"
 #include "SlateTrace.hpp"
+#include "VulkanComponent.hpp"
+#include "VulkanHook.hpp"
+#include "ClassicTrace.hpp"
+#include "FactoryCamera.hpp"
+#include "FactoryMarkers.hpp"
+#include "TransferPlan.hpp"
+#include "EyeTransfer.hpp"
+#include "Startup.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 
 using namespace uevr::vkprobe;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
+
+static int present_marker_tests() {
+    using Stage=PresentTimeline::Stage;
+    using Stamp=PresentTimeline::Stamp;
+    const Stamp begin{Stage::start,10,41,7,0,true}, enter{Stage::enter,12,900,3,0,true};
+    const Stamp leave{Stage::leave,12,900,3,0,true}, end{Stage::end,14,41,7,0,true};
+    auto run=[](std::initializer_list<Stamp> events) {
+        auto log=std::make_unique<PresentTimeline>();
+        for (const auto& e:events) log->record(e);
+        return log->finish();
+    };
+    // The GPU queue call need not happen on Slate's thread. Neither the
+    // presentation serial nor the newest game pose is a frame counter.
+    auto result=run({begin,enter,leave,end});
+    CHECK(result.brackets==1 && result.matched==1 && result.handoffs==1 && !result.unreliable);
+    CHECK(result.samples[0].frame==41 && result.samples[0].request==7 && result.samples[0].present==900);
+    auto bad=enter;
+    bad.recorded=40;
+    CHECK(!run({begin,bad,leave,end}).matched);
+    bad.recorded=41;
+    CHECK(run({begin,bad,leave,end}).matched==1);
+    bad=leave; bad.valid=false;
+    CHECK(!run({begin,enter,bad,end}).matched);
+    bad=leave; ++bad.key;
+    CHECK(!run({begin,enter,bad,end}).matched);
+    bad=leave; ++bad.thread;
+    CHECK(!run({begin,enter,bad,end}).matched);
+    bad=leave; ++bad.id;
+    CHECK(!run({begin,enter,bad,end}).matched);
+    bad=end; ++bad.id;
+    CHECK(!run({begin,enter,leave,bad}).matched);
+    bad=end; ++bad.key;
+    CHECK(run({begin,enter,leave,bad}).absent_pose==1 && !run({begin,enter,leave,bad}).matched);
+    bad=end; bad.key=0;
+    CHECK(!run({begin,enter,leave,bad}).matched);
+    CHECK(!run({enter,leave,end}).matched && !run({begin,enter,leave}).matched);
+    CHECK(!run({begin,enter,end,leave}).matched && !run({begin,leave,enter,end}).matched);
+    CHECK(!run({begin,begin,enter,leave,end}).matched);
+    CHECK(!run({begin,enter,leave,enter,leave,end}).matched);
+    CHECK(!run({begin,enter,leave,end,begin,enter,leave,end}).matched);
+    auto log=std::make_unique<PresentTimeline>();
+    log->count.store(1);
+    CHECK(log->finish().unreliable); // writer reserved but did not publish
+    log->count.store(PresentTimeline::capacity+1);
+    CHECK(log->finish().unreliable);
+
+    // Never overwrite a changed slot, including a lost race on slot two.
+    int a{},b{},x{},y{},other{};
+    void* table[]{&a,&other};
+    auto set=[&](bool enable){return FactoryMarkers::exchange(table,&a,&b,&x,&y,enable);};
+    CHECK(!set(true) && table[0]==&a && table[1]==&other);
+    table[1]=&b;
+    CHECK(set(true) && table[0]==&x && table[1]==&y);
+    table[0]=&other;
+    CHECK(!set(false) && table[0]==&other && table[1]==&b);
+    table[0]=&a;
+    CHECK(set(true) && set(false) && table[0]==&a && table[1]==&b);
+    CHECK(!FactoryMarkers::verified(0,0,0,0));
+
+    static uint64_t started{},ended{};
+    FactoryMarkers::original_start=[](uint64_t id){started=id;};
+    FactoryMarkers::original_end=[](uint64_t id){ended=id;};
+    auto& t=NativeTracking::get();
+    auto& pair=t.catalog[41%16].pair;
+    pair.frame=41;
+    pair.sample.sequence=7;
+    pair.sample.tick=GetTickCount64();
+    FactoryMarkers::recording.store(true);
+    FactoryMarkers::start(41);
+    FactoryMarkers::timeline.record(enter);
+    FactoryMarkers::timeline.record(leave);
+    FactoryMarkers::end(41);
+    CHECK(started==41 && ended==41 && FactoryMarkers::timeline.finish().matched==1);
+    pair.frame=57;
+    pair.sample.tick=GetTickCount64()-151;
+    FactoryMarkers::start(57);
+    FactoryMarkers::timeline.record({Stage::enter,12,901,3,0,true});
+    FactoryMarkers::timeline.record({Stage::leave,12,901,3,0,true});
+    FactoryMarkers::end(57);
+    CHECK(FactoryMarkers::timeline.finish().absent_pose==1 && FactoryMarkers::timeline.finish().matched==1);
+    FactoryMarkers::recording.store(false);
+    FactoryMarkers::start(58);
+    FactoryMarkers::end(58);
+    CHECK(started==58 && ended==58 && FactoryMarkers::timeline.count.load()==8);
+    pair={};
+    return 0;
+}
+
+static int startup_tests() {
+    constexpr StartupModules sat{true,true,false,false,ActiveRhi::vulkan};
+    const wchar_t* vk[]{L"Game.exe",L"-VULKAN",L"-EmulateStereo",L"-NoHMD",L"-dx12"};
+    const wchar_t* dx[]{L"Game.exe",L"-d3d11",L"-other=-vulkan"};
+    const wchar_t* fixture[]{L"UnrealGame.exe",L"-Vulkan",L"-emulatestereo",L"-NoHMD",L"-SM5",L"-sm6"};
+    for (int n = 0; n <= 6; ++n)
+        CHECK(LaunchFlags::parse(n, fixture).live_development() == (n == 5));
+    fixture[4] = L"-sm6";
+    CHECK(LaunchFlags::parse(5, fixture).live_development());
+    for (auto flag : {L"-d3d11",L"-dx12",L"-opengl",L"-vr",L"-nullrhi"}) {
+        fixture[5] = flag;
+        CHECK(!LaunchFlags::parse(6, fixture).live_development());
+        CHECK(startup_route(sat,6,fixture)==Startup::quarantine);
+    }
+    fixture[5]=L"-sm5";
+    CHECK(startup_route(sat,6,fixture)==Startup::quarantine);
+    {
+        FactoryCamera observer;
+        DWORD thread=GetCurrentThreadId();
+        uint64_t frame=212;
+        observer.render_thread=&thread;
+        observer.render_frame=&frame;
+        CHECK(observer.owner_frame()==0);
+        observer.active.store(true);
+        CHECK(observer.owner_frame()==frame);
+        uint64_t other=1;
+        std::thread worker([&]{other=observer.owner_frame();});
+        worker.join();
+        CHECK(other==0);
+        observer.cancel();
+        CHECK(observer.owner_frame()==0);
+    }
+    CHECK(!LaunchFlags::parse(4, nullptr).live_development());
+    CHECK(startup_route({},2,vk)==Startup::quarantine);
+    CHECK(startup_route({true},4,vk)==Startup::quarantine);
+    CHECK(startup_route(sat,1,vk)==Startup::quarantine);
+    CHECK(startup_route(sat,2,vk)==Startup::quarantine);
+    CHECK(startup_route(sat,3,vk)==Startup::quarantine);
+    CHECK(startup_route(sat,4,vk)==Startup::camera);
+    CHECK(startup_route(sat,5,vk)==Startup::quarantine);
+    CHECK(startup_route({true,true},4,vk)==Startup::quarantine);
+    CHECK(startup_route({true,true,true,false,ActiveRhi::vulkan},1,dx)==Startup::quarantine);
+    CHECK(startup_route({true,true,true,false,ActiveRhi::vulkan},4,vk)==Startup::camera);
+    CHECK(startup_route({true,true,true,false,ActiveRhi::directx},1,dx)==Startup::ordinary);
+    CHECK(startup_route({true,true,true,false,ActiveRhi::directx},4,vk)==Startup::quarantine);
+    const auto host = GetModuleHandleW(nullptr);
+    const void* table = L"readonly";
+    const void* object = &table;
+    CHECK(active_rhi(&object,host,nullptr,nullptr)==ActiveRhi::vulkan);
+    CHECK(active_rhi(&object,nullptr,host,nullptr)==ActiveRhi::directx);
+    CHECK(active_rhi(&object,nullptr,nullptr,host)==ActiveRhi::directx);
+    CHECK(active_rhi(nullptr,host,nullptr,nullptr)==ActiveRhi::unknown);
+    table = &object;
+    CHECK(active_rhi(&object,host,nullptr,nullptr)==ActiveRhi::unknown);
+    object = nullptr;
+    CHECK(active_rhi(&object,host,nullptr,nullptr)==ActiveRhi::unknown);
+    CHECK(startup_route({true,true,true},4,vk)==Startup::quarantine);
+    CHECK(startup_route({true,true,true},1,dx)==Startup::quarantine);
+    CHECK(startup_route({true,true,false},3,dx)==Startup::quarantine);
+    CHECK(startup_route({true,false,false,true},1,dx)==Startup::quarantine);
+    CHECK(startup_route({true,true,false,true},4,vk)==Startup::quarantine);
+    CHECK(startup_route({true,true,true},3,dx)==Startup::ordinary);
+    CHECK(startup_route({true},3,dx)==Startup::ordinary);
+    CHECK(startup_route({true},1,dx)==Startup::ordinary);
+    CHECK(startup_route({},0,nullptr)==Startup::ordinary);
+    CHECK(startup_route(sat,0,nullptr)==Startup::quarantine);
+    return 0;
+}
+
+static int gpu_mailbox_tests() {
+    CHECK(!SlatePreview::partial(0,1));
+    CHECK(!SlatePreview::partial(0,0xc0000123));
+    CHECK(!SlatePreview::partial(0x40000000,0x80000001));
+    CHECK(!SlatePreview::partial(1023,0x40000000));
+    CHECK(!SlatePreview::partial(0,0x400003ff));
+    CHECK(!SlatePreview::partial(123,0x4000007b));
+    CHECK(SlatePreview::partial(0,0x40000155)==0x55000055);
+    CHECK(SlatePreview::partial(1023,0x80000155)==0xaa000000);
+    CHECK(!SlatePreview::reproduces(0,0x40000155,0x55000056));
+    // Every possible one-channel background and composite, both nontrivial
+    // A2 buckets. Never return illegal premultiplied color or cross a bucket.
+    for (unsigned a:{1u,2u}) {
+        unsigned accepted{};
+        for (unsigned x=0;x<1024;++x) for (unsigned y=0;y<1024;++y) {
+            const auto base=x|(x<<10)|(x<<20);
+            const auto out=y|(y<<10)|(y<<20)|(a<<30);
+            const auto pixel=SlatePreview::partial(base,out);
+            if (!pixel) continue;
+            ++accepted;
+            CHECK(((pixel>>24)+42)/85==a && SlatePreview::reproduces(base,out,pixel));
+        }
+        CHECK(accepted>100000);
+    }
+    CHECK(!GpuOffer::ready(0) && !GpuOffer::ready(1) && !GpuOffer::ready(UINT64_MAX));
+    CHECK(!LiveGpu::expected(1,0,0,true) && !LiveGpu::expected(2,0,0,false));
+    uint64_t writer{},reader{};
+    for (uint64_t serial=2;serial<=92;++serial) {
+        const auto value=GpuOffer::ready(serial);
+        CHECK(LiveGpu::expected(serial,writer,reader,true));
+        CHECK(!LiveGpu::expected(serial+1,writer,reader,true));
+        CHECK(!LiveGpu::expected(serial,writer,reader+1,true));
+        writer=value;
+        CHECK(!LiveGpu::expected(serial,writer,reader,true));
+        CHECK(LiveGpu::expected(serial,reader,writer,false));
+        CHECK(!LiveGpu::expected(serial,reader,writer-1,false));
+        reader=writer+1;
+        CHECK(!LiveGpu::expected(serial,reader,writer,false));
+    }
+    VkMemoryRequirements req{LiveGpu::bytes,256,4};
+    GpuOffer offer{req.size,req.alignment,2};
+    uint8_t driver[VK_UUID_SIZE]{};
+    CHECK(LiveGpu::accepts(offer,req,3,driver));
+    CHECK(!LiveGpu::accepts(offer,req,2,driver));
+    driver[1]=1;
+    CHECK(!LiveGpu::accepts(offer,req,3,driver));
+    driver[1]=0;
+    offer.size-=4;
+    CHECK(!LiveGpu::accepts(offer,req,3,driver));
+    offer.size=req.size;
+    offer.type=0;
+    CHECK(!LiveGpu::accepts(offer,req,3,driver));
+    const char* names[]{VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
+    VkPhysicalDeviceTimelineSemaphoreFeatures t{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&t};
+    ci.ppEnabledExtensionNames=names;
+    ci.enabledExtensionCount=3;
+    CHECK(!GpuPublisher::eligible(VK_API_VERSION_1_3,ci));
+    t.timelineSemaphore=VK_TRUE;
+    CHECK(GpuPublisher::eligible(VK_API_VERSION_1_1,ci));
+    ci.enabledExtensionCount=2;
+    CHECK(!GpuPublisher::eligible(VK_API_VERSION_1_1,ci));
+    CHECK(GpuPublisher::eligible(VK_API_VERSION_1_3,ci));
+    ci.enabledExtensionCount=1;
+    CHECK(!GpuPublisher::eligible(VK_API_VERSION_1_3,ci));
+    return 0;
+}
+
+static int tracking_tests() {
+    for (unsigned minor=8; minor<=27; ++minor)
+        CHECK(stereo_abi(4,minor)==(minor<18 ? StereoABI::pass_fov_float : StereoABI::pass_float));
+    for (unsigned minor=0; minor<=9; ++minor) CHECK(stereo_abi(5,minor)==StereoABI::index_double);
+    CHECK(stereo_abi(6,0)==StereoABI::unknown && stereo_abi(4,28)==StereoABI::unknown);
+    const auto exe = uintptr_t(GetModuleHandleW(nullptr));
+    CHECK(!StereoLayout::development(exe).ready());
+    CHECK(!StereoLayout::factory(exe,exe,exe,exe).ready());
+    CHECK(refresh_prediction(1000,11000000,10)==0);
+    CHECK(refresh_prediction(1000,11000000,23)==22001000);
+    CHECK(!refresh_prediction(1000,0,11) && !refresh_prediction(1000,-1,9));
+    CHECK(!refresh_prediction(1000,11000000,150) && !refresh_prediction(INT64_MAX,1,1));
+    CHECK(refresh_prediction(1000,11000000,150,true)==143001000);
+    CHECK(!refresh_prediction(1000,11000000,250,true));
+    TrackingSample s{1, 1000, 5000};
+    CHECK(!fresh_pose(0,1) && !fresh_pose(1000,999) && !fresh_pose(1000,1151));
+    CHECK(fresh_pose(1000,1000) && fresh_pose(1000,1150));
+    for (unsigned i = 0; i != 2; ++i)
+        s.eyes[i] = {i ? .032f : -.032f, 1.7f, 0, 0,0,0,1, -.9f,.7f,.8f,-.6f};
+    s.origin[1] = 1.7f;
+    CHECK(s.valid());
+    Rotation r{};
+    Location p{10,100,200};
+    CHECK(transform_view(s, 0, 100, r, p));
+    CHECK(std::abs(p.y-96.8)<1e-5 && p.x==10 && p.z==200 && r.yaw==0);
+    r.yaw=90;
+    CHECK(transform_view(s, 1, 50, r, p));
+    CHECK(std::abs(p.x-8.4)<1e-5 && std::abs(r.yaw-90)<1e-5);
+    CHECK(!transform_view(s, 2, 100, r, p) && !transform_view(s, 1, 0, r, p));
+    auto turn = s;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        turn = s;
+        auto& e = turn.eyes[0];
+        e.qw = std::cos(glm::radians(15.f));
+        (axis==0 ? e.qx : axis==1 ? e.qy : e.qz) = std::sin(glm::radians(15.f));
+        r = {};
+        CHECK(transform_view(turn, 0, 100, r, p));
+        CHECK(std::abs((axis==0 ? r.pitch : axis==1 ? -r.yaw : -r.roll)-30)<1e-4);
+    }
+    Projection proj{};
+    CHECK(!project_view(s, 0, proj));
+    proj.m[2][3] = 1;
+    proj.m[3][2] = 10;
+    CHECK(project_view(s, 0, proj));
+    CHECK(proj.m[2][3]==1 && proj.m[3][2]==10 && proj.m[2][0]>0 && proj.m[2][1]<0);
+    CHECK(std::abs(std::tan(-.9)*proj.m[0][0]+proj.m[2][0]+1)<1e-6);
+    CHECK(std::abs(std::tan(.8)*proj.m[1][1]+proj.m[2][1]-1)<1e-6);
+    for (int i=0; i<4; ++i) {
+        auto bad = s;
+        if (i==0) bad.eyes[0].qx = NAN;
+        if (i==1) bad.eyes[1].up = 0;
+        if (i==2) bad.eyes[0].x = bad.eyes[1].x;
+        if (i==3) bad.origin[2] = INFINITY;
+        CHECK(!bad.valid() && !transform_view(bad, 1, 100, r, p) && !project_view(bad, 0, proj));
+    }
+    PoseHistory history{};
+    TrackedPair pair{s,42};
+    CHECK(!history.accept(pair,1001));
+    history.remember(s);
+    CHECK(!history.accept(pair,999) && !history.accept(pair,1151));
+    auto mixed = pair;
+    mixed.sample.eyes[1].right += .01f;
+    CHECK(!history.accept(mixed,1010));
+    CHECK(history.accept(pair,1020) && !history.accept(pair,1021));
+    ++pair.frame;
+    s.sequence += 18;
+    history.remember(s);
+    CHECK(history.accept(pair,1149));
+    ++pair.frame;
+    s.sequence = pair.sample.sequence + PoseHistory::capacity;
+    history.remember(s);
+    CHECK(!history.accept(pair,1021));
+    auto mailbox = std::make_unique<LiveFrame>();
+    CHECK(mailbox->exchange_pose(s,true));
+    TrackingSample copy{};
+    CHECK(mailbox->exchange_pose(copy,false) && copy.sequence == s.sequence);
+    mailbox->pose_lock = 1;
+    CHECK(!mailbox->exchange_pose(copy,false));
+    TrackedPair ack{};
+    CHECK(mailbox->camera_pair(pair,true) && mailbox->camera_pair(ack,false));
+    CHECK(ack.frame==pair.frame && !mailbox->rendered.frame && mailbox->state==LiveFrame::available);
+    mailbox->camera_lock=1;
+    CHECK(!mailbox->camera_pair(pair,true));
+    return 0;
+}
 
 static int slate_tests() {
     auto trace = std::make_unique<SlateTrace>();
@@ -36,6 +355,412 @@ static int slate_tests() {
     vi.format = ci.format;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     trace->create(*names, vi, view);
+    {
+        auto c = std::make_unique<ClassicTrace>();
+        c->swapchain({1280,720},0,nullptr);
+        CHECK(ClassicTrace::slice(*src,vi)=='0');
+        auto alt=vi;
+        alt.subresourceRange.levelCount=VK_REMAINING_MIP_LEVELS;
+        alt.subresourceRange.layerCount=VK_REMAINING_ARRAY_LAYERS;
+        alt.components.b=VK_COMPONENT_SWIZZLE_B;
+        CHECK(ClassicTrace::slice(*src,alt)=='0');
+        alt.components.b=VK_COMPONENT_SWIZZLE_R;
+        CHECK(ClassicTrace::slice(*src,alt)=='V');
+        alt=vi;
+        alt.format=VK_FORMAT_B8G8R8A8_UNORM;
+        CHECK(ClassicTrace::slice(*src,alt)=='V');
+        alt=vi;
+        alt.subresourceRange.baseArrayLayer=1;
+        CHECK(ClassicTrace::slice(*src,alt)=='L');
+        auto layered=*src;
+        layered.layers=2;
+        CHECK(ClassicTrace::slice(layered,vi)=='?');
+        c->view(*names,vi,view);
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.attachmentCount=1;
+        fb.pAttachments=&view;
+        VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        info.framebuffer=reinterpret_cast<VkFramebuffer>(uintptr_t{77});
+        info.renderArea.extent={1280,720};
+        c->framebuffer(info.framebuffer,fb);
+        const VkViewport left{0,720,640,-720,0,1}, right{640,720,640,-720,0,1};
+        const VkRect2D crop0{{0,0},{640,720}}, crop1{{640,0},{640,720}};
+        info.renderPass=reinterpret_cast<VkRenderPass>(uintptr_t{81});
+        VkAttachmentDescription2 color{VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2};
+        color.initialLayout=color.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.samples=VK_SAMPLE_COUNT_1_BIT;
+        color.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+        color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkAttachmentReference2 ref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2};
+        ref.layout=color.initialLayout;
+        VkSubpassDescription2 sub{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
+        sub.colorAttachmentCount=1;
+        sub.pColorAttachments=&ref;
+        VkRenderPassCreateInfo2 ci2{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+        ci2.attachmentCount=ci2.subpassCount=1;
+        ci2.pAttachments=&color;
+        ci2.pSubpasses=&sub;
+        const auto pipeline=reinterpret_cast<VkPipeline>(uintptr_t{82});
+        c->render_pass(info.renderPass,ci2);
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask=15;
+        VkPipelineColorBlendStateCreateInfo output{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        output.attachmentCount=1;
+        output.pAttachments=&blend;
+        VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gp.renderPass=info.renderPass;
+        gp.pRasterizationState=&raster;
+        gp.pColorBlendState=&output;
+        VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount=2;
+        dyn.pDynamicStates=states;
+        gp.pDynamicState=&dyn;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(c->blends.find(pipeline) && c->blends.find(pipeline)->color=='W');
+        CHECK(c->blends.find(pipeline)->vertices=='?');
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        for (auto& stage:stages) stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage=VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].stage=VK_SHADER_STAGE_MESH_BIT_EXT;
+        gp.pStages=stages;
+        gp.stageCount=2;
+        // Ignored fields must not be dereferenced by the observer.
+        gp.pVertexInputState=reinterpret_cast<const VkPipelineVertexInputStateCreateInfo*>(uintptr_t{1});
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(c->blends.find(pipeline)->vertices=='?');
+        stages[1].stage=VK_SHADER_STAGE_VERTEX_BIT;
+        states[0]=VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(!c->blends.find(pipeline));
+        states[0]=VK_DYNAMIC_STATE_VIEWPORT;
+        VkPipelineVertexInputStateCreateInfo inputs{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        gp.pVertexInputState=&inputs;
+        CHECK(ClassicTrace::vertex_layout(gp)=='Z');
+        VkVertexInputBindingDescription binding{0,44,VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attributes[]{
+            {0,0,VK_FORMAT_R32G32B32A32_SFLOAT,0},{1,0,VK_FORMAT_R32G32_SFLOAT,16},
+            {2,0,VK_FORMAT_R32G32_SFLOAT,24},{3,0,VK_FORMAT_B8G8R8A8_UNORM,32},
+            {4,0,VK_FORMAT_B8G8R8A8_UNORM,36},{5,0,VK_FORMAT_R16G16_UINT,40}};
+        inputs.vertexBindingDescriptionCount=1;
+        inputs.pVertexBindingDescriptions=&binding;
+        inputs.vertexAttributeDescriptionCount=6;
+        inputs.pVertexAttributeDescriptions=attributes;
+        CHECK(ClassicTrace::vertex_layout(gp)=='S');
+        inputs.vertexAttributeDescriptionCount=4;
+        CHECK(ClassicTrace::vertex_layout(gp)=='s');
+        attributes[3].format=VK_FORMAT_R8G8B8A8_UNORM;
+        CHECK(ClassicTrace::vertex_layout(gp)=='?');
+        attributes[3].format=VK_FORMAT_B8G8R8A8_UNORM;
+        inputs.vertexAttributeDescriptionCount=6;
+        std::swap(attributes[3],attributes[5]);
+        CHECK(ClassicTrace::vertex_layout(gp)=='S');
+        attributes[3].location=63;
+        CHECK(ClassicTrace::vertex_layout(gp)=='?');
+        attributes[3].location=5;
+        binding.inputRate=VK_VERTEX_INPUT_RATE_INSTANCE;
+        CHECK(ClassicTrace::vertex_layout(gp)=='?');
+        binding.inputRate=VK_VERTEX_INPUT_RATE_VERTEX;
+        inputs.vertexAttributeDescriptionCount=2;
+        CHECK(ClassicTrace::vertex_layout(gp)=='?');
+        binding.stride=32;
+        CHECK(ClassicTrace::vertex_layout(gp)=='F');
+        inputs.vertexAttributeDescriptionCount=1;
+        CHECK(ClassicTrace::vertex_layout(gp)=='p');
+        ++attributes[0].offset;
+        CHECK(ClassicTrace::vertex_layout(gp)=='?');
+        --attributes[0].offset;
+        inputs.vertexAttributeDescriptionCount=2;
+        CHECK(ClassicTrace::composition(blend,'W')=='W');
+        blend.blendEnable=VK_TRUE;
+        blend.srcColorBlendFactor=VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        CHECK(ClassicTrace::composition(blend,'P')=='X');
+        blend.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        blend.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE;
+        CHECK(ClassicTrace::composition(blend,'P')=='P');
+        blend.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;
+        blend.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        CHECK(ClassicTrace::composition(blend,'A')=='A');
+        blend.alphaBlendOp=VK_BLEND_OP_SUBTRACT;
+        CHECK(ClassicTrace::composition(blend,'A')=='X');
+        blend.alphaBlendOp=VK_BLEND_OP_ADD;
+        CHECK(ClassicTrace::combine('P','A')=='B' && ClassicTrace::combine('B','A')=='B');
+        CHECK(ClassicTrace::combine('W','A')=='X' && ClassicTrace::combine('B','?')=='?');
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(c->blends.find(pipeline) && c->blends.find(pipeline)->color=='P');
+        raster.rasterizerDiscardEnable=VK_TRUE;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(!c->blends.find(pipeline));
+        raster.rasterizerDiscardEnable=VK_FALSE;
+        blend.colorWriteMask=VK_COLOR_COMPONENT_A_BIT;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(c->blends.find(pipeline) && c->blends.find(pipeline)->color=='N');
+        blend.colorWriteMask=15;
+        blend.srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA;
+        c->graphics_pipeline(pipeline,gp);
+        const ClassicTrace::Indices screen{reinterpret_cast<VkBuffer>(uintptr_t{400}),64,VK_INDEX_TYPE_UINT16};
+        auto batch=screen;
+        batch.offset+=256;
+        CHECK(ClassicTrace::geometry(screen,3,1,true,6,0,0)=='T');
+        CHECK(ClassicTrace::geometry({},3,1,true,6,0,0)=='?');
+        CHECK(ClassicTrace::geometry(screen,3,1,true,0,0,0)=='I');
+        CHECK(ClassicTrace::geometry(screen,3,1,true,6,1,0)=='I');
+        CHECK(ClassicTrace::geometry(screen,3,1,true,6,0,1)=='I');
+        CHECK(ClassicTrace::geometry(screen,3,2,true,6,0,0)=='I');
+        CHECK(ClassicTrace::geometry({screen.buffer,64,VK_INDEX_TYPE_UINT32},3,1,true,6,0,0)=='I');
+        c->recording(tone);
+        c->bind(tone,pipeline);
+        c->begin(tone,info);
+        c->viewport(tone,&left);
+        c->scissor(tone,&crop0);
+        c->index(tone,screen);
+        c->draw(tone,3,1,true,6);
+        const auto left_pass=c->end(tone);
+        CHECK(left_pass.attachment=='L' && left_pass.pipeline==pipeline && left_pass.draw_count==1);
+        auto half=left_pass;
+        half.area=crop0;
+        CHECK(ClassicTrace::area(half)=='L');
+        half.area=crop1;
+        CHECK(ClassicTrace::area(half)=='R');
+        half.area.offset.y=1;
+        CHECK(ClassicTrace::area(half)=='X');
+        c->begin(tone,info);
+        c->viewport(tone,&right);
+        c->scissor(tone,&crop1);
+        c->index(tone,screen);
+        c->draw(tone,3,1,true,6);
+        CHECK(c->end(tone).pipeline==pipeline);
+        VkSubmitInfo same{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        same.commandBufferCount=1;
+        same.pCommandBuffers=&tone;
+        c->submitting(queue,1,&same);
+        auto pair=c->presenting(queue);
+        CHECK(!std::strcmp(pair.colors,"AA"));
+        CHECK(!std::strcmp(pair.shapes,"TT") && !std::strcmp(pair.streams,"AA") &&
+              !std::strcmp(pair.views,"AA") && !std::strcmp(pair.commands,"AA") && !std::strcmp(pair.alpha,"YY"));
+        CHECK(!std::strcmp(pair.order,"LR") && !std::strcmp(pair.loads,"LL") &&
+              !std::strcmp(pair.counts,"11") && !std::strcmp(pair.pipelines,"AA"));
+        CHECK(!std::strcmp(pair.vertices,"FF"));
+        CHECK(!std::strcmp(pair.slices,"00") && !std::strcmp(pair.areas,"FF") &&
+              !std::strcmp(pair.compositing,"AA") && !std::strcmp(pair.slate,".."));
+        // A mixed pass cannot be called wholly Slate from the first PSO,
+        // even when both use the same source-over factors.
+        const auto ui=reinterpret_cast<VkPipeline>(uintptr_t{4000});
+        *c->blends.find(ui,true)={'P','Y',true,'s','P'};
+        c->recording(tone);
+        c->begin(tone,info);
+        c->bind(tone,ui);
+        c->viewport(tone,&left);
+        c->draw(tone,6,1,true);
+        c->bind(tone,pipeline);
+        c->draw(tone,3,1,true);
+        c->end(tone);
+        c->submitting(queue,1,&same);
+        auto mixed_layout=c->presenting(queue);
+        CHECK(!std::strcmp(mixed_layout.slate,"M") && !std::strcmp(mixed_layout.compositing,"B") &&
+              !std::strcmp(mixed_layout.vertices,"?"));
+        color.finalLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        c->render_pass(info.renderPass,ci2);
+        CHECK(!c->attachments.find(info.renderPass));
+        VkPipelineFragmentShadingRateStateCreateInfoKHR rate{
+            VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+        gp.pNext=&rate;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(c->blends.find(pipeline) && c->blends.find(pipeline)->color=='A');
+        CHECK(!c->attachments.find(info.renderPass)); // PSO is not an attachment lifetime.
+        rate.pNext=&output;
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(!c->blends.find(pipeline) && c->unknown_extension==1);
+        gp.pNext=nullptr;
+        sub.colorAttachmentCount=0;
+        c->render_pass(info.renderPass,ci2);
+        c->graphics_pipeline(pipeline,gp);
+        CHECK(!c->blends.find(pipeline) && c->missing_pass==1);
+        sub.colorAttachmentCount=1;
+        c->render_pass(info.renderPass,ci2);
+        c->graphics_pipeline(pipeline,gp);
+        const auto second=reinterpret_cast<VkPipeline>(uintptr_t{83});
+        blend.colorWriteMask=7;
+        binding.stride=44;
+        inputs.vertexAttributeDescriptionCount=6;
+        c->graphics_pipeline(second,gp);
+        // Distinguish a different binding on the same VkBuffer, even if
+        // every observed draw covers an identical right-eye rectangle.
+        c->recording(tone);
+        c->bind(tone,pipeline);
+        c->viewport(tone,&left);
+        c->scissor(tone,&crop0);
+        c->begin(tone,info);
+        c->index(tone,screen);
+        c->draw(tone,3,1,true,6);
+        c->end(tone);
+        c->viewport(tone,&right);
+        c->scissor(tone,&crop1);
+        c->bind(tone,second);
+        c->begin(tone,info);
+        c->index(tone,batch);
+        c->draw(tone,3,1,true,0);
+        c->end(tone);
+        c->bind(tone,pipeline);
+        c->begin(tone,info);
+        c->index(tone,screen);
+        c->draw(tone,3,1,true,6);
+        c->end(tone);
+        c->submitting(queue,1,&same);
+        const auto triple=c->presenting(queue);
+        CHECK(!std::strcmp(triple.order,"LRR") && !std::strcmp(triple.shapes,"TIT") &&
+              !std::strcmp(triple.streams,"ABA") && !std::strcmp(triple.alpha,"YNY"));
+        CHECK(triple.invalid && triple.repeated==2);
+        CHECK(!std::strcmp(triple.vertices,"FSF"));
+        c->begin(tone,info);
+        c->draw(tone,3,1,true,6);
+        c->bind(tone,second);
+        c->draw(tone,6,1,true);
+        CHECK(c->end(tone).vertices=='?');
+        c->bind(tone,pipeline);
+        CHECK(!triple.recorded_frame());
+        ClassicTrace::Sequence stamps{};
+        ClassicTrace::Event draw{52,1,1,1};
+        draw.owner_frame=27;
+        stamps.append(queue,draw);
+        draw.draws=draw.triangles=2;
+        stamps.append(queue,draw);
+        CHECK(stamps.recorded_frame()==27);
+        auto gap=stamps;
+        gap.append(queue,{52,4,0,12});
+        CHECK(!gap.recorded_frame() && gap.tagged==2 && gap.pass_count==3);
+        draw.owner_frame=28;
+        stamps.append(queue,draw);
+        CHECK(!stamps.recorded_frame() && stamps.mixed_frames);
+        c->begin(tone,info);
+        c->draw(tone,3,1,true,6);
+        CHECK(c->end(tone).shape=='?');
+        c->begin(tone,info);
+        c->index(tone,screen);
+        c->draw(tone,3,1,true,6);
+        c->index(tone,batch);
+        c->draw(tone,3,1,true,6);
+        CHECK(!c->end(tone).indices);
+        // A static PSO invalidates earlier dynamic viewport evidence.
+        const auto fixed=reinterpret_cast<VkPipeline>(uintptr_t{84});
+        gp.pDynamicState=nullptr;
+        c->graphics_pipeline(fixed,gp);
+        c->bind(tone,fixed);
+        c->bind(tone,pipeline);
+        c->begin(tone,info);
+        c->draw(tone,3,1,true,6);
+        CHECK(c->end(tone).draws==8);
+        // Recycled view handles cannot revive the previous framebuffer.
+        c->view(*names,vi,view);
+        c->begin(tone,info);
+        CHECK(!c->end(tone).cmd);
+        c->framebuffer(info.framebuffer,fb);
+        c->stats={};
+        c->recording(tone);
+        c->begin(tone,info);
+        c->viewport(tone,&left);
+        c->viewport(tone,&right);
+        CHECK(c->end(tone).flags==3 && !c->end(tone).cmd);
+        CHECK(c->stats.left==1 && c->stats.right==1 && !c->stats.full);
+        c->recording(tone);
+        c->bind(tone,pipeline);
+        c->viewport(tone,&left);
+        c->scissor(tone,&crop0);
+        c->begin(tone,info);
+        c->draw(tone,3,1,false);
+        c->bind(tone,second);
+        c->viewport(tone,&right);
+        c->draw(tone,3,1,true);
+        c->scissor(tone,&crop1);
+        c->draw(tone,6,1,true);
+        auto combined=c->end(tone);
+        CHECK(combined.flags==2 && combined.draws==3 && combined.paired_scissors==3);
+        CHECK(combined.triangles==1 && combined.indexed==2 && !combined.pipeline && combined.attachment=='?');
+        for(unsigned i=0;i<4;++i) CHECK(c->report(combined));
+        CHECK(!c->report(combined));
+        c->recording(tone);
+        c->begin(tone,info);
+        c->draw(tone,3,1,false);
+        CHECK(c->end(tone).draws==8);
+        c->recording(present);
+        c->copy(present,52);
+        c->recording(slate);
+        c->dynamic.find(slate)->add({52,4,0,35});
+        c->recording(tone);
+        c->dynamic.find(tone)->add({52,1,1,1});
+        c->dynamic.find(tone)->add({52,2,2,1});
+        VkCommandBuffer order[]{tone,slate,present};
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount=3;
+        submit.pCommandBuffers=order;
+        c->submitting(queue,1,&submit);
+        const auto ordered=c->presenting(queue);
+        CHECK(!ordered.invalid && ordered.halves==3 && ordered.copied &&
+              ordered.full_after==1 && ordered.indexed_after==35 && !ordered.extra);
+        CHECK(!ordered.repeated && !std::strcmp(ordered.order,"LRFC"));
+        CHECK(!c->presenting(queue).source);
+        // Same aggregate counts as the Epic menu. A second right pass
+        // cannot be resolved just by choosing the last triangle.
+        ClassicTrace::Sequence menu{};
+        for (auto mask : {1u,2u,2u}) menu.append(queue,{52,mask,mask,1});
+        for (auto n : {3u,17u,9u}) menu.append(queue,{52,4,0,n});
+        for (unsigned i=0;i<3;++i) menu.append(queue,{52,8,0,1});
+        menu.append(queue,{52,0,0,0,true});
+        CHECK(menu.invalid && menu.repeated==2 && menu.pass_count==9 && menu.halves==3 &&
+              menu.full_after==3 && menu.indexed_after==29 && menu.extra==3 && menu.copied);
+        CHECK(!std::strcmp(menu.order,"LRRFFFXXXC"));
+        ClassicTrace::Sequence intro{};
+        intro.append(queue,{52,4,0,3});
+        unsigned reports{};
+        for (unsigned i=1;i<12000;++i) {
+            c->presents=i;
+            reports+=c->report(intro);
+        }
+        CHECK(reports==2 && c->report(menu));
+        // An idle menu must not exhaust Options/return samples. The
+        // repeated-right veto is independent of the diagnostic budget.
+        for (unsigned i=0;i<12000;++i) {
+            ++c->presents;
+            c->report(menu);
+        }
+        CHECK(c->summaries[2]==12 && !c->changes);
+        auto options=menu;
+        options.slate[3]='S';
+        CHECK(!c->report(options) && !c->report(menu));
+        CHECK(!c->report(options) && !c->report(options) && !c->report(intro));
+        for (unsigned i=0;i<16;++i) {
+            const auto& next=(i%2) ? menu : options;
+            CHECK(!c->report(next) && !c->report(next));
+            CHECK(c->report(next)==(i<12));
+            CHECK(!c->report(next) && next.invalid && next.repeated==2);
+        }
+        CHECK(c->changes==12);
+        for (unsigned i=0;i<30;++i) intro.append(queue,{52,4,0,3});
+        CHECK(intro.invalid && std::strlen(intro.order)==sizeof(intro.order)-1);
+        std::swap(order[0],order[2]);
+        c->submitting(queue,1,&submit);
+        CHECK(c->presenting(queue).invalid);
+        std::swap(order[0],order[2]);
+        c->submitting(queue,1,&submit);
+        CHECK(c->presenting(nullptr).invalid);
+        c->recording(present);
+        c->copy(present,53);
+        c->submitting(queue,1,&submit);
+        CHECK(c->presenting(queue).invalid);
+        c->recording(present);
+        for(unsigned k=0;k<13;++k) c->dynamic.find(slate)->add({52,4,0,1});
+        c->submitting(queue,1,&submit);
+        CHECK(c->presenting(queue).invalid);
+        fb.flags=VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT;
+        c->framebuffer(info.framebuffer,fb);
+        c->begin(tone,info);
+        CHECK(!c->end(tone).cmd);
+        c->swapchain({1280,720},1,&image);
+        c->view(*names,vi,view);
+        CHECK(c->views.find(view) && c->views.find(view)->wsi);
+    }
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageView = view;
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -68,6 +793,72 @@ static int slate_tests() {
         trace->submitted(q, batch, cmd == present ? f : Transfer::Flight{}, result);
     };
     auto finish = [&] { send(present, queue); return trace->consume(f.serial); };
+    auto eye = [&](int x, VkAttachmentLoadOp load, int scissor_x, bool duplicate = false) {
+        trace->begin(tone, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        trace->push(tone, "Tonemap 640x720");
+        color.loadOp = load;
+        trace->rendering(*names, tone, ri);
+        VkViewport viewport{float(x), 720, 640, -720, 0, 1};
+        VkRect2D scissor{{scissor_x,0},{640,720}};
+        trace->viewport(tone, &viewport);
+        trace->scissor(tone, &scissor);
+        trace->indexed(tone, 3, 1);
+        if (duplicate) trace->indexed(tone, 3, 1);
+        trace->pop(tone);
+        send(tone, queue);
+    };
+    auto pair = [&] {
+        record(slate);
+        trace->slot(slate).pass.ticket = 17;
+        send(slate, queue);
+        send(present, queue);
+        const bool ok = trace->copy_pair && trace->copy_ticket == 17;
+        return trace->consume(f.serial) && ok;
+    };
+    constexpr auto clear = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    constexpr auto load_right = VK_ATTACHMENT_LOAD_OP_LOAD;
+    trace->tracking_queue = queue;
+    auto label = [&](VkQueue q, const char* text) {
+        trace->begin(tone, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        trace->push(tone, text);
+        send(tone,q);
+    };
+    auto framed = [&] {
+        eye(0,clear,0); eye(640,load_right,640);
+        record(slate); send(slate,queue); send(present,queue);
+        const auto result = trace->copy_frame;
+        trace->consume(f.serial);
+        return result;
+    };
+    label(other,"Frame 1");
+    CHECK(framed()==0);
+    label(queue,"Frame 42"); label(other,"Frame 43");
+    CHECK(framed()==42 && framed()==0);
+    label(queue,"Frame 42"); label(queue,"Frame 43");
+    CHECK(framed()==0);
+    label(queue,"Frame 42 junk");
+    CHECK(framed()==0);
+    label(queue,"Frame 42"); trace->chain_change();
+    CHECK(framed()==0);
+    trace->tracking_queue = {};
+    eye(0, clear, 0); eye(640, load_right, 640);
+    CHECK(pair() && !trace->copy_pair && !trace->copy_ticket);
+    eye(0, clear, 0); eye(640, clear, 640);
+    CHECK(!pair());
+    eye(0, clear, 0); eye(640, load_right, 0);
+    CHECK(!pair());
+    eye(0, clear, 0, true); eye(640, load_right, 640);
+    CHECK(!pair());
+    eye(640, load_right, 640); eye(0, clear, 0);
+    CHECK(!pair());
+    eye(0, clear, 0); trace->chain_change(); eye(640, load_right, 640);
+    CHECK(!pair());
+    eye(0, clear, 0); eye(640, load_right, 640); trace->destroy(view); trace->create(*names, vi, view);
+    CHECK(!pair());
+    CHECK(!SlateTrace::half({1280,720}, 0, 0, 1280, 720));
+    CHECK(!SlateTrace::half({1281,720}, 0, 0, 640, 720));
+    CHECK(SlateTrace::half({1280,720}, 640, 0, 640, 720) == 2);
+    CHECK(!SlateTrace::half({1280,720}, 0, 1, 640, 720));
     record(slate);
     record(tone, VK_ATTACHMENT_LOAD_OP_DONT_CARE); // Parallel translation can finish out of order.
     send(tone, queue);
@@ -130,6 +921,101 @@ static int slate_tests() {
     send(tone, queue); send(slate, queue);
     ++f.proof.source;
     CHECK(!finish());
+    return 0;
+}
+
+static int eye_transfer_tests() {
+    constexpr TransferPlan plan{{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32}};
+    const auto cmd=reinterpret_cast<VkCommandBuffer>(uintptr_t{24});
+    const auto dst=reinterpret_cast<VkBuffer>(uintptr_t{25});
+    const auto copy=+[](VkCommandBuffer,VkImage,VkImageLayout,VkBuffer,uint32_t n,const VkBufferImageCopy* p) {
+        if (n!=1 || p->imageOffset.x || p->imageExtent.width!=640 || p->bufferRowLength!=1280 ||
+            (p->bufferOffset!=0 && p->bufferOffset!=2560)) std::abort();
+    };
+    for (auto source : {EyeTransfer::Source::separate,EyeTransfer::Source::sequential}) {
+        const bool same=source==EyeTransfer::Source::sequential;
+        const EyeTransfer::Stamp stamp{source,5,9,3,101};
+        const EyeTransfer::Origin a{reinterpret_cast<VkImage>(uintptr_t{12}),8,42};
+        const EyeTransfer::Origin b{same ? a.image : reinterpret_cast<VkImage>(uintptr_t{11}),
+                                    same ? 8u : 9u,same ? 43u : 42u};
+        EyeTransfer::Sample l{stamp,0,a,VK_FORMAT_A2B10G10R10_UNORM_PACK32,640,720,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        auto r=l;
+        r.eye=1;
+        r.origin=b;
+        EyeTransfer t;
+        CHECK(!t.begin(plan,stamp,a,a));
+        CHECK(t.begin(plan,stamp,a,b) && t.record(l,cmd,dst,copy) && t.record(r,cmd,dst,copy));
+        CHECK(t.finish(stamp) && !t.finish(stamp) && !t.begin(plan,stamp,a,b));
+        for (unsigned i=0;i<13;++i) {
+            auto bad=r;
+            auto buffer=dst;
+            switch (i) {
+                case 0: ++bad.stamp.pose; break;
+                case 1: ++bad.stamp.generation; break;
+                case 2: ++bad.stamp.world_tick; break;
+                case 3: ++bad.stamp.transaction; break;
+                case 4: ++bad.origin.lifetime; break;
+                case 5: ++bad.origin.draw; break;
+                case 6: bad.eye=0; break;
+                case 7: bad.layout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; break;
+                case 8: bad.width=1280; break;
+                case 9: bad.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; break;
+                case 10: bad.format=VK_FORMAT_B8G8R8A8_UNORM; break;
+                case 11: buffer=reinterpret_cast<VkBuffer>(uintptr_t{123}); break;
+                case 12: bad.origin.image={}; break;
+            }
+            EyeTransfer invalid;
+            CHECK(invalid.begin(plan,stamp,a,b) && invalid.record(l,cmd,dst,copy));
+            CHECK(!invalid.record(bad,cmd,buffer,copy) && !invalid.record(r,cmd,dst,copy) && !invalid.finish(stamp));
+        }
+        EyeTransfer interrupted;
+        auto next=stamp;
+        ++next.generation;
+        CHECK(interrupted.begin(plan,stamp,a,b) && !interrupted.record(r,cmd,dst,copy));
+        EyeTransfer expired;
+        CHECK(expired.begin(plan,stamp,a,b) && expired.record(l,cmd,dst,copy) && expired.record(r,cmd,dst,copy));
+        CHECK(!expired.finish(next) && !expired.finish(stamp));
+    }
+    return 0;
+}
+
+static int shared_transfer_tests() {
+    TransferPlan plan{{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32}};
+    CHECK(plan.valid() && plan.bytes()==2ull*1280*720*4);
+    const auto left=plan.region(0), right=plan.region(1), ui=plan.region(2);
+    CHECK(!left.bufferOffset && left.imageExtent.width==640 && left.bufferRowLength==1280);
+    CHECK(right.bufferOffset==640*4 && right.bufferRowLength==1280 && right.imageExtent.width==640);
+    CHECK(ui.bufferOffset==1280*720*4 && ui.imageExtent.width==1280 && ui.imageExtent.height==720);
+    CHECK(!plan.region(3).imageExtent.width);
+    auto object=reinterpret_cast<VkBuffer>(uintptr_t{4});
+    for (bool producer : {false,true}) {
+        const auto a=plan.ownership(object,7,producer,true);
+        const auto r=plan.ownership(object,7,producer,false);
+        CHECK(a.buffer==object && r.buffer==object && a.size==plan.bytes() && a.size==r.size);
+        CHECK(!a.srcAccessMask && !r.dstAccessMask && a.dstAccessMask==r.srcAccessMask);
+        CHECK(a.dstAccessMask==(producer ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT));
+        CHECK(a.srcQueueFamilyIndex==VK_QUEUE_FAMILY_EXTERNAL && a.dstQueueFamilyIndex==7);
+        CHECK(r.srcQueueFamilyIndex==7 && r.dstQueueFamilyIndex==VK_QUEUE_FAMILY_EXTERNAL);
+    }
+    plan.scene.width=1279;
+    CHECK(!plan.valid() && !plan.bytes() && !plan.region(0).imageExtent.width);
+    plan.scene.width=1280;
+    plan.scene.format=VK_FORMAT_R8G8B8A8_SRGB;
+    CHECK(!plan.valid());
+    VkExternalMemoryProperties m{};
+    VkExternalSemaphoreProperties s{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    m.externalMemoryFeatures=VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT|VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    s.externalSemaphoreFeatures=VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT|VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+    CHECK(!TransferPlan::supported(m,s));
+    s.compatibleHandleTypes=TransferPlan::semaphore_handle;
+    m.compatibleHandleTypes=TransferPlan::memory_handle;
+    CHECK(TransferPlan::supported(m,s));
+    s.externalSemaphoreFeatures=VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+    CHECK(!TransferPlan::supported(m,s));
+    s.externalSemaphoreFeatures|=VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+    m.externalMemoryFeatures=VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    CHECK(!TransferPlan::supported(m,s));
     return 0;
 }
 
@@ -250,6 +1136,12 @@ static int transfer_tests() {
     stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     send();
     CHECK(!present(signal));
+    const auto rejected=t.stats.rejected_waits;
+    start();
+    CHECK(copy());
+    stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    send();
+    CHECK(!present(signal) && t.stats.rejected_waits==rejected+1 && t.stats.last_rejected_mask==stage);
     stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     start();
     CHECK(copy());
@@ -327,7 +1219,252 @@ static int transfer_tests() {
     return 0;
 }
 
+static bool local_slot(LiveChannel& channel) {
+    channel.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveFrame), nullptr);
+    if (!channel.mapping) return false;
+    channel.frame = static_cast<LiveFrame*>(MapViewOfFile(channel.mapping, FILE_MAP_WRITE, 0, 0, sizeof(LiveFrame)));
+    return channel.frame != nullptr;
+}
+
+static int live_tests() {
+    const FrameHeader h{0x31464b56, 4, 1, VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+    CHECK(LiveFrame::supports(h));
+    CHECK(!LiveFrame::supports({h.magic, 3, 1, h.format}));
+    CHECK(!LiveFrame::supports({h.magic, 2050, 1, h.format}));
+    CHECK(!LiveFrame::supports({h.magic, 4, 1, VK_FORMAT_R8G8B8A8_UNORM}));
+    CHECK(!LiveFrame::supports({0, 4, 1, h.format}));
+    CHECK(VulkanComponent::preview(1, 0xc0000001) == 0);
+    CHECK(VulkanComponent::preview(1, 2) == 0xc0000002);
+
+    VulkanComponent reader;
+    unsigned readbacks{};
+    for (unsigned k=0; k<90; ++k) {
+        CHECK(VulkanComponent::readback_required(false,k,90));
+        readbacks += VulkanComponent::readback_required(true,k,90);
+    }
+    CHECK(readbacks==7 && VulkanComponent::readback_required(true,0,90));
+    CHECK(VulkanComponent::readback_required(true,89,90));
+    CHECK(!VulkanComponent::readback_required(true,90,90));
+    CHECK(!VulkanComponent::readback_required(false,0,0));
+    // Exercise vector and scalar tails, including unaligned rows and alpha-only deltas.
+    for (unsigned n=2; n<=74; n+=2) {
+        uint32_t input[148]{}, output[4*74+2]{};
+        unsigned changed{};
+        for (unsigned i=0; i<n; ++i) {
+            input[i] = i * 0x9e3779b9u;
+            input[n+i] = input[i] ^ ((i%3) ? 0xc0000000u : (1u << (i%30)));
+        }
+        reader.prepare(reinterpret_cast<unsigned char*>(output+1),
+                       reinterpret_cast<const unsigned char*>(input),4*n);
+        for (unsigned i=0; i<n; ++i) {
+            const auto pixel = VulkanComponent::preview(input[i],input[n+i]);
+            CHECK(output[i+1]==input[i] && output[3*n+i+1]==pixel);
+            CHECK(!output[n+i+1] && !output[2*n+i+1]);
+            changed += pixel!=0;
+        }
+        CHECK(changed == reader.covered_pixels && !output[0] && !output[4*n+1]);
+        reader.prepare<true>(reinterpret_cast<unsigned char*>(output+1),
+                             reinterpret_cast<const unsigned char*>(input),4*n);
+        CHECK(changed==reader.covered_pixels && !output[0] && !output[4*n+1]);
+        for (unsigned i=0;i<n;++i) {
+            CHECK(output[i+1]==input[i]);
+            CHECK(output[3*n+i+1]==VulkanComponent::rgba8(VulkanComponent::preview(input[i],input[n+i])));
+        }
+    }
+    for (unsigned i=0;i<1024;i+=4) {
+        uint32_t in[8]{}, out[16]{};
+        for (unsigned j=0;j<4;++j) {
+            const auto x=i+j;
+            in[j+4]=x|((1023-x)<<10)|(((x+317)%1024)<<20);
+        }
+        reader.prepare<true>(reinterpret_cast<unsigned char*>(out),reinterpret_cast<unsigned char*>(in),16);
+        for (unsigned j=0;j<4;++j) CHECK(out[j+12]==VulkanComponent::rgba8(in[j+4]));
+    }
+    CHECK(VulkanComponent::rgba8(0)==0 && VulkanComponent::rgba8(0xc0000000)==0xff000000);
+    CHECK(VulkanComponent::rgba8(0xc00003ff)==0xff0000ff);
+    CHECK(VulkanComponent::rgba8(0xfff00000)==0xffff0000);
+    CHECK(local_slot(reader.channel));
+    auto& f = *reader.channel.frame;
+    CHECK(f.take(LiveFrame::available, LiveFrame::writing));
+    CHECK(!f.take(LiveFrame::available, LiveFrame::writing));
+    f.owner = 1;
+    f.generation = 2;
+    f.source = 3;
+    f.serial = 4;
+    f.header = h;
+    f.timestamp = GetTickCount64();
+    f.api = VK_API_VERSION_1_3;
+    std::memset(f.uuid, '1', VK_UUID_SIZE * 2);
+    CHECK(f.take(LiveFrame::writing, LiveFrame::ready));
+    CHECK(reader.acquire(nullptr, 100));
+    CHECK(f.take(LiveFrame::available, LiveFrame::writing));
+    ++f.serial;
+    f.pixels[0] = 1;
+    f.pixels[16] = 1;
+    f.pixels[31] = 1;
+    CHECK(f.take(LiveFrame::writing, LiveFrame::ready));
+    unsigned char data[80]{};
+    CHECK(reader.acquire(data, 100));
+    CHECK(data[0] == 1 && reader.covered_pixels == 1 && data[63] == 0xc1);
+    CHECK(!reader.verify(data));
+    data[16] = 1;
+    CHECK(!reader.verify(data));
+    data[79] = 0xc1;
+    CHECK(reader.verify(data) && reader.distinct == 1 && reader.overlays == 1);
+    CHECK(f.take(LiveFrame::available, LiveFrame::ready));
+    CHECK(!reader.acquire(data, 100) && f.stopped()); // Replayed serial
+
+    {
+        VulkanComponent client;
+        CHECK(local_slot(client.channel));
+        client.gpu_mode=client.tracking=true;
+        auto& frame=*client.channel.frame;
+        frame.owner=frame.tracking=1;
+        frame.generation=2;
+        frame.source=3;
+        frame.serial=1;
+        frame.header=h;
+        frame.timestamp=GetTickCount64();
+        frame.api=VK_API_VERSION_1_3;
+        frame.offer={LiveGpu::bytes,256,2};
+        std::memset(frame.uuid,'1',VK_UUID_SIZE*2);
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready) && client.acquire(nullptr,100));
+        frame.gpu_ready=1;
+        frame.serial=2;
+        TrackingSample sample{1,GetTickCount64(),1000};
+        for (unsigned i=0;i<2;++i)
+            sample.eyes[i]={i ? .032f : -.032f,0,0,0,0,0,1,-.8f,.8f,.8f,-.8f};
+        client.poses.remember(sample);
+        frame.rendered.sample=sample;
+        frame.rendered.frame=32;
+        std::memset(data,0x35,sizeof(data));
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready) && client.acquire(data,100));
+        CHECK(!frame.take(LiveFrame::available,LiveFrame::writing));
+        for (auto b:data) CHECK(b==0x35); // No host pixels in GPU mode.
+        CHECK(frame.take(LiveFrame::reading,LiveFrame::available));
+        frame.serial=3;
+        ++frame.rendered.frame;
+        ++frame.offer.type;
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready));
+        CHECK(!client.acquire(data,100) && frame.stopped());
+        uint32_t pixels[]={0,1,0xffffffffu,0,0x40000001u,1,0xfffffffeu,0xc0000000u};
+        client.inspect_alpha(reinterpret_cast<unsigned char*>(pixels));
+        CHECK(client.changed==2 && client.alpha_changed==1 && client.transparent_base==1 && client.partial_alpha==1);
+    }
+
+    VulkanHook hook;
+    CHECK(local_slot(hook.channel));
+    const auto queue = reinterpret_cast<VkQueue>(uintptr_t{12});
+    Transfer::Proof proof{};
+    proof.generation = 1;
+    proof.source = 3;
+    proof.named = true;
+    proof.extent = {4, 1};
+    proof.format = VkFormat(h.format);
+    for (int i = 0; i < 3; ++i) CHECK(!hook.accept(queue, proof, 8, 0));
+    CHECK(!hook.owner);
+    ++proof.generation;
+    for (int i = 0; i < 4; ++i) CHECK(!hook.accept(queue, proof, 9, 0));
+    CHECK(hook.owner == queue && hook.generation == 2);
+    hook.ticket = 6;
+    hook.state = VulkanHook::State::recorded;
+    const auto cmd = reinterpret_cast<VkCommandBuffer>(uintptr_t{14});
+    hook.recording = cmd;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    CHECK(!hook.accept(queue, proof, 9, 6) && !hook.retire(false));
+    hook.submitted_to(queue, 1, &submit, VK_SUCCESS);
+    CHECK(hook.retire(false) && !hook.display && !hook.retire(true)); // Lost marker, retire without publishing.
+    hook.state = VulkanHook::State::recorded;
+    hook.submitted_to(queue, 1, &submit, VK_SUCCESS);
+    CHECK(!hook.accept(queue, proof, 9, 5));
+    CHECK(hook.accept(queue, proof, 9, 6));
+    CHECK(hook.retire(true) && hook.display);
+    CHECK(!hook.accept(queue, proof, 9, 6)); // One fence per ticket
+    CHECK(!hook.accept(queue, proof, 10, 6) && hook.channel.frame->stopped());
+    return 0;
+}
+
+static int retirement_tests() {
+    std::unique_ptr<unsigned char[]> pixels{new unsigned char[VulkanHook::stride + 32]};
+    std::memset(pixels.get(), 1, 32);
+    std::memset(pixels.get() + VulkanHook::stride, 2, 32);
+    VulkanHook hook;
+    CHECK(local_slot(hook.channel));
+    hook.header = {0x31464b56, 4, 1, VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+    hook.storage.mapped = pixels.get();
+    hook.storage.unmap = [](VkDevice, VkDeviceMemory) {};
+    hook.status = [](VkDevice, VkFence) { return VK_SUCCESS; };
+    hook.reset = [](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
+    hook.wait = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+    auto& dst = *hook.channel.frame;
+    hook.occupied = 3;
+    hook.slots[0] = {nullptr, 100, 10, true, true};
+    hook.slots[1] = {nullptr, 130, 11, true, true};
+    hook.presented(nullptr, false);
+    CHECK(hook.occupied == 0 && hook.delivered == 11 && dst.pixels[0] == 2 && dst.pixels[31] == 2);
+    CHECK(dst.take(LiveFrame::ready, LiveFrame::reading));
+    hook.occupied = 1;
+    hook.slots[0] = {nullptr, 140, 12, true, true};
+    hook.presented(nullptr, false);
+    CHECK(dst.pixels[0] == 2 && dst.serial == 1); // Consumer is still reading.
+    CHECK(dst.take(LiveFrame::reading, LiveFrame::available));
+    hook.occupied = 3;
+    hook.slots[0] = {nullptr, 90, 9, true, true};
+    hook.slots[1] = {nullptr, 160, 13, true, false};
+    hook.status = [](VkDevice, VkFence) { return VK_NOT_READY; };
+    hook.presented(nullptr, false);
+    CHECK(hook.occupied == 3 && dst.state == LiveFrame::available);
+    hook.status = [](VkDevice, VkFence) { return VK_SUCCESS; };
+    hook.presented(nullptr, false);
+    CHECK(hook.occupied == 0 && dst.state == LiveFrame::available && hook.discarded == 4);
+    hook.occupied = 1;
+    hook.slots[0] = {nullptr, 180, 14, true, true};
+    hook.status = [](VkDevice, VkFence) { return VK_ERROR_DEVICE_LOST; };
+    hook.presented(nullptr, false);
+    CHECK(dst.stopped() && hook.failed == 1 && dst.serial == 1);
+    VulkanHook threaded;
+    CHECK(local_slot(threaded.channel));
+    threaded.header=hook.header;
+    threaded.storage.mapped=pixels.get();
+    threaded.storage.unmap=hook.storage.unmap;
+    threaded.status=[](VkDevice,VkFence){ return VK_SUCCESS; };
+    threaded.reset=hook.reset;
+    threaded.wait=hook.wait;
+    threaded.slots[0]={nullptr,200,1,true,true};
+    threaded.occupied=1;
+    CHECK(threaded.start_worker());
+    for (unsigned i=0; i<1000 && threaded.occupied; ++i) Sleep(1);
+    threaded.finish_worker();
+    CHECK(!threaded.worker.joinable() && !threaded.occupied && threaded.published==1);
+    CHECK(threaded.channel.frame->stopped() && threaded.channel.frame->pixels[0]==1);
+    VulkanHook late;
+    CHECK(local_slot(late.channel));
+    late.gpu_mode = late.display = true;
+    late.published = 1;
+    late.rendered.sample.tick = GetTickCount64() - 500;
+    late.submit = [](VkQueue, uint32_t n, const VkSubmitInfo*, VkFence) {
+        return !n ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    };
+    late.reset = hook.reset;
+    late.status = threaded.status;
+    late.wait = hook.wait;
+    late.presented(nullptr, true);
+    CHECK(!late.display && late.late_poses == 1 && !late.occupied && late.published == 1 &&
+          late.gpu.link.last_signal == 0 && !late.channel.frame->stopped());
+    return 0;
+}
+
 int main() {
+    CHECK(present_marker_tests()==0);
+    CHECK(eye_transfer_tests()==0);
+    CHECK(shared_transfer_tests()==0);
+    CHECK(startup_tests() == 0);
+    CHECK(tracking_tests() == 0);
+    CHECK(gpu_mailbox_tests() == 0);
+    CHECK(retirement_tests() == 0);
+    CHECK(live_tests() == 0);
     CHECK(transfer_tests() == 0);
     CHECK(slate_tests() == 0);
     VkInstanceCreateInfo instance{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};

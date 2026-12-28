@@ -1,0 +1,214 @@
+#pragma once
+#include "LiveFrame.hpp"
+#include "SlatePreview.hpp"
+#if defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
+namespace uevr::vkprobe {
+// Simulator consumer: no direct access to Unreal, its command queues or its
+// synchronization primitives. All metadata is copied under mailbox ownership.
+struct VulkanComponent {
+    LiveChannel channel;
+    FrameHeader header{};
+    char uuid[VK_UUID_SIZE * 2 + 1]{};
+    uint32_t api{};
+    LONG owner{};
+    uint64_t generation{}, source{}, last{};
+    uint64_t timestamp{};
+    unsigned distinct{}, overlays{}, verified{}, covered_pixels{};
+    bool dark{};
+    bool tracking{};
+    bool rgba_preview{};
+    bool gpu_mode{};
+    GpuOffer offer{};
+    uint64_t changed{},alpha_changed{},transparent_base{},partial_alpha{},reconstructed{};
+    // Sampled diagnostics only. A2 cannot represent a full Slate alpha plane.
+    bool inspect_alpha(const unsigned char* planes,unsigned char* expected=nullptr) noexcept {
+        const auto bytes=header.bytes();
+        for (uint32_t i=0;i<bytes;i+=4) {
+            uint32_t before{},after{};
+            std::memcpy(&before,planes+i,4);
+            std::memcpy(&after,planes+bytes+i,4);
+            if (!((before^after)&0x3fffffffu)) continue;
+            ++changed;
+            alpha_changed+=(before>>30)!=(after>>30);
+            transparent_base+=(before>>30)==0;
+            partial_alpha+=(after>>30)==1 || (after>>30)==2;
+            if (expected) {
+                const auto pixel=SlatePreview::partial(before,after);
+                if (!pixel) continue;
+                if (!SlatePreview::reproduces(before,after,pixel)) return false;
+                ++reconstructed;
+                std::memcpy(expected+i,&pixel,4);
+            }
+        }
+        return true;
+    }
+    PoseHistory poses{};
+    unsigned rejected{};
+    bool send(TrackingSample& s) noexcept {
+        s.sequence = poses.sequence + 1;
+        s.tick = GetTickCount64();
+        if (poses.sequence) {
+            std::memcpy(s.origin, poses.latest().origin, sizeof(s.origin));
+        } else {
+            s.origin[0] = (s.eyes[0].x + s.eyes[1].x) * .5f;
+            s.origin[1] = (s.eyes[0].y + s.eyes[1].y) * .5f;
+            s.origin[2] = (s.eyes[0].z + s.eyes[1].z) * .5f;
+        }
+        auto& f = *channel.frame;
+        if (!s.valid() || f.stopped()) return false;
+        for (unsigned retry = 0; retry != 3; ++retry) {
+            if (f.exchange_pose(s, true)) {
+                poses.remember(s);
+                return true;
+            }
+            SwitchToThread();
+        }
+        return false;
+    }
+
+    // A changed pixel is the *composited* color, not an unblended Slate texel.
+    // Only a simulator preview; translucent edges retain their original matte.
+    static uint32_t preview(uint32_t scene, uint32_t composited) noexcept {
+        return ((scene ^ composited) & 0x3fffffffu) ? composited | 0xc0000000u : 0u;
+    }
+
+    // Only for the optional RGBA8 overlay preview. 10-bit scene pixels
+    // remain unchanged; this does not infer Slate alpha from RGB.
+    static constexpr uint32_t rgba8(uint32_t packed) noexcept {
+        const auto byte=[](uint32_t x) { return ((x&1023u)*255u+511u)/1023u; };
+        return packed ? 0xff000000u | byte(packed) | (byte(packed>>10)<<8) | (byte(packed>>20)<<16) : 0;
+    }
+
+    static constexpr bool readback_required(bool sampled, unsigned index, unsigned count) noexcept {
+        return index < count && (!sampled || index % 15 == 0 || index == count - 1);
+    }
+
+    // Read the two mailbox planes once, writing directly to the two mapped
+    // upload regions. Never read the upload allocation to compute the matte.
+    template<bool rgba=false>
+    void prepare(unsigned char* upload, const unsigned char* planes, uint32_t bytes) noexcept {
+        auto* ui = upload + 3ull * bytes;
+        covered_pixels = 0;
+        uint32_t i = 0;
+#if defined(_M_X64)
+        const auto alpha = _mm_set1_epi32(-1073741824);
+        auto count = _mm_setzero_si128();
+        for (; i + 16 <= bytes; i += 16) {
+            const auto pre = _mm_loadu_si128(reinterpret_cast<const __m128i*>(planes + i));
+            const auto post = _mm_loadu_si128(reinterpret_cast<const __m128i*>(planes + bytes + i));
+            const auto changed = _mm_andnot_si128(alpha, _mm_xor_si128(pre, post));
+            const auto mask = _mm_cmpgt_epi32(changed, _mm_setzero_si128());
+            count = _mm_sub_epi32(count, mask);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(upload + i), pre);
+            auto color=_mm_or_si128(post,alpha);
+            if constexpr (rgba) {
+                const auto byte=[](__m128i v) {
+                    v=_mm_and_si128(v,_mm_set1_epi32(1023));
+                    // Exact rounded v*255/1023 for the 10-bit domain.
+                    const auto x=_mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(v,8),v),_mm_set1_epi32(511));
+                    return _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(x,_mm_set1_epi32(1)),
+                                                         _mm_srli_epi32(x,10)),10);
+                };
+                const auto rg=_mm_or_si128(byte(post),_mm_slli_epi32(byte(_mm_srli_epi32(post,10)),8));
+                const auto ba=_mm_or_si128(_mm_slli_epi32(byte(_mm_srli_epi32(post,20)),16),_mm_set1_epi32(-16777216));
+                color=_mm_or_si128(rg,ba);
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(ui + i), _mm_and_si128(mask,color));
+        }
+        count = _mm_add_epi32(count, _mm_srli_si128(count, 8));
+        covered_pixels = _mm_cvtsi128_si32(_mm_add_epi32(count, _mm_srli_si128(count, 4)));
+#endif
+        for (; i < bytes; i += 4) {
+            uint32_t pre{}, post{};
+            std::memcpy(&pre, planes + i, 4);
+            std::memcpy(&post, planes + bytes + i, 4);
+            auto pixel = preview(pre, post);
+            if constexpr (rgba) pixel=rgba8(pixel);
+            covered_pixels += pixel != 0;
+            std::memcpy(upload + i, &pre, 4);
+            std::memcpy(ui + i, &pixel, 4);
+        }
+        uint32_t bright{};
+        for (uint32_t offset = 0; offset < bytes; offset += 256) {
+            uint32_t pre{};
+            std::memcpy(&pre, planes + offset, 4);
+            bright += (pre & 0x3c0f03c0u) != 0;
+        }
+        dark = bright < bytes / 25600;
+    }
+
+    bool acquire(unsigned char* upload, uint64_t timeout) noexcept {
+        auto& f = *channel.frame;
+        const auto start = GetTickCount64();
+        while (!f.stopped() && GetTickCount64() - start < timeout) {
+            if (!f.take(LiveFrame::ready, LiveFrame::reading)) { Sleep(1); continue; }
+            const auto frame = f.header;
+            if ((f.tracking != LONG(tracking)) || !LiveFrame::supports(frame) ||
+                gpu_mode != (f.offer.size!=0) || (gpu_mode && (!tracking || f.serial!=last+1)) ||
+                !f.owner || !f.source || !f.generation || f.serial <= last ||
+                f.uuid[sizeof(uuid) - 1] || std::strspn(f.uuid, "0123456789abcdef") != sizeof(uuid) - 1 ||
+                (f.api != VK_API_VERSION_1_1 && f.api != VK_API_VERSION_1_3)) {
+                f.close();
+                return false;
+            }
+            if (!upload) {
+                header = frame;
+                source = f.source;
+                generation = f.generation;
+                api = f.api;
+                owner = f.owner;
+                offer = f.offer;
+                std::memcpy(uuid, f.uuid, sizeof(uuid));
+            } else if (f.owner != owner || f.generation != generation || f.source != source ||
+                       (gpu_mode && (f.gpu_ready!=1 || f.offer.size!=offer.size ||
+                        f.offer.alignment!=offer.alignment || f.offer.type!=offer.type ||
+                        std::memcmp(f.offer.driver,offer.driver,VK_UUID_SIZE))) ||
+                       f.api != api || std::memcmp(uuid, f.uuid, sizeof(uuid)) ||
+                       frame.width != header.width || frame.height != header.height || frame.format != header.format) {
+                f.close();
+                return false;
+            }
+            last = f.serial;
+            const auto now = GetTickCount64();
+            if (now - f.timestamp > 250 || (upload && tracking && !poses.accept(f.rendered, now))) {
+                if (tracking && ++rejected <= 6) std::fprintf(stderr,
+                    "Discard serial=%llu game=%llu pose=%llu image_ms=%llu pose_ms=%llu\n",
+                    f.serial, f.rendered.frame, f.rendered.sample.sequence, now - f.timestamp,
+                    f.rendered.sample.tick ? now - f.rendered.sample.tick : 0);
+                // A skipped GPU serial cannot be recycled through the CPU
+                // mailbox. Close, rather than issuing an unsatisfied wait.
+                if (gpu_mode) { f.close(); return false; }
+                InterlockedExchange(&f.state, LiveFrame::available);
+                continue;
+            }
+            if (upload) {
+                if (gpu_mode) {
+                    timestamp=f.timestamp;
+                    return !f.stopped(); // Hold reading through return fence.
+                }
+                if (rgba_preview) prepare<true>(upload, f.pixels, frame.bytes());
+                else prepare(upload, f.pixels, frame.bytes());
+                timestamp = f.timestamp;
+            }
+            InterlockedExchange(&f.state, LiveFrame::available);
+            return !f.stopped();
+        }
+        return false;
+    }
+    bool verify(const unsigned char* memory) noexcept {
+        const auto bytes = header.bytes();
+        const auto* left = memory + bytes;
+        const auto* right = memory + 2 * bytes;
+        if (!matches_emulated_eyes(header, {memory, bytes}, {left, bytes / 2}, {right, bytes / 2}, false) ||
+            std::memcmp(memory + 3 * bytes, memory + 4 * bytes, bytes)) return false;
+        distinct += (std::memcmp(left, right, bytes / 2) != 0);
+        overlays += covered_pixels != 0;
+        ++verified;
+        return true;
+    }
+    ~VulkanComponent() { if (channel.frame) channel.frame->close(); }
+};
+} // namespace uevr::vkprobe

@@ -10,6 +10,10 @@
 
 #ifdef UEVR_ENABLE_VULKAN
 #include "../vulkan/Target.hpp"
+namespace uevr::vkprobe {
+bool reserve_layer_module(HMODULE) noexcept;
+bool run_backend_view_test(HMODULE) noexcept;
+}
 #endif
 
 #ifdef TRACY_ENABLE
@@ -18,9 +22,9 @@
 
 void startup_thread(HMODULE poc_module) {
 #ifdef UEVR_ENABLE_VULKAN
-    // Phase 1 observes presentation only. Do not start DX discovery in a probe session.
-    if (uevr::vkprobe::is_target()) {
-        OutputDebugStringA("UEVR: Vulkan probe session; no DX backend or VR submission.\n");
+    // Never run DX discovery in a Vulkan test process. The camera fixture
+    // has its own opt-in and verifies all Shipping modules independently.
+    if (uevr::vkprobe::is_target() || uevr::vkprobe::run_backend_view_test(poc_module)) {
         return;
     }
 #endif
@@ -35,6 +39,9 @@ void startup_thread(HMODULE poc_module) {
 
 BOOL APIENTRY DllMain(HANDLE handle, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+#ifdef UEVR_ENABLE_VULKAN
+        if (uevr::vkprobe::reserve_layer_module(static_cast<HMODULE>(handle))) return TRUE;
+#endif
         CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)startup_thread, handle, 0, nullptr);
     }
 

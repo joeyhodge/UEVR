@@ -1,0 +1,177 @@
+#pragma once
+#include "LiveFrame.hpp"
+#include "StereoLayout.hpp"
+#include <atomic>
+#include <intrin.h>
+
+namespace uevr::vkprobe {
+// Common Win64 int-index / double-precision callback implementation only.
+struct NativeTracking {
+    using Offset = void(*)(void*, int32_t, void*, float, void*);
+    using Matrix = void*(*)(void*, void*, int32_t);
+    uintptr_t base{};
+    StereoLayout layout{};
+    Offset original_offset{};
+    Matrix original_matrix{};
+    SRWLOCK access = SRWLOCK_INIT;
+    LiveFrame* channel{};
+    std::atomic_bool installed{};
+    struct Entry {
+        std::atomic_flag busy{};
+        TrackedPair pair{};
+    } catalog[16];
+    // Only the verified game thread touches the in-progress transaction.
+    TrackedPair current{};
+    void* stereo{};
+    unsigned mask{};
+    std::atomic<uint64_t> offsets{}, projections{}, completed{};
+    std::atomic<uint64_t> last_pair_tick{};
+
+    static NativeTracking& get() {
+        static NativeTracking bridge;
+        return bridge;
+    }
+
+    bool eligible(void* device, int32_t eye, void* caller, uintptr_t site) const noexcept {
+        return installed.load() && unsigned(eye) < 2 && uintptr_t(caller) == site &&
+               GetCurrentThreadId() == *layout.thread &&
+               device && *static_cast<void**>(device) == reinterpret_cast<void*>(layout.vtable);
+    }
+
+    static __declspec(noinline) void offset(void* self, int32_t eye, void* rot, float scale, void* pos) noexcept {
+        auto& t = get();
+        if (t.eligible(self, eye, _ReturnAddress(), t.layout.offset_return) && rot && pos && TryAcquireSRWLockShared(&t.access)) {
+            const auto ok = t.channel && t.apply(self, eye, rot, scale, pos);
+            ReleaseSRWLockShared(&t.access);
+            if (ok) return;
+        }
+        t.original_offset(self, eye, rot, scale, pos);
+    }
+
+    bool apply(void* self, unsigned eye, void* rot, float scale, void* pos) noexcept {
+        const auto frame = *layout.counter;
+        if (!frame) return false;
+        if (current.frame != frame) {
+            current = {};
+            current.frame = frame;
+            stereo = self;
+            mask = 0;
+            if (eye || channel->stopped() || !channel->exchange_pose(current.sample, false) ||
+                GetTickCount64() - current.sample.tick > 250 || !current.sample.valid()) {
+                current.sample = {};
+                return false;
+            }
+        }
+        if (self != stereo || !current.sample.sequence || mask != (eye ? 3u : 0u)) return false;
+        Rotation rotation{};
+        Location origin{};
+        std::memcpy(&rotation, rot, sizeof(rotation));
+        std::memcpy(&origin, pos, sizeof(origin));
+        if (!transform_view(current.sample, eye, scale, rotation, origin)) return false;
+        std::memcpy(rot, &rotation, sizeof(rotation));
+        std::memcpy(pos, &origin, sizeof(origin));
+        std::memcpy(current.game_origin[eye], &origin, sizeof(origin));
+        if (!eye) current.yaw = rotation.yaw;
+        mask |= 1u << (2 * eye);
+        ++offsets;
+        return true;
+    }
+
+    static __declspec(noinline) void* matrix(void* self, void* out, int32_t eye) noexcept {
+        auto& t = get();
+        auto* result = t.original_matrix(self, out, eye);
+        if (!out || result != out || !t.eligible(self, eye, _ReturnAddress(), t.layout.projection_return) ||
+            !TryAcquireSRWLockShared(&t.access)) return result;
+        if (t.channel && self == t.stereo && t.mask == (eye ? 7u : 1u) &&
+            *t.layout.counter == t.current.frame) {
+            Projection p{};
+            std::memcpy(&p, out, sizeof(p));
+            if (project_view(t.current.sample, eye, p)) {
+                std::memcpy(out, &p, sizeof(p));
+                ++t.projections;
+                t.mask |= 2u << (2 * eye);
+                if (t.mask == 15) {
+                    if (t.channel->camera_test == 1)
+                        t.channel->camera_pair(t.current,true);
+                    auto& slot = t.catalog[t.current.frame % 16];
+                    if (!slot.busy.test_and_set()) {
+                        slot.pair = t.current;
+                        slot.busy.clear();
+                        t.last_pair_tick.store(t.current.sample.tick, std::memory_order_release);
+                        ++t.completed;
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockShared(&t.access);
+        return result;
+    }
+
+    bool resolve(uint64_t frame, TrackedPair& out) noexcept {
+        auto& slot = catalog[frame % 16];
+        if (!frame || slot.busy.test_and_set()) return false;
+        const bool match = slot.pair.frame == frame && slot.pair.sample.sequence &&
+                           GetTickCount64() - slot.pair.sample.tick <= 250;
+        if (match) out = slot.pair;
+        slot.busy.clear();
+        return match;
+    }
+
+    bool set_slots(bool enable) noexcept {
+        auto** slots = reinterpret_cast<void**>(layout.vtable) + 11;
+        MEMORY_BASIC_INFORMATION m{};
+        if (!VirtualQuery(slots, &m, sizeof(m)) || uintptr_t(m.AllocationBase) != base ||
+            m.Type != MEM_IMAGE || m.Protect != PAGE_READONLY ||
+            uintptr_t(slots + 2) > uintptr_t(m.BaseAddress) + m.RegionSize) return false;
+        auto* a = reinterpret_cast<void*>(original_offset);
+        auto* b = reinterpret_cast<void*>(original_matrix);
+        auto* x = reinterpret_cast<void*>(&offset);
+        auto* y = reinterpret_cast<void*>(&matrix);
+        if (enable && (slots[0] != a || slots[1] != b)) return false;
+        DWORD previous{}, unused{};
+        if (!VirtualProtect(slots, 2 * sizeof(void*), PAGE_READWRITE, &previous)) return false;
+        bool ok = true;
+        if (enable) {
+            ok = InterlockedCompareExchangePointer(slots, x, a) == a &&
+                 InterlockedCompareExchangePointer(slots + 1, y, b) == b;
+        }
+        if (!enable || !ok) {
+            const auto old_matrix = InterlockedCompareExchangePointer(slots + 1, b, y);
+            const auto old_offset = InterlockedCompareExchangePointer(slots, a, x);
+            ok = ok && old_matrix == y && old_offset == x;
+        }
+        if (VirtualProtect(slots, 2 * sizeof(void*), previous, &unused)) return ok;
+        if (enable && ok) {
+            InterlockedCompareExchangePointer(slots + 1, b, y);
+            InterlockedCompareExchangePointer(slots, a, x);
+        }
+        VirtualProtect(slots, 2 * sizeof(void*), previous, &unused);
+        return false;
+    }
+
+    bool start(LiveFrame& f, uintptr_t module, StereoLayout verified) noexcept {
+        if (base || !module || !verified.ready() || f.stopped()) return false;
+        base = module;
+        layout = verified;
+        original_offset = reinterpret_cast<Offset>(layout.offset);
+        original_matrix = reinterpret_cast<Matrix>(layout.projection);
+        // Late calls through already-loaded virtuals must retain valid code
+        // even after the Vulkan loader releases its last instance.
+        HMODULE keep{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&offset), &keep) || !set_slots(true)) return false;
+        channel = &f;
+        installed.store(true);
+        InterlockedExchange(&f.tracking, 1);
+        return true;
+    }
+
+    bool retire() noexcept {
+        if (!installed.exchange(false)) return false;
+        AcquireSRWLockExclusive(&access);
+        channel = nullptr;
+        ReleaseSRWLockExclusive(&access);
+        return set_slots(false);
+    }
+};
+} // namespace uevr::vkprobe

@@ -25,7 +25,7 @@ static_assert(sizeof(FrameHeader) == 16);
 // The caller must independently identify a side-by-side emulation capture.
 // Validate the tightly packed GPU readbacks against the original desktop rows.
 inline bool matches_emulated_eyes(const FrameHeader& h, std::span<const unsigned char> original,
-        std::span<const unsigned char> left, std::span<const unsigned char> right) noexcept {
+        std::span<const unsigned char> left, std::span<const unsigned char> right, bool require_difference = true) noexcept {
     if (!h.bytes() || (h.width & 1) || original.size() != h.bytes() ||
         left.size() != h.bytes() / 2 || right.size() != h.bytes() / 2) return false;
     const auto row = h.width * 2u;
@@ -34,6 +34,6 @@ inline bool matches_emulated_eyes(const FrameHeader& h, std::span<const unsigned
         if (std::memcmp(left.data() + y * row, src, row) ||
             std::memcmp(right.data() + y * row, src + row, row)) return false;
     }
-    return std::memcmp(left.data(), right.data(), left.size()) != 0;
+    return !require_difference || std::memcmp(left.data(), right.data(), left.size()) != 0;
 }
 } // namespace uevr::vkprobe

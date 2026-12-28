@@ -1,0 +1,169 @@
+# Windows Vulkan compatibility evidence
+
+This is a test shortlist, not an assertion of VR compatibility. Shipped
+shader formats, actual Vulkan device ownership, view ABI, image provenance
+and safely synchronized XR submission require separate checks. A title
+running through DXVK/VKD3D or a native Linux port is not evidence of a
+Windows Unreal Vulkan RHI. Test only permitted offline builds.
+
+| Title | Engine evidence | Scope and next check |
+| --- | --- | --- |
+| Satisfactory (Epic) | Local UE 5.6.1 CL 588266 | SM6 menu: exact camera-to-presentation association verified via Slate markers. No authorization yet for Shipping scene or HUD submission. |
+| Satisfactory (Steam) | [Developer renderer flags](https://store.steampowered.com/news/posts/?appids=526870&enddate=1692795524&feed=steam_community_announcements); [historical UE 4.26](https://store.steampowered.com/news/posts/?enddate=1632242194&feed=steam_community_announcements) | Get the current Steam module inventory and matching binaries or symbols. Do not substitute Epic addresses. |
+| Robot Wars (local Development fixture) | UE 5.8.4 CL 58902052 | SM5/SM6 tracked stereo emulation with the Vulkan-enabled UEVR backend, GPU transport and separate UI preview. Simulator only; render-ahead can exceed the 150 ms pose limit. |
+| TRYP FPV | [UE 5.0 migration from 4.27](https://store.steampowered.com/news/posts/?enddate=1667151846&feed=steam_community_announcements) | Windows Vulkan was an experimental launch option at migration. Good next offline candidate if still cooked. |
+| Big Dig Energy | [Patch 1.1.3](https://store.steampowered.com/news/posts/?enddate=1754513129&feed=steam_community_announcements) | Developer announced Vulkan RHI. Verify active Windows build and engine version first. |
+| Will To Live Online | [Update 0.56.2, UE 4.26](https://store.steampowered.com/news/posts/?appids=707010&enddate=1634213193&feed=steam_community_announcements) | Historical renderer option; research only. Prefer a self-packaged 4.26 or 4.27 offline control. |
+| The Isle | [2016 developer notes](https://store.steampowered.com/news/posts/?appids=376210&enddate=1465833882&feed=steam_community_announcements) | Historical Windows Vulkan support only. Not evidence for a current build. |
+
+## Additional candidates, not an allowlist
+
+The renderer and OS must match the **same release**. Collect the Win64
+executable, engine changelist, selected shader model and evidence of actual
+Vulkan presentation before testing the camera. A Steam Deck report or
+the presence of the Vulkan loader alone is insufficient.
+
+* [Fear the Timeloop - Prologue, 1.0.8](https://store.steampowered.com/news/posts/?appgroupname=Her+Interactive&enddate=1751055387&feed=steam_community_announcements)
+  added a DX12/Vulkan switch. Verify the prologue before assuming the
+  full game has the same option. [Witch It 1.2.2](https://store.steampowered.com/news/posts/?appids=559650&enddate=1644516041&feed=steam_community_announcements)
+  also added Vulkan. Check the current offline build separately.
+* [Brickadia on 4.27.2](https://brickadia.com/blog/brickadia-alpha-5-patch-5/)
+  explicitly supported Windows -vulkan, but [EA4](https://brickadia.com/blog/changelog-cl18263-ea4-release/)
+  moved from 5.8.4 to 5.10.0. That is outside this source review; do not
+  use a 5.8/5.9 adapter by version proximity.
+* [Captain Gazman, April update](https://store.steampowered.com/news/posts/?enddate=1776006858&feed=steam_community_announcements)
+  removed Vulkan on Windows. [Beyond a Steel Sky](https://store.steampowered.com/oldnews/?appgroupname=Beyond+a+Steel+Sky&appids=1146310&enddate=1704096000&feed=steam_community_announcements)
+  and [Life Is Strange 2](https://www.feralinteractive.com/en/faqs/lifeisstrange2/latest/linux/)
+  describe Vulkan for Linux. None of those claims establishes current Win64 support.
+* [Dwarrows](https://store.steampowered.com/app/532750/Dwarrows/),
+  [Steel Rats](https://store.steampowered.com/app/619700/Steel_Rats/) and
+  [Urban Trial Playground](https://store.steampowered.com/app/988240/Urban_Trial_Playground/)
+  list Vulkan under Ubuntu and DirectX under Windows. A Win64 Vulkan RHI
+  has not been established for those games.
+* Still need Windows build evidence: Cronos: The New Dawn, AstroKill,
+  Beyond Enemy Lines, Diluvian Ultra, Faraday Protocol, Golf It!, KAKUDO,
+  Shroomscape Zone, Splitgate, Supraland, Voices of the Void and What
+  Never Was. Do not test protected online sessions. Firestorm (reported
+  UE3) is outside the UE4/5 adapters.
+
+## Live versus synthetic
+
+* The reviewed Robot Wars package produces a named 10-bit pre/post Slate
+  pair. Both shader models passed 90 tracked projections with render-ahead
+  disabled for the test, with and without scene alpha propagation. A2 has
+  only four values. The opt-in reconstruction is not true isolated Slate.
+  The controls use synthetic ImGui input, not the full UEVR settings panel.
+* Epic Satisfactory produced 12,822 matched presentations in the color-mask
+  probe and 4,767 in the combined camera/metadata test. Both right candidates
+  write RGB and alpha according to their pipeline masks. All 16 sampled
+  sequences in the latter test had no direct render-thread recording tag,
+  despite 69 camera acknowledgments. A Vulkan worker is not the UE render
+  thread. Never label its draws with the last camera request.
+* The follow-up Epic SM6 menu test matched 5,708/5,708 WSI presentations.
+  Slate's two queued latency markers bracketed 111 complete calls. After
+  43 without a pose, the observer matched 68 consecutive UE camera frames.
+  The simulator independently acknowledged 67 of those requests, including
+  all 43 during motion. Both hooks restored, with zero game images sent.
+  Do not encode the observed serial difference or infer that two games
+  submit on the same thread. This is a retrospective check, not permission
+  to start GPU work or attach a different pose.
+* The packed, independent and sequential GPU controls run on two simulator
+  devices using the recorded Vulkan API and adapter. To graduate from a
+  control to Native Fix, verify and retain the engine's actual right
+  render target, allocation generation and completed renderer transaction.
+  A Vulkan image is not an IUnknown. For Synced, verify a real second
+  viewport draw before the next world tick and preserve left before reuse.
+  Present parity and reusing an old right eye prove neither. Neither mode
+  is enabled for a game by the synthetic tests.
+
+## Source review versus runtime proof
+
+* No Vulkan RHI found in the sampled 4.8-4.11 trees. 4.12-4.17 have a
+  different stereo callback shape (float FOV, const rotation); 4.18-4.27
+  use enum passes and float transforms. Neither uses the UE5 camera adapter.
+* The sampled UE 5.0-5.9 interfaces use indexed eyes and double transforms.
+  This is not proof of vtable locations, Vulkan capabilities, markers,
+  precise render pass order or cooked shader support. Do not enable a new
+  binary based only on a minor engine version.
+* Classic diagnostics report viewport assignments separately from draws
+  using the last observed viewport/scissor in the same command recording.
+  Bit masks: left 1, right 2, full 4, unknown/other 8. Even matching draws
+  are only metadata: no shader role or authorization to copy is inferred.
+  An acquire wait that lacks transfer coverage remains ineligible.
+  The optional classic_sequence event summarizes the observed command
+  submissions between present attempts, not execution or completion.
+  In its bounded order string L/R denote half-view triangle candidates,
+  F a full-width pass, X other draws, C the observed copy. The repeated
+  bitmask records duplicate half candidates, not which draw to use. Long
+  intros cannot use up the separate paired-view log budget.
+  Pipeline and render-pass letters are local to one sequence. A dash
+  denotes unavailable or mixed state. Draw counts saturate at + for ten
+  or more. Loads (L load, C clear, D other) require one stored, single-
+  sample color attachment in COLOR_ATTACHMENT_OPTIMAL throughout that
+  pass, otherwise ?. This does not establish layout between passes.
+  Pipeline color diagnostics accept a compatible color pass for pipeline
+  creation independently of the actual attachment's load/store layout.
+  Fixed RGB masks, standard alpha blending and premultiplied blending
+  are metadata only. Unknown extension chains remain unclassified.
+  In alpha, Y/N denote alpha write permission, not opacity. In shape, T
+  matches the reviewed indexed fullscreen triangle (uint16 indices,
+  first 6, count 3, base 0, one instance), I other indexed draws and D
+  non-indexed draws. Mixed or unknown results are not proof of a pass.
+  Indices compare buffer, offset and type, views compare view lifetimes,
+  commands compare command buffers. All letters are local to the sequence.
+  In the combined run, LRR had shapes TTT and views ABA. The two R draws
+  are not distinguishable as scene or UI by draw shape alone.
+  In vertices, S matches the full 44-byte Slate
+  declaration, s a pruned variant with UV, position and color retained,
+  F the 32-byte screen filter declaration, p only its position input
+  (a weak match), Z no attributes or bindings,
+  ? unknown or mixed, and - a copy. Strides and offsets were checked
+  against the Epic 588266 SlateRHIRenderer and RenderCore binaries.
+  These signatures are not proof of shader behavior or texture ownership.
+  No presentation, transfer or camera decision uses it.
+  In slate, S means all observed draws have S/s layouts, M a mix and .
+  no positive match (including unknown layouts). In compositing, A/P
+  require straight/premultiplied source-over RGB **and** source-over alpha,
+  B a combination of those, W unblended RGBA writes, X other or mixed,
+  ? unknown. These fields cover observed direct draws only. They cannot
+  reconstruct UI opacity from a composited two-bit alpha channel.
+  Areas L/R/F are left/right/full render areas, X other. Unlike order
+  these do not describe the viewport. Slices 0 denotes mip/layer zero on
+  a tracked plain single-sample, single-layer image with matching format
+  and identity components; L nonzero base layer, V format/swizzle change,
+  ? unknown. Even a 0 does not establish memory ownership or visibility.
+  Up to twelve extra samples record stable changes in order or Slate
+  coverage after three consecutive presentations, separately from the
+  periodic budget. A long menu idle should not hide a move into Options.
+  Epic CL 588266 Vulkan SM6, 1280x720, emulated stereo, combined test:
+  33 sampled stereo sequences, 7 also matched an independent simulator
+  receipt (4 moving). All started with LRR, pFp, views ABA, commands ABB,
+  the same single image subresource and unblended RGBA writes. The first
+  observed Slate batch followed in command C. This is a point to inspect
+  **before** that batch, not permission to copy a source or choose the
+  second R. This evidence is retrospective and does not identify a shader.
+
+  * Main menu: 9 passes, 3 with Slate layouts. Options: 12 and 4.
+    Closing Options returned to 9 and 3. Exit dialog: 14 and 5 twice,
+    via a short 11-pass transition. These are observations, not rules.
+  * The observed widgets used straight-alpha source-over with alpha writes.
+    Filter-compatible unblended draws also occurred **between** widget
+    batches. A copy around a single batch misses UI; the composited image
+    alone does not preserve a separate background-independent UI layer.
+    Need a verified Unreal-side source and treatment of backdrop effects.
+  * All matched samples retained ambiguous=1 and rejected_stage=0x2000.
+    Do not use the acquire wait at BOTTOM_OF_PIPE to justify transfer
+    access to the presentation image. See [Vulkan stages](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineStageFlagBits.html)
+    and [submit waits](https://docs.vulkan.org/refpages/latest/refpages/source/VkSubmitInfo.html).
+
+  A nonzero rejected_stage is the wait mask that failed the transfer
+  check. Zero is **not** permission to submit. Unknown state, indirect
+  draws, secondary buffers and other unobserved commands preclude inferring
+  a complete rendering history from a sequence, even if ambiguous=0.
+* Before widening any gate, repeat with and without tracing, both shader
+  models when cooked, level changes, resolution and RHI changes, retirement,
+  UI opacity and a moving-headset control. Never substitute the previous
+  frame's target after an ownership change.
+
+References: [OpenXR rendering and frame timing](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/rendering.adoc)
+and [OpenXR Vulkan binding](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/extensions/khr/khr_vulkan_enable.adoc).

@@ -1,0 +1,90 @@
+#pragma once
+#include "Frame.hpp"
+#include "Tracking.hpp"
+#include <windows.h>
+#include <cwchar>
+
+namespace uevr::vkprobe {
+struct GpuOffer {
+    uint64_t size{}, alignment{};
+    uint32_t type{};
+    unsigned char driver[VK_UUID_SIZE]{};
+    static constexpr uint64_t ready(uint64_t serial) noexcept {
+        // Serial 1 carries only the immutable device and format negotiation.
+        return serial>=2 && serial<=UINT64_MAX/2 ? 2*serial-3 : 0;
+    }
+};
+
+// Private, one-producer/one-consumer mailbox. Created by the launcher for
+// one test only. No pointers, game handles or command buffers cross processes.
+struct LiveFrame {
+    static constexpr uint32_t capacity = 2048 * 1152 * 4;
+    enum : LONG { available, writing, ready, reading };
+    volatile LONG state{}, stop{}, owner{};
+    uint32_t api{};
+    char uuid[2 * VK_UUID_SIZE + 1]{};
+    FrameHeader header{};
+    uint64_t generation{}, source{}, serial{}, timestamp{};
+    volatile LONG pose_lock{}, tracking{};
+    TrackingSample requested{};
+    TrackedPair rendered{};
+    // The camera-only Shipping test has no image authority. Its pose
+    // acknowledgement cannot be confused with a captured frame.
+    volatile LONG camera_test{}, camera_lock{};
+    DWORD camera_pid{};
+    TrackedPair acknowledged{};
+    bool camera_pair(TrackedPair& pair, bool write) noexcept {
+        if (InterlockedCompareExchange(&camera_lock,1,0)) return false;
+        if (write) acknowledged = pair;
+        else pair = acknowledged;
+        InterlockedExchange(&camera_lock,0);
+        return true;
+    }
+    bool exchange_pose(TrackingSample& sample, bool write) noexcept {
+        if (InterlockedCompareExchange(&pose_lock, 1, 0)) return false;
+        if (write) requested = sample;
+        else sample = requested;
+        InterlockedExchange(&pose_lock, 0);
+        return true;
+    }
+    alignas(64) unsigned char pixels[capacity * 2];
+    GpuOffer offer{};
+    volatile LONG gpu_ready{};
+
+    static bool supports(FrameHeader h) noexcept {
+        return h.bytes() && h.width <= 2048 && h.height <= 1152 && !(h.width & 1) &&
+               h.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    }
+    bool take(LONG from, LONG to) noexcept {
+        return InterlockedCompareExchange(&state, to, from) == from;
+    }
+    bool stopped() noexcept { return InterlockedCompareExchange(&stop, 0, 0) != 0; }
+    void close() noexcept { InterlockedExchange(&stop, 1); }
+};
+static_assert(sizeof(LiveFrame) <= 20 * 1024 * 1024);
+
+struct LiveChannel {
+    HANDLE mapping{};
+    LiveFrame* frame{};
+    LiveChannel() = default;
+    LiveChannel(const LiveChannel&) = delete;
+    ~LiveChannel() {
+        if (frame) UnmapViewOfFile(frame);
+        if (mapping) CloseHandle(mapping);
+    }
+    bool open() noexcept {
+        wchar_t nonce[33]{};
+        if (GetEnvironmentVariableW(L"UEVR_VULKAN_LIVE",nonce,33)!=32) return false;
+        return open(nonce);
+    }
+    bool open(const wchar_t* nonce) noexcept {
+        wchar_t name[80]{};
+        if (mapping || !nonce || std::wcslen(nonce)!=32 ||
+            std::wcsspn(nonce, L"0123456789abcdef") != 32) return false;
+        swprintf_s(name, L"Local\\UEVR_Vulkan_%ls", nonce);
+        mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+        if (mapping) frame = static_cast<LiveFrame*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LiveFrame)));
+        return frame != nullptr;
+    }
+};
+} // namespace uevr::vkprobe

@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <vector>
 
 namespace {
@@ -185,7 +187,19 @@ struct Window {
     }
 };
 
-void exercise(bool legacy) {
+void verify_runtime() {
+    wchar_t system[MAX_PATH]{}, actual[MAX_PATH]{};
+    const auto len = GetSystemDirectoryW(system, MAX_PATH);
+    CHECK(len && len < MAX_PATH && !wcscat_s(system, L"\\vulkan-1.dll"));
+    const auto loader = GetModuleHandleW(L"vulkan-1.dll");
+    CHECK(loader);
+    const auto n = GetModuleFileNameW(loader, actual, MAX_PATH);
+    CHECK(n && n < MAX_PATH && !_wcsicmp(system, actual));
+    CHECK(!GetModuleHandleW(L"VkLayer_khronos_validation.dll"));
+    CHECK(GetModuleHandleW(L"UEVRVulkanProbe.dll"));
+}
+
+void exercise(bool legacy, bool runtime_only) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = legacy ? VK_API_VERSION_1_0 : VK_API_VERSION_1_1;
     app.pEngineName = "UEVR smoke";
@@ -217,6 +231,7 @@ void exercise(bool legacy) {
     Window a, b;
     a.open(instance, gpu, family, true, legacy);
     b.open(instance, gpu, family, false, legacy);
+    if (runtime_only) verify_runtime();
     a.render(gpu);
     b.render(gpu);
     a.render(gpu);
@@ -227,8 +242,10 @@ void exercise(bool legacy) {
 }
 } // namespace
 
-int main() {
-    exercise(true);
-    exercise(false);
+int main(int argc, char** argv) {
+    const bool runtime_only = argc == 2 && !std::strcmp(argv[1], "--runtime-only");
+    CHECK(argc == 1 || runtime_only);
+    exercise(true, runtime_only);
+    exercise(false, runtime_only);
     return 0;
 }

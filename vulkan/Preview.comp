@@ -1,0 +1,37 @@
+#version 450
+// Binary preview by default. The optional A2 reconstruction must match
+// SlatePreview::partial and its independent CPU recomposition check.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Size { uint pixels; uint partial; };
+layout(set = 0, binding = 0, std430) readonly buffer Planes { uint packedColor[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer UI { uint outputColor[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pixels) return;
+    uint a = packedColor[i];
+    uint b = packedColor[pixels + i];
+    if (((a ^ b) & 0x3fffffffu) == 0u) {
+        outputColor[i] = 0u;
+        return;
+    }
+    uvec3 finalRGB = uvec3(b, b >> 10, b >> 20) & 1023u;
+    uvec3 rgb = (finalRGB * 255u + 511u) / 1023u;
+    uint alpha = 255u;
+    uint bucket = (b >> 30) * 85u;
+    if (partial != 0u && (a >> 30) == 0u && bucket != 0u && bucket != 255u) {
+        uvec3 base = uvec3(a, a >> 10, a >> 20) & 1023u;
+        uvec3 delta = max(base, finalRGB) - min(base, finalRGB);
+        uvec3 span = max(mix(base, 1023u-base, greaterThan(finalRGB, base)), uvec3(1u));
+        uvec3 least = (255u*delta+span-1u)/span;
+        uint coverage = max(bucket, max(least.r, max(least.g, least.b)));
+        if (coverage <= bucket+42u) {
+            uvec3 color = (255u*finalRGB-(255u-coverage)*base+511u)/1023u;
+            if (all(lessThanEqual(color, uvec3(coverage)))) {
+                alpha = coverage;
+                rgb = color;
+            }
+        }
+    }
+    outputColor[i] = (alpha << 24) | rgb.r | (rgb.g << 8) | (rgb.b << 16);
+}
