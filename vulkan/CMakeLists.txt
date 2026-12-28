@@ -4,7 +4,7 @@ endif()
 
 # Headers only. Neither the probe nor the backend imports vulkan-1.dll.
 find_path(UEVR_VULKAN_INCLUDE_DIR vulkan/vk_layer.h HINTS "$ENV{VULKAN_SDK}/Include" REQUIRED)
-add_library(uevr-vulkan-layer SHARED Layer.cpp Layer.def Probe.hpp ImageNames.hpp Target.hpp Transfer.hpp Frame.hpp Readback.hpp)
+add_library(uevr-vulkan-layer SHARED Layer.cpp Layer.def Probe.hpp ImageNames.hpp Target.hpp Transfer.hpp Frame.hpp Readback.hpp SlateTrace.hpp)
 target_compile_features(uevr-vulkan-layer PRIVATE cxx_std_20)
 target_compile_definitions(uevr-vulkan-layer PRIVATE VK_NO_PROTOTYPES WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(uevr-vulkan-layer PRIVATE "${UEVR_VULKAN_INCLUDE_DIR}" ../dependencies/submodules/UESDK/src)

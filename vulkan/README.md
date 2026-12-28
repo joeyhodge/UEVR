@@ -121,6 +121,29 @@ of this transfer, not proof that nothing writes afterward. A miss does not
 mean the game missed a frame. This option adds CPU instrumentation, not GPU
 work. Do not use this mode as a performance baseline.
 
+For optional **attachment metadata only** on Development builds that use
+dynamic rendering, add `-TraceSlate` to the transfer test. UE 5.8.4 examples
+need detailed render graph markers; use per-launch arguments, not saved
+project or profile settings:
+
+```powershell
+$slate = $options.Clone()
+$slate.ArgumentList = @($options.ArgumentList) + @('-ini:Engine:[SystemSettings]:r.RDG.Events=3')
+.\Start-UEVRVulkanProbe.ps1 @slate -TraceSlate
+```
+
+An `event=slate_attachment` means a named tonemap scope stored color into
+the same live image view that a later SlateUI ElementBatch loaded and
+stored, then the underlying image was copied to a presented window image.
+The check uses command-buffer and queue submission order rather than CPU
+recording order. It does not inspect draw calls or UI contents, rule out
+intervening writes, or imply separate scene, HUD or eye images. It does not
+enable readback, add GPU commands or change image selection. No title text
+or raw handles are logged. This bounded observer intentionally misses
+legacy render passes, unlabeled or partial scopes, secondary command
+buffers and ambiguous submissions. An absent match is inconclusive.
+Do not use RDG event tracing for performance measurements.
+
 For **one local desktop image** use the following instead. This can include
 private HUD or account information. Do not upload the session directory.
 

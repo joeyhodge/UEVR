@@ -2,6 +2,7 @@
 #include "ImageNames.hpp"
 #include "Transfer.hpp"
 #include "Readback.hpp"
+#include "SlateTrace.hpp"
 #include "Target.hpp"
 
 #include <vulkan/vk_layer.h>
@@ -11,6 +12,7 @@
 #include <cwchar>
 #include <memory>
 #include <new>
+#include <optional>
 
 namespace {
 using namespace uevr::vkprobe;
@@ -163,6 +165,11 @@ struct Instance : Dispatch<Instance> {
     bool observing{};
     bool track_images{};
     bool transfers{};
+    bool trace_slate{};
+    std::atomic<PFN_vkCmdBeginDebugUtilsLabelEXT> begin_label{};
+    std::atomic<PFN_vkCmdEndDebugUtilsLabelEXT> end_label{};
+    std::atomic<PFN_vkCmdBeginRendering> rendering{};
+    std::atomic<PFN_vkCmdBeginRenderingKHR> rendering_khr{};
     uint32_t snapshot_after{};
 };
 
@@ -176,6 +183,13 @@ struct Device : Dispatch<Device> {
     PFN_vkDebugMarkerSetObjectNameEXT marker_name{};
     std::unique_ptr<ImageNames> names;
     std::unique_ptr<Transfer> transfers;
+    std::unique_ptr<SlateTrace> slate;
+    PFN_vkCreateImageView create_view{};
+    PFN_vkDestroyImageView destroy_view{};
+    PFN_vkCmdBeginDebugUtilsLabelEXT begin_label{};
+    PFN_vkCmdEndDebugUtilsLabelEXT end_label{};
+    PFN_vkCmdBeginRendering rendering{};
+    PFN_vkCmdBeginRenderingKHR rendering_khr{};
     PFN_vkBeginCommandBuffer begin_command{};
     PFN_vkCmdCopyImage copy_image{};
     PFN_vkCmdBlitImage blit_image{};
@@ -315,6 +329,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
         state->transfers = state->track_images && GetEnvironmentVariableW(L"UEVR_VULKAN_TRANSFERS", enabled, 2) == 1 && enabled[0] == L'1';
         const char* engine = info->pApplicationInfo ? info->pApplicationInfo->pEngineName : nullptr;
         if (state->transfers && engine && std::strncmp(engine, "UnrealEngine", 12) == 0) {
+            state->trace_slate = GetEnvironmentVariableW(L"UEVR_VULKAN_TRACE_SLATE", enabled, 2) == 1 && enabled[0] == L'1';
             wchar_t value[9]{};
             const auto len = GetEnvironmentVariableW(L"UEVR_VULKAN_SNAPSHOT_AFTER", value, 9);
             if (len && len < 9 && std::wcsspn(value, L"0123456789") == len) {
@@ -447,6 +462,15 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
             RESOLVE(blit_image, vkCmdBlitImage);
             RESOLVE(submit, vkQueueSubmit);
             if (d->names) d->transfers.reset(new (std::nothrow) Transfer{});
+            if (parent->trace_slate) {
+                RESOLVE(create_view, vkCreateImageView);
+                RESOLVE(destroy_view, vkDestroyImageView);
+                RESOLVE(begin_label, vkCmdBeginDebugUtilsLabelEXT);
+                RESOLVE(end_label, vkCmdEndDebugUtilsLabelEXT);
+                RESOLVE(rendering, vkCmdBeginRendering);
+                RESOLVE(rendering_khr, vkCmdBeginRenderingKHR);
+                if (d->transfers && d->create_view && d->destroy_view) d->slate.reset(new (std::nothrow) SlateTrace{});
+            }
             if (parent->snapshot_after) {
                 RESOLVE(wait_idle, vkDeviceWaitIdle);
                 auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
@@ -510,6 +534,12 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCal
             const auto& s = t->stats;
             trace.write("event=transfer_summary device=%llu acquired=%llu recorded=%llu submitted=%llu presented=%llu linked=%llu\n",
                 d->probe.id, s.acquired, s.recorded, s.submitted, s.presented, s.linked);
+        }
+        if (const auto* s = d->slate.get()) {
+            trace.write("event=slate_summary device=%llu tone_labels=%llu tone_scopes=%llu slate_scopes=%llu "
+                        "tone_attachments=%llu slate_attachments=%llu shared_presentations=%llu\n",
+                        d->probe.id, s->tone_labels, s->tone_scopes, s->slate_scopes,
+                        s->tone_attachments, s->slate_attachments, s->matches);
         }
         if (d->names) {
             trace.write("event=image_summary device=%llu candidates=%u skipped=%llu limit=%u\n",
@@ -623,6 +653,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_chain(VkDevice device, const VkSwapchainCr
     const auto result = d->create_chain(device, info, alloc, out);
     if (d->observing) {
         Guard guard{d->observations};
+        if (d->slate) d->slate->chain_change();
         auto* entry = result == VK_SUCCESS ? d->probe.create(*out) : nullptr;
         if (!entry) {
             d->event(d->probe.status(nullptr, result), old, result);
@@ -651,6 +682,7 @@ VKAPI_ATTR void VKAPI_CALL destroy_chain(VkDevice device, VkSwapchainKHR handle,
     if (d->observing) {
         Guard guard{d->observations};
         if (auto* entry = d->probe.find(handle)) {
+            if (d->slate) d->slate->chain_change();
             d->summary(*entry);
             d->probe.destroy(handle);
         }
@@ -725,12 +757,73 @@ VKAPI_ATTR VkResult VKAPI_CALL release_images(VkDevice device, const Info* info)
     return result;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL create_view(VkDevice device, const VkImageViewCreateInfo* info,
+        const VkAllocationCallbacks* alloc, VkImageView* out) {
+    auto* d = Device::get(device);
+    if (!d || !d->create_view) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto result = d->create_view(device, info, alloc, out);
+    if (d->slate && result == VK_SUCCESS) {
+        Guard guard{d->observations};
+        d->slate->create(*d->names, *info, *out);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_view(VkDevice device, VkImageView view, const VkAllocationCallbacks* alloc) {
+    auto* d = Device::get(device);
+    if (!d || !d->destroy_view) return;
+    if (d->slate) {
+        Guard guard{d->observations};
+        d->slate->destroy(view);
+    }
+    d->destroy_view(device, view, alloc);
+}
+
+VKAPI_ATTR void VKAPI_CALL begin_label(VkCommandBuffer cmd, const VkDebugUtilsLabelEXT* info) {
+    auto* d = Device::get(cmd);
+    if (!d) return;
+    auto next = d->begin_label ? d->begin_label : d->parent->begin_label.load(std::memory_order_acquire);
+    if (!next) return;
+    next(cmd, info);
+    if (d->slate) {
+        Guard guard{d->observations};
+        d->slate->push(cmd, info->pLabelName);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL end_label(VkCommandBuffer cmd) {
+    auto* d = Device::get(cmd);
+    if (!d) return;
+    auto next = d->end_label ? d->end_label : d->parent->end_label.load(std::memory_order_acquire);
+    if (!next) return;
+    next(cmd);
+    if (d->slate) {
+        Guard guard{d->observations};
+        d->slate->pop(cmd);
+    }
+}
+
+template<bool KHR>
+VKAPI_ATTR void VKAPI_CALL begin_rendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+    auto* d = Device::get(cmd);
+    if (!d) return;
+    auto next = KHR ? d->rendering_khr : d->rendering;
+    if (!next) next = (KHR ? d->parent->rendering_khr : d->parent->rendering).load(std::memory_order_acquire);
+    if (!next) return;
+    next(cmd, info);
+    if (d->slate) {
+        Guard guard{d->observations};
+        d->slate->rendering(*d->names, cmd, *info);
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL begin_command(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
     auto* d = Device::get(cmd);
     if (!d || !d->begin_command) return VK_ERROR_INITIALIZATION_FAILED;
     if (d->transfers) {
         Guard guard{d->observations};
         d->transfers->begin(cmd, info->flags);
+        if (d->slate) d->slate->begin(cmd, info->flags);
     }
     return d->begin_command(cmd, info);
 }
@@ -777,14 +870,17 @@ VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSub
     auto* d = Device::get(queue);
     if (!d || !d->submit) return VK_ERROR_INITIALIZATION_FAILED;
     Transfer::Flight observation{};
+    std::optional<SlateTrace::Batch> batch;
     if (d->transfers) {
         Guard guard{d->observations};
         observation = d->transfers->submit(queue, count, submits);
+        if (d->slate) batch = d->slate->collect(count, submits, observation.command);
     }
     const auto result = d->submit(queue, count, submits, fence);
-    if (observation.queue || result == VK_ERROR_DEVICE_LOST) {
+    if (d->slate || observation.queue || result == VK_ERROR_DEVICE_LOST) {
         Guard guard{d->observations};
         if (d->transfers) d->transfers->submitted(observation, result);
+        if (batch) d->slate->submitted(queue, *batch, observation, result);
         d->event(d->probe.status(nullptr, result), 0, result);
     }
     return result;
@@ -818,6 +914,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     // No writes to pResults, waits, command buffers or submitted images.
     Pending pending[DeviceProbe::max_chains];
     Transfer::Proof proof{};
+    uint64_t shared_view{};
     const auto count = info->swapchainCount;
     {
         Guard guard{d->observations};
@@ -830,6 +927,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             }
         }
         if (auto* t = d->transfers.get()) {
+            if (d->slate) shared_view = d->slate->consume(t->flight.serial);
             if (count == 1 && info->waitSemaphoreCount == 1) {
                 proof = t->consume(pending[0], d->names->slot(t->flight.proof.handle, false), info->pWaitSemaphores[0]);
             } else {
@@ -845,6 +943,17 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             const auto& item = pending[i];
             const auto e = d->probe.end(item, r);
             if (proof && d->transfers->finish(d->probe, proof, r)) {
+                if (shared_view) {
+                    auto& s = *d->slate;
+                    ++s.matches;
+                    if (s.reports < 16 && (s.last_source != proof.source || s.last_generation != proof.generation)) {
+                        ++s.reports;
+                        s.last_source = proof.source;
+                        s.last_generation = proof.generation;
+                        trace.write("event=slate_attachment device=%llu generation=%llu source=%llu view_id=%llu order=tonemap_slate_copy scene=composite_candidate\n",
+                            d->probe.id, proof.generation, proof.source, shared_view);
+                    }
+                }
                 if (proof.snapshot) d->readback.proof = proof;
                 if (d->transfers->changed) {
                     trace.write("event=transfer device=%llu generation=%llu source=%llu named=%u op=%s extent=%ux%u format=%d synced=acquire_submit_present scene=unverified\n",
@@ -867,13 +976,21 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice device, const char* name);
 
-PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool track_images, bool transfers, bool snapshot) noexcept {
+PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool track_images, bool transfers, bool snapshot, bool slate) noexcept {
     if (!next) {
         return nullptr;
     }
 #define HOOK(api, fn) if (std::strcmp(name, #api) == 0) return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_##api>(fn))
     HOOK(vkGetDeviceProcAddr, gdpa);
     HOOK(vkDestroyDevice, destroy_device);
+    if (slate) {
+        HOOK(vkCreateImageView, create_view);
+        HOOK(vkDestroyImageView, destroy_view);
+        HOOK(vkCmdBeginDebugUtilsLabelEXT, begin_label);
+        HOOK(vkCmdEndDebugUtilsLabelEXT, end_label);
+        HOOK(vkCmdBeginRendering, begin_rendering<false>);
+        HOOK(vkCmdBeginRenderingKHR, begin_rendering<true>);
+    }
     if (snapshot) {
         HOOK(vkDeviceWaitIdle, wait_idle);
     }
@@ -909,7 +1026,8 @@ PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool tra
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice device, const char* name) {
     auto* d = Device::get(device);
-    return d && name ? intercept(name, d->gdpa(device, name), d->names != nullptr, d->transfers != nullptr, d->wait_idle != nullptr) : nullptr;
+    return d && name ? intercept(name, d->gdpa(device, name), d->names != nullptr, d->transfers != nullptr,
+                                 d->wait_idle != nullptr, d->slate != nullptr) : nullptr;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gipa(VkInstance instance, const char* name) {
@@ -936,13 +1054,23 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gipa(VkInstance instance, const char* n
             i->marker_name.store(reinterpret_cast<PFN_vkDebugMarkerSetObjectNameEXT>(next), std::memory_order_release);
         }
     }
+    if (i->trace_slate && next) {
+        if (!std::strcmp(name, "vkCmdBeginDebugUtilsLabelEXT"))
+            i->begin_label.store(reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(next), std::memory_order_release);
+        else if (!std::strcmp(name, "vkCmdEndDebugUtilsLabelEXT"))
+            i->end_label.store(reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(next), std::memory_order_release);
+        else if (!std::strcmp(name, "vkCmdBeginRendering"))
+            i->rendering.store(reinterpret_cast<PFN_vkCmdBeginRendering>(next), std::memory_order_release);
+        else if (!std::strcmp(name, "vkCmdBeginRenderingKHR"))
+            i->rendering_khr.store(reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(next), std::memory_order_release);
+    }
     if (next && std::strcmp(name, "vkCreateDevice") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(create_device);
     }
     if (next && std::strcmp(name, "vkDestroyInstance") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_instance);
     }
-    return intercept(name, next, i->track_images, i->transfers, i->snapshot_after != 0);
+    return intercept(name, next, i->track_images, i->transfers, i->snapshot_after != 0, i->trace_slate);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_physical(VkInstance instance, const char* name) {

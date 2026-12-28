@@ -1,12 +1,137 @@
 #include "Probe.hpp"
 #include "ImageNames.hpp"
 #include "Readback.hpp"
+#include "SlateTrace.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 
 using namespace uevr::vkprobe;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
+
+static int slate_tests() {
+    auto trace = std::make_unique<SlateTrace>();
+    auto names = std::make_unique<ImageNames>();
+    const auto image = reinterpret_cast<VkImage>(uintptr_t{10});
+    const auto view = reinterpret_cast<VkImageView>(uintptr_t{11});
+    const auto queue = reinterpret_cast<VkQueue>(uintptr_t{12});
+    const auto other = reinterpret_cast<VkQueue>(uintptr_t{13});
+    const auto tone = reinterpret_cast<VkCommandBuffer>(uintptr_t{14});
+    const auto slate = reinterpret_cast<VkCommandBuffer>(uintptr_t{15});
+    const auto present = reinterpret_cast<VkCommandBuffer>(uintptr_t{16});
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.extent = {1280,720,1};
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    names->create(10, ci);
+    auto* src = names->slot(10, false);
+    CHECK(src != nullptr);
+    src->rendering_back_buffer = true;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    trace->create(*names, vi, view);
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = view;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.pColorAttachments = &color;
+    ri.layerCount = ri.colorAttachmentCount = 1;
+    ri.renderArea.extent = {1280,720};
+    Transfer::Flight f{};
+    f.command = present;
+    f.queue = queue;
+    f.serial = 22;
+    f.proof.handle = 10;
+    f.proof.source = src->id;
+    f.proof.named = true;
+    auto record = [&](VkCommandBuffer cmd, VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_LOAD) {
+        trace->begin(cmd, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        trace->push(cmd, cmd == tone ? "Tonemap 1280x720" : "SlateUI Title = test");
+        trace->push(cmd, cmd == tone ? "Nested" : "ElementBatch");
+        color.loadOp = load;
+        trace->rendering(*names, cmd, ri);
+        trace->pop(cmd);
+        trace->pop(cmd);
+    };
+    auto send = [&](VkCommandBuffer cmd, VkQueue q, VkResult result = VK_SUCCESS) {
+        VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &cmd;
+        const auto batch = trace->collect(1, &info, present);
+        trace->submitted(q, batch, cmd == present ? f : Transfer::Flight{}, result);
+    };
+    auto finish = [&] { send(present, queue); return trace->consume(f.serial); };
+    record(slate);
+    record(tone, VK_ATTACHMENT_LOAD_OP_DONT_CARE); // Parallel translation can finish out of order.
+    send(tone, queue);
+    send(slate, queue);
+    CHECK(finish() && !finish());
+    record(tone); record(slate);
+    send(slate, queue); send(tone, queue);
+    CHECK(!finish());
+    record(tone); record(slate);
+    send(tone, queue); send(slate, other);
+    CHECK(!finish());
+    record(tone); record(slate, VK_ATTACHMENT_LOAD_OP_CLEAR);
+    send(tone, queue); send(slate, queue);
+    CHECK(!finish());
+    record(tone); record(slate);
+    send(tone, queue); send(slate, queue, VK_ERROR_DEVICE_LOST);
+    CHECK(!finish());
+    record(tone); record(slate);
+    send(tone, queue);
+    trace->destroy(view);
+    trace->create(*names, vi, view);
+    send(slate, queue);
+    CHECK(!finish());
+    record(tone); record(slate);
+    trace->begin(tone, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    send(tone, queue); send(slate, queue);
+    CHECK(!finish());
+    record(tone); record(slate);
+    send(tone, queue); send(slate, queue); send(present, queue);
+    CHECK(!trace->consume(f.serial + 1) && !trace->consume(f.serial));
+    record(tone); record(slate);
+    send(tone, queue); send(slate, queue);
+    trace->chain_change();
+    CHECK(!finish());
+    record(tone);
+    trace->begin(slate, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    trace->push(slate, "SlateUI");
+    trace->push(slate, "DrawDebugCanvas");
+    trace->rendering(*names, slate, ri);
+    send(tone, queue); send(slate, queue);
+    CHECK(!finish()); // Debug text alone does not prove an elements pass.
+    record(tone); record(slate);
+    trace->push(slate, "SlateUI");
+    trace->push(slate, "DrawDebugCanvas");
+    trace->rendering(*names, slate, ri);
+    send(tone, queue); send(slate, queue);
+    CHECK(finish()); // A later debug overlay does not replace the observed elements pass.
+    record(tone);
+    ri.renderArea.extent.width = 1279;
+    record(slate);
+    ri.renderArea.extent.width = 1280;
+    send(tone, queue); send(slate, queue);
+    CHECK(!finish());
+    record(tone); record(slate);
+    send(tone, queue); send(slate, queue);
+    f.proof.blit = true;
+    CHECK(!finish());
+    f.proof.blit = false;
+    record(tone); record(slate);
+    send(tone, queue); send(slate, queue);
+    ++f.proof.source;
+    CHECK(!finish());
+    return 0;
+}
 
 static int transfer_tests() {
     FrameHeader header{};
@@ -191,6 +316,7 @@ static int transfer_tests() {
 
 int main() {
     CHECK(transfer_tests() == 0);
+    CHECK(slate_tests() == 0);
     VkInstanceCreateInfo instance{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     const char* extensions[]{VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
                              VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME};
