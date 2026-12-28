@@ -10,6 +10,7 @@
 #include "TransferPlan.hpp"
 #include "EyeTransfer.hpp"
 #include "Startup.hpp"
+#include "StereoStartup.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -106,6 +107,39 @@ static int present_marker_tests() {
 
 static int startup_tests() {
     constexpr StartupModules sat{true,true,false,false,ActiveRhi::vulkan};
+    const wchar_t* boot[]{L"Game.exe",L"-vulkan",L"-NoHMD",L"-sm6",L"-emulatestereo"};
+    CHECK(LaunchFlags::parse(4,boot).live_development(true));
+    CHECK(!LaunchFlags::parse(4,boot).live_development());
+    CHECK(!LaunchFlags::parse(5,boot).live_development(true));
+    CHECK(startup_route(sat,3,boot)==Startup::quarantine);
+    CHECK(startup_route(sat,3,boot,true)==Startup::camera);
+    CHECK(startup_route(sat,2,boot,true)==Startup::quarantine);
+    CHECK(startup_route(sat,5,boot,true)==Startup::quarantine);
+    for (auto flag : {L"-ini:Engine:[SystemSettings]:r.EnableStereoEmulation=1",
+                       L"-ExecCmds=r.enablestereoemulation 1",L"/EmulateStereo",L"-emulatestereo=1"}) {
+        const wchar_t* other[]{boot[0],boot[1],boot[2],boot[3],flag};
+        CHECK(!LaunchFlags::parse(5,other).live_development(true));
+        CHECK(startup_route(sat,5,other,true)==Startup::quarantine);
+    }
+    CHECK(startup_route({true,true,true,false,ActiveRhi::directx},3,boot,true)==Startup::quarantine);
+    {
+        volatile LONG data[2]{};
+        bool restored{};
+        int calls{};
+        auto invoke=[&]() noexcept { ++calls; return data[0]==1 && data[1]==0; };
+        CHECK(StereoStartup::request_device(data,invoke,restored));
+        CHECK(restored && !data[0] && !data[1] && calls==1);
+        CHECK(!StereoStartup::request_device(data,[]() noexcept { return false; },restored));
+        CHECK(restored && !data[0]);
+        data[1]=1;
+        CHECK(!StereoStartup::request_device(data,invoke,restored));
+        data[0]=1; data[1]=0;
+        CHECK(!StereoStartup::request_device(data,invoke,restored));
+        CHECK(calls==1 && data[0]==1 && !restored);
+        data[0]=0;
+        CHECK(StereoStartup::request_device(data,[&]() noexcept { data[0]=2; return true; },restored));
+        CHECK(!restored && data[0]==2);
+    }
     const wchar_t* vk[]{L"Game.exe",L"-VULKAN",L"-EmulateStereo",L"-NoHMD",L"-dx12"};
     const wchar_t* dx[]{L"Game.exe",L"-d3d11",L"-other=-vulkan"};
     const wchar_t* fixture[]{L"UnrealGame.exe",L"-Vulkan",L"-emulatestereo",L"-NoHMD",L"-SM5",L"-sm6"};
@@ -1532,6 +1566,7 @@ static int factory_frame_tests() {
         CHECK(!client.bind_factory(frame.uuid));
         frame.header=standard;
         CHECK(!client.bind_factory("1"));
+        CHECK(!client.bind_factory(frame.uuid,true));
         CHECK(client.bind_factory(frame.uuid));
         CHECK(client.generation==2 && client.header.bytes()==standard.bytes());
         frame.source=3;
@@ -1699,6 +1734,111 @@ static int factory_frame_tests() {
     CHECK(!FactorySlate::source(&image,14,maximized));
     image.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     CHECK(!FactorySlate::source(&image,14,standard));
+    {
+        bool seen[32]{};
+        for (unsigned pass=0;pass<2;++pass) {
+            for (unsigned a=0;a<4;++a) for (unsigned b=4;b<8;++b) {
+                const auto i=FactoryGpu::index(a,b,pass!=0);
+                CHECK(i<32 && !seen[i]);
+                seen[i]=true;
+                CHECK(FactoryGpu::index(a,b-4,pass!=0)>=32);
+                CHECK(FactoryGpu::index(b,a,pass!=0)>=32);
+            }
+        }
+        FactoryGpu bridge;
+        auto queue=reinterpret_cast<VkQueue>(uintptr_t(111));
+        auto fence=reinterpret_cast<VkFence>(uintptr_t(444));
+        bridge.commands[0]=reinterpret_cast<VkCommandBuffer>(uintptr_t(222));
+        CHECK(!bridge.stage(queue,0,4,1,0,fence));
+        CHECK(bridge.stage(queue,0,4,2,0,fence));
+        CHECK(!bridge.stage(queue,0,4,2,0,fence));
+        bridge.pump(reinterpret_cast<VkQueue>(uintptr_t(112)));
+        CHECK(bridge.phase.load()==FactoryGpu::Phase::queued);
+        bridge.pump(queue);
+        CHECK(bridge.phase.load()==FactoryGpu::Phase::stale && !bridge.publisher.link.last_signal);
+    }
+    // A GPU receipt belongs to one presentation, not to the newest pose.
+    // The private slots stay held across an incomplete export fence.
+    for (int scenario=0;scenario<5;++scenario) {
+        LiveChannel local;
+        CHECK(local_slot(local));
+        auto& frame=*local.frame;
+        frame.factory_gpu=1;
+        CHECK(frame.take(LiveFrame::available,LiveFrame::writing));
+        FactoryFrames pending;
+        pending.armed=true;
+        pending.bound=52;
+        pending.window.generation=2;
+        auto& job=pending.jobs[1];
+        job.pending=true;
+        job.present=843;
+        job.generation=2;
+        job.source=52;
+        job.post=7;
+        pending.planes[1].busy=true;
+        pending.planes[7].busy=true;
+        pending.output.instance=reinterpret_cast<VkInstance>(uintptr_t(55));
+        pending.output.phase=FactoryGpu::Phase::submitted;
+        pending.output.plane=1;
+        pending.output.serial=2;
+        pending.staged.frame=228;
+        pending.staged.sample.sequence=64;
+        pending.staged.sample.tick=GetTickCount64();
+        pending.status=[](VkDevice,VkFence){return VK_NOT_READY;};
+        pending.poll(frame);
+        CHECK(frame.state==LiveFrame::writing && job.pending && pending.planes[1].busy &&
+              pending.planes[7].busy && !pending.published && !frame.stopped());
+        pending.status=[](VkDevice,VkFence){return VK_SUCCESS;};
+        pending.reset=[](VkDevice,uint32_t,const VkFence*){return VK_SUCCESS;};
+        if (scenario==1) pending.cancel();
+        if (scenario==2) ++pending.window.generation;
+        if (scenario==3) ++pending.bound;
+        if (scenario==4) pending.staged.sample.tick=0;
+        pending.poll(frame);
+        if (scenario) {
+            CHECK(!pending.published && frame.stopped() && frame.state!=LiveFrame::ready);
+        } else {
+            CHECK(pending.published==1 && !job.pending && !pending.planes[1].busy && !pending.planes[7].busy);
+            CHECK(frame.state==LiveFrame::ready && frame.serial==843 && frame.transfer_serial==2 &&
+                  frame.rendered.frame==228 && pending.receipts[0].request==64);
+        }
+    }
+    {
+        VulkanComponent client;
+        CHECK(local_slot(client.channel));
+        auto& frame=*client.channel.frame;
+        frame.owner=frame.tracking=1;
+        frame.camera_pid=1;
+        frame.camera_test=2;
+        std::memset(frame.uuid,'2',VK_UUID_SIZE*2);
+        frame.generation=3;
+        frame.header=standard;
+        frame.factory_gpu=1;
+        CHECK(!client.bind_factory(frame.uuid,true));
+        frame.offer.size=LiveGpu::bytes;
+        CHECK(!client.bind_factory(frame.uuid));
+        CHECK(client.bind_factory(frame.uuid,true));
+        frame.api=VK_API_VERSION_1_3;
+        frame.source=123;
+        frame.gpu_ready=1;
+        frame.serial=404;
+        frame.transfer_serial=2;
+        TrackingSample sample{1,GetTickCount64(),1000};
+        for (unsigned i=0;i<2;++i)
+            sample.eyes[i]={i ? .032f : -.032f,0,0,0,0,0,1,-.8f,.8f,.8f,-.8f};
+        client.poses.remember(sample);
+        frame.rendered.sample=sample;
+        frame.rendered.frame=9;
+        frame.timestamp=sample.tick;
+        unsigned char untouched=0x76;
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready) && client.acquire(&untouched,100));
+        CHECK(untouched==0x76 && client.source==123 && client.last==404 && client.transfer_serial==2);
+        CHECK(frame.take(LiveFrame::reading,LiveFrame::ready));
+        frame.serial=410;
+        frame.transfer_serial=4;
+        ++frame.rendered.frame;
+        CHECK(!client.acquire(&untouched,100) && frame.stopped());
+    }
     FactoryFrames f;
     Pending item{};
     item.queue.handle=queue;

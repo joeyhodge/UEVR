@@ -2,6 +2,7 @@
 #include "FactorySlate.hpp"
 #include "FactoryMarkers.hpp"
 #include "Readback.hpp"
+#include "FactoryGpu.hpp"
 
 namespace uevr::vkprobe {
 // Separate, explicitly armed test. The application owns the image, layouts
@@ -9,7 +10,7 @@ namespace uevr::vkprobe {
 // while we know the exact layout, never against an acquired WSI image.
 struct FactoryFrames {
     using Layout=FactorySlate::Layout;
-    static constexpr uint32_t slots=4;
+    static constexpr uint32_t slots=FactoryGpu::slots;
     FrameHeader header{};
     uint32_t bytes{};
     struct Window {
@@ -49,6 +50,11 @@ struct FactoryFrames {
         uint32_t plane{};
     };
     Readback gpu{};
+    FactoryGpu output{};
+    TrackedPair staged{};
+    struct Receipt { uint64_t present,frame,request,generation; };
+    Receipt receipts[128]{};
+    unsigned aged{}, unpaired{}, out_of_order{}, stale_pose{}, occupied{}, late_export{};
     PFN_vkQueueSubmit submit{};
     PFN_vkGetFenceStatus status{};
     PFN_vkResetFences reset{};
@@ -60,6 +66,13 @@ struct FactoryFrames {
     VkQueue queue{};
     unsigned warm{};
     Layout layout{};
+
+    void cancel() noexcept {
+        // A job may be between the two fences when its swapchain retires.
+        // Keep all resources until device teardown, but revoke publication.
+        failed.store(true);
+        armed.store(false);
+    }
 
     static Window current(const DeviceProbe& probe) noexcept {
         Window w{};
@@ -81,10 +94,12 @@ struct FactoryFrames {
         ReleaseSRWLockShared(observations);
         return result;
     }
-    bool prepare(LiveFrame& frame) noexcept {
-        if (!device || !observations) return false;
+    bool prepare(LiveFrame& frame,const wchar_t* lease=nullptr) noexcept {
+        if (!device || !observations || frame.factory_gpu!=unsigned(output.enabled())) return false;
         window=snapshot();
         if (!window.handle || !init(window.frame)) return false;
+        if (output.enabled() && !output.prepare(frame.offer,gpu.physical,gpu.gdpa,gpu.buffer,bytes,lease))
+            return false;
         // No observation lock across driver calls. Reject a resize while allocating.
         const auto check=snapshot();
         if (window.handle!=check.handle || window.generation!=check.generation ||
@@ -104,7 +119,8 @@ struct FactoryFrames {
         status=reinterpret_cast<PFN_vkGetFenceStatus>(proc("vkGetFenceStatus"));
         reset=reinterpret_cast<PFN_vkResetFences>(proc("vkResetFences"));
         destroy=reinterpret_cast<PFN_vkDestroyFence>(proc("vkDestroyFence"));
-        if (!create || !status || !reset || !destroy || !gpu.allocate(bytes*slots*2,true)) return false;
+        if (!create || !status || !reset || !destroy || !gpu.allocate(bytes*slots*2,!output.enabled(),output.enabled()))
+            return false;
         VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         for (auto& j:jobs)
             if (create(gpu.device,&info,nullptr,&j.fence)!=VK_SUCCESS) return false;
@@ -182,10 +198,11 @@ struct FactoryFrames {
         buffer.size=bytes;
         buffer.srcQueueFamilyIndex=buffer.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
         buffer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-        buffer.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        buffer.dstAccessMask=output.enabled() ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_HOST_READ_BIT;
         std::swap(image.oldLayout,image.newLayout);
         std::swap(image.srcAccessMask,image.dstAccessMask);
-        gpu.barrier(c.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,
+        const VkPipelineStageFlags dst=output.enabled() ? 0 : VK_PIPELINE_STAGE_HOST_BIT;
+        gpu.barrier(c.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|dst,
                     0,0,nullptr,1,&buffer,before ? 1 : 0,before ? &image : nullptr);
     }
     static Submit inspect(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
@@ -199,14 +216,14 @@ struct FactoryFrames {
         if (!armed.load() || failed.load()) return nullptr;
         if (!valid || !window.handle || item.handle!=window.handle || item.generation!=window.generation ||
             !item.queue.handle || item.queue.flags ||
+            (output.enabled() && item.queue.family!=output.publisher.graphics) ||
             (bound && (queue!=item.queue.handle || bound!=s.source))) {
             failed.store(true);
             return nullptr;
         }
         if (s.layout==Layout::unknown) { ++unsuitable; warm=0; return nullptr; }
         if (s.layout!=layout) { warm=0; layout=s.layout; }
-        queue=item.queue.handle;
-        bound=s.source;
+        if (!bound) { queue=item.queue.handle; bound=s.source; }
         if (warm<3) { ++warm; return nullptr; }
         if (!s.before || !s.after) return nullptr;
         const auto pre=unsigned(s.before%(2*slots)), post=unsigned(s.after%(2*slots));
@@ -231,13 +248,74 @@ struct FactoryFrames {
         ++fenced;
         j.pending.store(true);
     }
-    // Sole reader/retirer: the PID-bound camera control worker. No waiting
-    // on the game or sharing mapped VkDeviceMemory with another process.
+    void release_planes(unsigned i) noexcept {
+        const auto post=jobs[i].post;
+        jobs[i].pending.store(false);
+        planes[post].busy.store(false);
+        planes[i].busy.store(false);
+    }
+    void publish(LiveFrame& frame,unsigned i,const TrackedPair& pair) noexcept {
+        const auto& j=jobs[i];
+        const auto index=published.load();
+        if (index>=std::size(receipts) || !armed.load() || failed.load() || frame.stopped() ||
+            !window.generation || window.generation!=j.generation || !bound || bound!=j.source) {
+            frame.close();
+            return;
+        }
+        frame.api=VK_API_VERSION_1_3;
+        std::memcpy(frame.uuid,uuid,sizeof(uuid));
+        frame.source=j.source;
+        frame.serial=delivered=j.present;
+        frame.rendered=pair;
+        last_frame=pair.frame;
+        frame.timestamp=planes[i].tick;
+        if (output.enabled()) frame.transfer_serial=output.serial;
+        else {
+            const auto* data=static_cast<const unsigned char*>(gpu.mapped);
+            std::memcpy(frame.pixels,data+bytes*i,bytes);
+            std::memcpy(frame.pixels+bytes,data+bytes*j.post,bytes);
+        }
+        if (!armed.load() || failed.load() || frame.stopped() ||
+            !frame.take(LiveFrame::writing,LiveFrame::ready)) {
+            frame.close();
+            return;
+        }
+        receipts[index]={j.present,pair.frame,pair.sample.sequence,j.generation};
+        ++published;
+    }
+    void retire_export(LiveFrame& frame) noexcept {
+        using Phase=FactoryGpu::Phase;
+        const auto state=output.phase.load(std::memory_order_acquire);
+        if (state==Phase::idle || state==Phase::queued) return;
+        if (state==Phase::failed) { failed.store(true); return; }
+        if (state==Phase::stale) {
+            // Nothing was submitted. The same timeline value is still available.
+            ++expired;
+            ++late_export;
+            InterlockedExchange(&frame.state,LiveFrame::available);
+        } else {
+            const auto result=status(gpu.device,output.fence);
+            if (result==VK_NOT_READY) return;
+            if (result!=VK_SUCCESS || reset(gpu.device,1,&output.fence)!=VK_SUCCESS ||
+                !fresh_pose(staged.sample.tick,GetTickCount64())) {
+                // The external semaphore has advanced. Never skip the return acquire.
+                failed.store(true);
+                return;
+            }
+            publish(frame,output.plane,staged);
+        }
+        release_planes(output.plane);
+        output.phase.store(Phase::idle);
+    }
+    // Sole reader/retirer: the PID-bound camera worker. In GPU mode a
+    // verified pair retains BOTH private planes through its export fence.
     void poll(LiveFrame& frame) noexcept {
+        if (!armed.load() || failed.load()) { frame.close(); return; }
+        if (output.enabled()) retire_export(frame);
         if (failed.load()) { frame.close(); return; }
         for (unsigned i=0;i<slots;++i) {
             auto& j=jobs[i];
-            if (!j.pending.load()) continue;
+            if (!j.pending.load() || (output.phase.load()!=FactoryGpu::Phase::idle && output.plane==i)) continue;
             const auto result=status(gpu.device,j.fence);
             if (result==VK_NOT_READY) continue;
             if (result!=VK_SUCCESS) { failed.store(true); return; }
@@ -247,28 +325,27 @@ struct FactoryFrames {
             if (!journal.events[j.stamp+2].ready.load() && fresh_pose(tick,now)) continue;
             PresentTimeline::Match m{};
             TrackedPair pair{};
-            if (j.present>delivered && fresh_pose(tick,now) &&
-                journal.bracket(j.stamp,j.present,j.generation,m) && m.frame>last_frame &&
-                NativeTracking::get().resolve(m.frame,pair) && pair.sample.sequence==m.request &&
-                fresh_pose(pair.sample.tick,now) && frame.take(LiveFrame::available,LiveFrame::writing)) {
-                frame.api=VK_API_VERSION_1_3;
-                std::memcpy(frame.uuid,uuid,sizeof(uuid));
-                frame.source=j.source;
-                frame.serial=delivered=j.present;
-                frame.rendered=pair;
-                last_frame=m.frame;
-                frame.timestamp=tick;
-                const auto* data=static_cast<const unsigned char*>(gpu.mapped);
-                std::memcpy(frame.pixels,data+bytes*i,bytes);
-                std::memcpy(frame.pixels+bytes,data+bytes*j.post,bytes);
-                ++published;
-                InterlockedExchange(&frame.state,LiveFrame::ready);
-            } else ++expired;
             if (reset(gpu.device,1,&j.fence)!=VK_SUCCESS) { failed.store(true); return; }
-            const auto post=j.post;
-            j.pending.store(false);
-            planes[post].busy.store(false);
-            planes[i].busy.store(false);
+            if (!fresh_pose(tick,now)) ++aged;
+            else if (!journal.bracket(j.stamp,j.present,j.generation,m)) ++unpaired;
+            else if (j.present<=delivered || m.frame<=last_frame) ++out_of_order;
+            else if (!NativeTracking::get().resolve(m.frame,pair) || pair.sample.sequence!=m.request ||
+                     !fresh_pose(pair.sample.tick,now)) ++stale_pose;
+            else if ((output.enabled() && InterlockedCompareExchange(&frame.gpu_ready,0,0)!=1) ||
+                     !frame.take(LiveFrame::available,LiveFrame::writing)) ++occupied;
+            else {
+                if (output.enabled()) {
+                    staged=pair;
+                    if (!output.stage(queue,i,j.post,uint64_t(published.load())+2,pair.sample.tick,j.fence))
+                        failed.store(true);
+                } else {
+                    publish(frame,i,pair);
+                    release_planes(i);
+                }
+                continue;
+            }
+            ++expired;
+            release_planes(i);
         }
     }
 };

@@ -6,6 +6,30 @@ layout(push_constant) uniform Size { uint pixels; uint partial; };
 layout(set = 0, binding = 0, std430) readonly buffer Planes { uint packedColor[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer UI { uint outputColor[]; };
 
+// Same integer test as SlatePreview::neutral. Reject unexplained color
+// changes rather than interpreting an opaque or two-bit alpha as a matte.
+uint neutral(uint a, uint b) {
+    bool white = (b & 0x3fffffffu) > (a & 0x3fffffffu);
+    uvec3 x = uvec3(a, a >> 10, a >> 20) & 1023u;
+    uvec3 y = uvec3(b, b >> 10, b >> 20) & 1023u;
+    if (white) { x = 1023u - x; y = 1023u - y; }
+    if (any(greaterThan(y, x))) return 0u;
+    uint span = max(x.r, max(x.g, x.b));
+    if (span == 0u) return 0u;
+    uint result = span == x.r ? y.r : span == x.g ? y.g : y.b;
+    uint t = (255u * result + span / 2u) / span;
+    if (t == 0u || t == 255u) return 0u;
+    uint coverage = 255u - t;
+    uint before = a >> 30, after = b >> 30;
+    if (before == 3u) {
+        if (after != 3u) return 0u;
+    } else if (before != 0u || abs(int(coverage) - int(after * 85u)) > 43) return 0u;
+    ivec3 residual = abs(ivec3(x * result) - ivec3(y * span));
+    ivec3 quantized = abs(ivec3((x * t + 127u) / 255u) - ivec3(y));
+    if (any(greaterThan(residual, ivec3(span))) || any(greaterThan(quantized, ivec3(2)))) return 0u;
+    return coverage * (white ? 0x01010101u : 0x01000000u);
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pixels) return;
@@ -19,7 +43,10 @@ void main() {
     uvec3 rgb = (finalRGB * 255u + 511u) / 1023u;
     uint alpha = 255u;
     uint bucket = (b >> 30) * 85u;
-    if (partial != 0u && (a >> 30) == 0u && bucket != 0u && bucket != 255u) {
+    if (partial == 2u) {
+        uint shade = neutral(a, b);
+        if (shade != 0u) { outputColor[i] = shade; return; }
+    } else if (partial == 1u && (a >> 30) == 0u && bucket != 0u && bucket != 255u) {
         uvec3 base = uvec3(a, a >> 10, a >> 20) & 1023u;
         uvec3 delta = max(base, finalRGB) - min(base, finalRGB);
         uvec3 span = max(mix(base, 1023u-base, greaterThan(finalRGB, base)), uvec3(1u));

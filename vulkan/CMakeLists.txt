@@ -15,7 +15,7 @@ set_target_properties(uevr-vulkan-layer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>"
     PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>")
 foreach(asset IN ITEMS UEVRVulkanProbe.json Start-UEVRVulkanProbe.ps1 Start-UEVRVulkanFactory.ps1
-        Test-UEVRVulkanSimulator.ps1 Test-UEVRVulkanLive.ps1 Test-UEVRVulkanCamera.ps1
+        Test-UEVRVulkanSimulator.ps1 Test-UEVRVulkanLive.ps1 Test-UEVRVulkanCamera.ps1 Test-UEVRVulkanReceipts.ps1
         Get-UEVRVulkanInventory.ps1 Get-UEVRVulkanSlateReport.ps1 README.md Compatibility.md)
     configure_file("${asset}" "${CMAKE_CURRENT_BINARY_DIR}/assets/${asset}" COPYONLY)
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>/${asset}"

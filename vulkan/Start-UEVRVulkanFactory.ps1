@@ -6,9 +6,13 @@ param(
     [Parameter(Mandatory)][string]$GameDirectory,
     [switch]$CorrelatePresent,
     [switch]$SlateFrames,
+    [switch]$EngineStereo,
+    [switch]$GpuMailbox,
     [string]$Launcher = "$env:LOCALAPPDATA\Epic Games\Launcher\EpicGamesLauncher.exe"
 )
 $ErrorActionPreference='Stop'
+if ($EngineStereo -and !$SlateFrames) {throw 'Engine stereo needs the explicit frame test.'}
+if ($GpuMailbox -and !$SlateFrames) {throw 'GPU transport needs the explicit frame test.'}
 if ($SlateFrames -and !$CorrelatePresent) {throw 'The opt-in Slate frame check needs -CorrelatePresent.'}
 $identity=& "$PSScriptRoot\Get-UEVRVulkanInventory.ps1" -GameDirectory $GameDirectory | ConvertFrom-Json
 if ($identity.distribution -ne 'Epic') {throw 'Only the reviewed Epic build is supported.'}
@@ -68,6 +72,8 @@ $m['UEVR_VULKAN_LOG_DIR']=$session
 $m['UEVR_VULKAN_TARGET']=$target.FullName
 if ($CorrelatePresent) {$m['UEVR_VULKAN_PRESENT_MARKERS']='1'}
 if ($SlateFrames) {$m['UEVR_VULKAN_FACTORY_PLANES']='1'}
+if ($EngineStereo) {$m['UEVR_VULKAN_ENGINE_STEREO']='1'}
+if ($GpuMailbox) {$m['UEVR_VULKAN_FACTORY_GPU']='1'}
 $process=[Diagnostics.Process]::Start($start)
 $process.Dispose()
 Write-Warning 'Launch ONLY Satisfactory. Do not inject a second backend. Fully exit Epic after the check.'

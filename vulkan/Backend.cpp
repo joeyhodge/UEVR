@@ -44,7 +44,8 @@ Startup startup() noexcept {
     };
     int n{};
     auto** args = CommandLineToArgvW(GetCommandLineW(),&n);
-    const auto route = startup_route(modules, n, args);
+    const auto created=layer_module && StereoStartup::get().state.load()==StereoStartup::State::created;
+    const auto route = startup_route(modules, n, args,created);
     if (args) LocalFree(args);
     return route == Startup::camera && !epic ? Startup::quarantine : route;
 }
@@ -106,7 +107,7 @@ bool backend_layer_requested() noexcept {
     auto** args = CommandLineToArgvW(GetCommandLineW(), &n);
     const auto flags = LaunchFlags::parse(n, args);
     if (args) LocalFree(args);
-    return flags.live_development() &&
+    return flags.live_development(StereoStartup::requested()) &&
            StereoLayout::development(uintptr_t(GetModuleHandleW(nullptr))).ready();
 }
 
@@ -117,7 +118,12 @@ bool start_backend_tracking(LiveFrame& frame) noexcept {
         frame.gpu_ready || frame.serial || !frame.offer.size || frame.state != LiveFrame::available ||
         !backend_layer_requested()) return false;
     const auto exe = uintptr_t(GetModuleHandleW(nullptr));
-    return NativeTracking::get().start(frame, exe, StereoLayout::development(exe));
+    const auto layout=StereoLayout::development(exe);
+    auto& t=NativeTracking::get();
+    if (!t.start(frame,exe,layout)) return false;
+    if (!StereoStartup::requested() || StereoStartup::get().arm(layout,exe,false)) return true;
+    t.retire();
+    return false;
 }
 
 // Runs on a control thread, never under loader or observation locks.
@@ -129,7 +135,8 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     auto* capture=observer ? observer->frames.get() : nullptr;
     if (f.camera_test!=(capture ? 2 : 1) || f.camera_pid!=GetCurrentProcessId() || f.stopped() || f.tracking ||
         (capture && (!observer->correlate || !on(L"UEVR_VULKAN_FACTORY_PLANES"))) ||
-        f.gpu_ready || f.offer.size || f.serial || f.state!=LiveFrame::available ||
+        f.factory_gpu!=unsigned(capture && capture->output.enabled()) ||
+        f.gpu_ready || f.offer.size || f.serial || f.transfer_serial || f.state!=LiveFrame::available ||
         InterlockedCompareExchange(&f.owner, LONG(GetCurrentProcessId()),0)) return;
     Module engine{L"FactoryGameEGS-Engine-Win64-Shipping.dll"};
     Module core{L"FactoryGameEGS-Core-Win64-Shipping.dll"};
@@ -142,7 +149,7 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     auto& adapter = NativeTracking::get();
     if (!layout.ready() || (observer && (observer->stopping.load() || core.handle!=observer->core)) ||
         (correlate && !FactoryMarkers::verified(slate.address(),commands.address(),engine.address(),core.address())) ||
-        (capture && !capture->prepare(f)) ||
+        (capture && !capture->prepare(f,ipc.lease)) ||
         !adapter.start(f,engine.address(),layout)) {
         if (correlate) FactoryCamera::report({},false,false);
         InterlockedExchange(&f.tracking,-1);
@@ -199,6 +206,14 @@ bool FactoryCamera::prepare() noexcept {
         uintptr_t(render_frame)!=uintptr_t(core)+0x823348) return false;
 
     correlate=on(L"UEVR_VULKAN_PRESENT_MARKERS");
+    const bool bootstrap=StereoStartup::requested();
+    if (bootstrap) {
+        int n{};
+        auto** args=CommandLineToArgvW(GetCommandLineW(),&n);
+        const auto flags=LaunchFlags::parse(n,args);
+        if (args) LocalFree(args);
+        if (!frames || !correlate || !flags.camera_only(true)) return false;
+    }
     wchar_t name[64]{};
     swprintf_s(name,L"Local\\UEVR_Vulkan_Camera_%lu",GetCurrentProcessId());
     auto event=CreateEventW(nullptr,TRUE,FALSE,name);
@@ -206,7 +221,32 @@ bool FactoryCamera::prepare() noexcept {
     if (GetLastError()==ERROR_ALREADY_EXISTS) { CloseHandle(event); return false; }
     trigger=event;
     try {
-        worker=std::thread([this] {
+        worker=std::thread([this,bootstrap,layout] {
+            if (bootstrap) {
+                // The game's module is not mapped yet at vkCreateDevice.
+                // Wait only on this control worker. Never call the engine
+                // from here, or fall back to late stereo activation.
+                Module engine{L"FactoryGameEGS-Engine-Win64-Shipping.dll"};
+                HMODULE fg{};
+                const auto start=GetTickCount64();
+                while (!stopping.load() && GetTickCount64()-start<60000) {
+                    if (GetModuleHandleExW(0,L"FactoryGameEGS-FactoryGame-Win64-Shipping.dll",&fg)) break;
+                    Sleep(20);
+                }
+                auto& init=StereoStartup::get();
+                if (fg && !stopping.load() && engine.address() && layout.vtable==engine.address()+0x1c70388 &&
+                    init.arm(layout,engine.address(),true)) {
+                    while (!stopping.load() && GetTickCount64()-start<120000) {
+                        const auto state=init.state.load();
+                        if (state!=StereoStartup::State::armed && state!=StereoStartup::State::starting) break;
+                        Sleep(20);
+                    }
+                    init.cancel();
+                }
+                if (fg) FreeLibrary(fg);
+                report_startup(unsigned(init.state.load()));
+                if (init.state.load()!=StereoStartup::State::created || stopping.load()) return;
+            }
             // No polling the file system or doing symbol work on a draw.
             // A signal alone is insufficient: require a fresh, PID-bound
             // camera-only lease and the actual Vulkan RHI when activated.

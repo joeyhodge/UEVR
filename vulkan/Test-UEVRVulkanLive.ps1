@@ -12,6 +12,7 @@ param(
     [switch]$ImGuiOverlay,
     [switch]$GpuMailbox,
     [switch]$BackendLayer,
+    [switch]$EngineStereo,
     [switch]$PropagateAlpha,
     [switch]$NoRenderAhead,
     [switch]$TranslucentPreview,
@@ -76,7 +77,7 @@ try {
         $options = @{
             Exe=$Exe; ArgumentList=$ArgumentList; LiveChannel=$nonce; DelaySeconds=$DelaySeconds
             LiveControlDirectory=$ControlDirectory; Tracking=$Tracking; ExerciseTracking=$ExerciseTracking
-            GpuMailbox=$GpuMailbox; BackendLayer=$BackendLayer
+            GpuMailbox=$GpuMailbox; BackendLayer=$BackendLayer; EngineStereo=$EngineStereo
             PropagateAlpha=$PropagateAlpha; NoRenderAhead=$NoRenderAhead
         }
         & "$PSScriptRoot\Start-UEVRVulkanProbe.ps1" -Unreal -Vulkan -TraceTransfers -TraceSlate @options

@@ -50,6 +50,10 @@ struct LiveFrame {
     alignas(64) unsigned char pixels[capacity * 2];
     GpuOffer offer{};
     volatile LONG gpu_ready{};
+    // Factory presentations are not contiguous. Never use their serial
+    // as a shared semaphore value, nor a semaphore value as a pose ID.
+    uint32_t factory_gpu{};
+    uint64_t transfer_serial{};
 
     static bool supports(FrameHeader h) noexcept {
         return h.bytes() && h.width <= 2048 && h.height <= 1152 && !(h.width & 1) &&
@@ -70,6 +74,7 @@ static_assert(sizeof(LiveFrame) <= 20 * 1024 * 1024);
 struct LiveChannel {
     HANDLE mapping{};
     LiveFrame* frame{};
+    wchar_t lease[33]{};
     LiveChannel() = default;
     LiveChannel(const LiveChannel&) = delete;
     ~LiveChannel() {
@@ -88,6 +93,7 @@ struct LiveChannel {
         swprintf_s(name, L"Local\\UEVR_Vulkan_%ls", nonce);
         mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
         if (mapping) frame = static_cast<LiveFrame*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LiveFrame)));
+        if (frame) std::memcpy(lease,nonce,sizeof(lease));
         return frame != nullptr;
     }
 };

@@ -384,8 +384,12 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
                 state->snapshot_after = wcstoul(value, nullptr, 10);
             }
             const auto* flag = std::wcsstr(GetCommandLineW(), L" -emulatestereo");
+            bool stereo=flag && (flag[15] == 0 || flag[15] == L' ');
+#ifdef UEVR_ENABLE_VULKAN
+            if (StereoStartup::requested()) stereo=!flag && backend_layer_requested();
+#endif
             state->live = state->trace_slate && !state->snapshot_after && !std::strcmp(engine, "UnrealEngine5.8") &&
-                flag && (flag[15] == 0 || flag[15] == L' ') &&
+                stereo &&
                 GetEnvironmentVariableW(L"UEVR_VULKAN_LIVE", nullptr, 0) == 33;
 #ifdef UEVR_ENABLE_VULKAN
             if (factory_observer_requested()) {
@@ -617,10 +621,11 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
             auto camera=std::unique_ptr<FactoryCamera>{new (std::nothrow) FactoryCamera{}};
             wchar_t option[2]{};
             const bool planes=GetEnvironmentVariableW(L"UEVR_VULKAN_FACTORY_PLANES",option,2)==1 && option[0]==L'1';
+            const bool external=GetEnvironmentVariableW(L"UEVR_VULKAN_FACTORY_GPU",option,2)==1 && option[0]==L'1';
             if (planes && camera && identity[0] && parent->api==VK_API_VERSION_1_3 && d->submit &&
                 Readback::allowed(parent->api,*info)) {
                 auto f=std::unique_ptr<FactoryFrames>{new (std::nothrow) FactoryFrames{}};
-                if (f) {
+                if (f && (!external || f->output.reserve(physical,*out,parent->instance,parent->gipa,gdpa,*info))) {
                     f->gpu.device=*out;
                     f->gpu.physical=physical;
                     f->gpu.gdpa=gdpa;
@@ -641,6 +646,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
                 trace.write("event=present_marker_test armed=1 image_access=0\n");
             if (planes) trace.write("event=factory_planes available=%u armed=0\n",
                                     unsigned(d->camera && d->camera->frames && d->camera->correlate));
+            if (external) trace.write("event=factory_gpu available=%u armed=0\n",
+                                    unsigned(d->camera && d->camera->frames && d->camera->frames->output.enabled()));
         }
 #endif
         if (parent->track_images) {
@@ -659,6 +666,13 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCal
         return;
     }
 #ifdef UEVR_ENABLE_VULKAN
+    if (d->live || d->camera) {
+        auto& startup=StereoStartup::get();
+        startup.cancel();
+        if (StereoStartup::requested())
+            trace.write("event=engine_stereo verified=%u state=%u\n",
+                unsigned(startup.state.load()==StereoStartup::State::created),unsigned(startup.state.load()));
+    }
     d->camera.reset();
 #endif
     if (d->readback.ready(d->probe.lost)) {
@@ -812,6 +826,9 @@ VKAPI_ATTR VkResult VKAPI_CALL create_chain(VkDevice device, const VkSwapchainCr
         if (auto* entry = d->probe.find(info->oldSwapchain)) {
             old = entry->images.generation();
             d->probe.retire(info->oldSwapchain);
+#ifdef UEVR_ENABLE_VULKAN
+            if (d->camera && d->camera->active.load()) d->camera->cancel();
+#endif
         }
     }
     const auto result = d->create_chain(device, info, alloc, out);
@@ -821,6 +838,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_chain(VkDevice device, const VkSwapchainCr
         if (d->live && d->live->owner) d->live->stop();
 #ifdef UEVR_ENABLE_VULKAN
         if (d->camera && d->camera->active.load()) d->camera->cancel();
+        if ((d->camera || d->live) && StereoStartup::requested())
+            trace.write("event=engine_startup state=%u\n",unsigned(StereoStartup::get().state.load()));
 #endif
         auto* entry = result == VK_SUCCESS ? d->probe.create(*out) : nullptr;
         if (!entry) {
@@ -1297,6 +1316,11 @@ VKAPI_ATTR void VKAPI_CALL blit_image(VkCommandBuffer cmd, VkImage src, VkImageL
 VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
     auto* d = Device::get(queue);
     if (!d || !d->submit) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef UEVR_ENABLE_VULKAN
+    if (auto* c=d->camera.get(); c && c->frames && c->active.load() && !c->stopping.load() &&
+        c->frames->armed.load() && !c->frames->failed.load())
+        c->frames->output.pump(queue);
+#endif
     Transfer::Flight observation{};
     std::optional<SlateTrace::Batch> batch;
     if (d->transfers) {
@@ -1656,7 +1680,18 @@ void uevr::vkprobe::FactoryCamera::report(const PresentTimeline::Report& r,bool 
                 unsigned(installed),unsigned(restored),unsigned(r.unreliable),r.starts,r.ends,r.entered,r.returned,
                 r.brackets,r.absent_pose,r.rejected,r.matched,r.handoffs);
 }
+void uevr::vkprobe::FactoryCamera::report_startup(unsigned state) noexcept {
+    trace.write("event=factory_engine state=%u verified=%u\n",state,
+                unsigned(state==unsigned(StereoStartup::State::created)));
+}
 void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f) noexcept {
+    for (unsigned i=0;i<f.published.load();++i) {
+        const auto& x=f.receipts[i];
+        trace.write("event=factory_pair present=%llu frame=%llu request=%llu generation=%llu\n",
+                    x.present,x.frame,x.request,x.generation);
+    }
+    trace.write("event=factory_retire gpu=%u aged=%u unpaired=%u order=%u pose=%u occupied=%u late_export=%u\n",
+                unsigned(f.output.enabled()),f.aged,f.unpaired,f.out_of_order,f.stale_pose,f.occupied,f.late_export);
     trace.write("event=factory_capture scene=%u composite=%u fenced=%u published=%u "
                 "unsuitable=%u exhausted=%u expired=%u failed=%u wsi_reads=0\n",
                 f.recorded.load(),f.composites.load(),f.fenced.load(),f.published.load(),

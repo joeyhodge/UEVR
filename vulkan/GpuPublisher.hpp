@@ -2,6 +2,7 @@
 #include "LiveGpu.hpp"
 #include "Probe.hpp"
 #include <vulkan/vk_layer.h>
+#include <span>
 
 namespace uevr::vkprobe {
 // The game records only to a private device-local buffer. Only a proven
@@ -9,6 +10,8 @@ namespace uevr::vkprobe {
 struct GpuPublisher {
     LiveGpu link{};
     VkCommandPool pool{};
+    VkDevice owner{};
+    uint32_t graphics{UINT32_MAX};
     VkCommandBuffer commands[2]{};
     PFN_vkDestroyCommandPool destroy{};
     PFN_vkBeginCommandBuffer begin{};
@@ -31,7 +34,16 @@ struct GpuPublisher {
     bool init(GpuOffer& offer,VkPhysicalDevice physical,VkDevice device,VkInstance instance,
               PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,uint32_t api,
               const uint8_t* driver,const VkDeviceCreateInfo& info) noexcept {
-        if (!eligible(api,info)) return false;
+        return reserve(physical,device,instance,gipa,gdpa,api,info,commands) &&
+            link.init(true,offer,physical,device,instance,gipa,gdpa,api,driver,graphics);
+    }
+
+    // The loader's callback and device-create pNext chain are valid here,
+    // not when the delayed Shipping test's independent lease arrives.
+    bool reserve(VkPhysicalDevice physical,VkDevice device,VkInstance instance,
+                 PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,uint32_t api,
+                 const VkDeviceCreateInfo& info,std::span<VkCommandBuffer> buffers) noexcept {
+        if (pool || buffers.empty() || buffers.size()>32 || !eligible(api,info)) return false;
         PFN_vkSetDeviceLoaderData set_loader{};
         for (auto p=static_cast<const VkBaseInStructure*>(info.pNext);p;p=p->pNext) {
             if (p->sType!=VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) continue;
@@ -51,8 +63,9 @@ struct GpuPublisher {
             if (family!=UINT32_MAX) return false;
             family=q.queueFamilyIndex;
         }
-        if (family==UINT32_MAX || !link.init(true,offer,physical,device,instance,gipa,gdpa,api,driver,family))
-            return false;
+        if (family==UINT32_MAX) return false;
+        graphics=family;
+        owner=device;
 #define GPU_FN(x) reinterpret_cast<PFN_##x>(gdpa(device,#x))
         const auto create=GPU_FN(vkCreateCommandPool);
         const auto alloc=GPU_FN(vkAllocateCommandBuffers);
@@ -69,10 +82,10 @@ struct GpuPublisher {
         pool=result;
         VkCommandBufferAllocateInfo ac{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ac.commandPool=pool;
-        ac.commandBufferCount=2;
+        ac.commandBufferCount=uint32_t(buffers.size());
         ac.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        if (alloc(device,&ac,commands)!=VK_SUCCESS) return false;
-        for (auto cmd:commands) if (set_loader(device,cmd)!=VK_SUCCESS) return false;
+        if (alloc(device,&ac,buffers.data())!=VK_SUCCESS) return false;
+        for (auto cmd:buffers) if (set_loader(device,cmd)!=VK_SUCCESS) return false;
         return true;
     }
 
@@ -95,7 +108,7 @@ struct GpuPublisher {
         return size==locked_size && link.send(true,queue,commands[serial!=2],fence,serial);
     }
     void release() noexcept {
-        if (pool) destroy(link.device,pool,nullptr);
+        if (pool) destroy(owner,pool,nullptr);
         link.release();
         pool={};
     }

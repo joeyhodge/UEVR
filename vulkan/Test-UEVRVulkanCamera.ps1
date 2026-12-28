@@ -10,6 +10,8 @@ param(
     [switch]$RequireSlateSamples,
     [switch]$SlateFrames,
     [switch]$LiveSlate,
+    [switch]$EngineStereo,
+    [switch]$GpuMailbox,
     [switch]$ImGuiOverlay
 )
 $ErrorActionPreference='Stop'
@@ -18,12 +20,18 @@ if ($RequireSlateSamples -and !$RequirePresentMarkers) {throw 'Slate samples nee
 if ($SlateFrames -and !$RequirePresentMarkers) {throw 'Frame capture needs a combined present marker run.'}
 if ($LiveSlate -and (!$SlateFrames -or $RequireSlateSamples)) {throw 'Use LiveSlate only with SlateFrames and without metadata-only Slate samples.'}
 if ($ImGuiOverlay -and !$LiveSlate) {throw 'ImGui needs LiveSlate.'}
+if ($GpuMailbox -and !$LiveSlate) {throw 'GPU transfer needs LiveSlate.'}
 $game=@(Get-Process FactoryGameEGS-Win64-Shipping -ErrorAction SilentlyContinue)
 if ($game.Count -ne 1) {throw 'Launch just one Satisfactory Epic instance in Vulkan and wait for its menu.'}
 $idGame=$game[0].Id
 $line=(Get-CimInstance Win32_Process -Filter "ProcessId=$idGame").CommandLine
 if ($line -match '(?i)(^|\s)"?-(?:d3d1[12]|dx1[12]|nullrhi|opengl|vr|hmd)"?(?=\s|$)') {throw 'Conflicting RHI or headset options.'}
-foreach($flag in '-emulatestereo','-vulkan','-NoHMD'){
+if ($EngineStereo -and (!$ObserverSession -or !$LiveSlate -or $line -match 'emulatestereo|EnableStereoEmulation')) {
+    throw 'EngineStereo requires the live isolated backend without any stereo override.'
+}
+$required=@('-vulkan','-NoHMD')
+if (!$EngineStereo) { $required+='-emulatestereo' }
+foreach($flag in $required){
     if ($line -notmatch ('(?i)(^|\s)"?'+$flag+'"?(?=\s|$)')) {throw "Missing $flag"}
 }
 $loaded=$game[0].Modules
@@ -43,6 +51,12 @@ if ($ObserverSession) {
     if ($logs.Count -ne 1) {throw 'Expected one camera observer in this session.'}
     $log=$logs[0].FullName
     $events=Get-Content -LiteralPath $log
+    if ($EngineStereo -and @($events -ceq 'event=factory_engine state=4 verified=1').Count -ne 1) {
+        throw 'Missing game-thread stereo owner or startup restoration. No camera was started.'
+    }
+    if ([bool]$GpuMailbox -ne [bool]($events -cmatch '^event=factory_gpu available=1 armed=0$')) {
+        throw 'GPU export must be supported and selected at both launch and camera start.'
+    }
     $correlate=($events -match '^event=present_marker_test armed=1 image_access=0$').Count -eq 1
     if ($RequirePresentMarkers -and !$correlate) {throw 'The combined observer is not armed for present markers.'}
     if ([bool]$SlateFrames -ne [bool]($events -cmatch '^event=factory_planes available=1 armed=0$')) {
@@ -101,6 +115,11 @@ $start.Environment['SIMXR_DATA_DIR']=$dir
 $start.Environment['XR_RUNTIME_JSON']=$sim
 $start.Environment['UEVR_VULKAN_LIVE']=$nonce
 $start.Environment['UEVR_VULKAN_CAMERA_PID']="$idGame"
+$null=$start.Environment.Remove('UEVR_VULKAN_GPU')
+if ($GpuMailbox) {
+    $start.Environment['UEVR_VULKAN_GPU']='1'
+    $start.Environment['VK_LAYER_VALIDATE_SYNC']='1'
+}
 foreach($key in 'UEVR_VULKAN_FACTORY_PLANES','UEVR_VULKAN_FACTORY_IMGUI') { $null=$start.Environment.Remove($key) }
 if($SlateFrames){$start.Environment['UEVR_VULKAN_FACTORY_PLANES']='1'}
 if($ImGuiOverlay){$start.Environment['UEVR_VULKAN_FACTORY_IMGUI']='1'}
@@ -209,6 +228,9 @@ try{
   }
   $output=Get-Content -LiteralPath "$dir\stdout.log"
   if ($LiveSlate) {
+      $journal=& "$PSScriptRoot\Test-UEVRVulkanReceipts.ps1" -Events $events -SimulatorLines $output -Generation $generation -GpuMailbox:$GpuMailbox
+      Write-Host $journal.Retired
+      Write-Host "Exact presentation / frame / pose joins: $($journal.Matched)"
       if ($count -ne 90 -or !($output -cmatch '^submitted 90 live tracked frames$') -or
           !($output -cmatch '^tracking moved=[1-9]\d* returned=[1-9]\d*$') -or
           !($output -cmatch '^live verified=7 distinct=7 with_ui=7 last_serial=\d+$') -or

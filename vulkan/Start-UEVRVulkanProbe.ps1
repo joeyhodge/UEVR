@@ -14,6 +14,7 @@ param(
     [switch]$Tracking,
     [switch]$GpuMailbox,
     [switch]$BackendLayer,
+    [switch]$EngineStereo,
     [switch]$PropagateAlpha,
     [switch]$NoRenderAhead,
     [switch]$ExerciseTracking,
@@ -48,6 +49,9 @@ if ($RuntimeOnly -and (!$VerifySmoke -or $ArgumentList.Count)) {
 $layerDir = $PSScriptRoot
 $library = 'UEVRVulkanProbe'
 $layer = 'VK_LAYER_UEVR_presentation_probe'
+if ($EngineStereo -and (!$BackendLayer -or ($ArgumentList -match 'emulatestereo|EnableStereoEmulation'))) {
+    throw 'EngineStereo requires the isolated backend without a stereo override.'
+}
 if ($BackendLayer) {
     if (!$GpuMailbox -or !$Tracking -or !$LiveChannel -or $env:VK_INSTANCE_LAYERS -match 'VK_LAYER_UEVR_') {
         throw 'BackendLayer requires a fresh tracked GPU session with no other UEVR layer.'
@@ -83,10 +87,10 @@ if ($LiveChannel) {
     # Only the reviewed UE 5.8.4 Development fixture. Do not infer stereo
     # support in other games from a matching Vulkan API or engine version.
     if ($LiveChannel -cnotmatch '\A[0-9a-f]{32}\z' -or !$TraceSlate -or $SnapshotAfter -or
-        $requested.Count -ne 1 -or $ArgumentList -cnotcontains '-emulatestereo' -or
+        $requested.Count -ne 1 -or (!$EngineStereo -and $ArgumentList -cnotcontains '-emulatestereo') -or
         $ArgumentList -notcontains '-NoHMD' -or $program.Name -ne 'UnrealGame.exe' -or
         (Get-FileHash -LiteralPath $program.FullName).Hash -ne '6712567B83BC3030E31783485AEACAB6B440D56CDB3420300124F5AA4F3D77B0') {
-        throw 'Live transport requires the verified stereo-emulation Development fixture and no snapshot.'
+        throw 'Live transport requires the verified Development fixture and no snapshot.'
     }
 }
 if ($Unreal -and $requested.Count -gt 1) { throw 'Specify at most one of -sm5 and -sm6 per run.' }
@@ -133,6 +137,8 @@ if ($Tracking) { $envMap['UEVR_VULKAN_TRACK'] = '1' }
 $pathKey = if ($envMap['VK_LAYER_PATH']) { 'VK_LAYER_PATH' } else { 'VK_ADD_LAYER_PATH' }
 $envMap[$pathKey] = (@($layerDir, $envMap[$pathKey]) | Where-Object { $_ }) -join ';'
 $null = $envMap.Remove('UEVR_VULKAN_BACKEND_LAYER')
+$null = $envMap.Remove('UEVR_VULKAN_ENGINE_STEREO')
+if ($EngineStereo) { $envMap['UEVR_VULKAN_ENGINE_STEREO'] = '1' }
 if ($BackendLayer) { $envMap['UEVR_VULKAN_BACKEND_LAYER'] = '1' }
 $envMap['VK_INSTANCE_LAYERS'] = (@($envMap['VK_INSTANCE_LAYERS'] -split ';') + $layer |
     Where-Object { $_ } | Select-Object -Unique) -join ';'
@@ -269,6 +275,9 @@ try {
         }
     }
     if ($process.ExitCode -ne 0) { throw "Application exit code: $($process.ExitCode)" }
+    if ($EngineStereo -and @($events -eq 'event=engine_stereo verified=1 state=4').Count -ne 1) {
+        throw "Unverified engine stereo creation or restoration. See $session"
+    }
     if ($PropagateAlpha -and !(Select-String -LiteralPath $ueLog -Quiet -Pattern 'r\.PostProcessing\.PropagateAlpha\s*=\s*"true"\s+LastSetBy:\s*SystemSettingsIni')) {
         throw "Unreal did not confirm the alpha comparison. Inspect $ueLog"
     }

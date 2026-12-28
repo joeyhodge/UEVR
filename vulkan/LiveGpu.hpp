@@ -42,10 +42,13 @@ struct LiveGpu {
 
     bool init(bool writer,GpuOffer& offer,VkPhysicalDevice physical,VkDevice dev,VkInstance instance,
               PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,uint32_t api,
-              const uint8_t* driver,uint32_t queue_family) noexcept {
-        wchar_t token[33]{}, buffer_name[88]{}, timeline_name[88]{};
-        if (device || api<VK_API_VERSION_1_1 ||
-            GetEnvironmentVariableW(L"UEVR_VULKAN_LIVE",token,33)!=32 ||
+              const uint8_t* driver,uint32_t queue_family,const wchar_t* token=nullptr) noexcept {
+        wchar_t env_token[33]{}, buffer_name[88]{}, timeline_name[88]{};
+        if (!token) {
+            if (GetEnvironmentVariableW(L"UEVR_VULKAN_LIVE",env_token,33)!=32) return false;
+            token=env_token;
+        }
+        if (device || api<VK_API_VERSION_1_1 || std::wcslen(token)!=32 ||
             std::wcsspn(token,L"0123456789abcdef")!=32) return false;
         swprintf_s(buffer_name,L"Local\\UEVR_VK_%ls_pixels",token);
         swprintf_s(timeline_name,L"Local\\UEVR_VK_%ls_fence",token);

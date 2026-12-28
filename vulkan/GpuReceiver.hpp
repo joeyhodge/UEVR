@@ -17,6 +17,7 @@ struct GpuReceiver {
     uint64_t validation_bytes{};
     unsigned verified{};
     bool translucent{};
+    bool neutral{};
 
     bool init(GpuOffer offer,VkPhysicalDevice gpu,VkDevice device,VkInstance instance,uint32_t api,
               const uint8_t* driver,uint32_t family,FrameHeader frame) noexcept {
@@ -107,7 +108,7 @@ struct GpuReceiver {
 
     void prepare(VkCommandBuffer cmd,VkBuffer verification,uint32_t width,bool inspect) noexcept {
         link.ownership(cmd,false,true);
-        const uint32_t args[]{bytes/4,uint32_t(translucent)};
+        const uint32_t args[]{bytes/4,neutral ? 2u : uint32_t(translucent)};
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args);

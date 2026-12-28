@@ -48,6 +48,32 @@ the presence of the Vulkan loader alone is insufficient.
 
 ## Live versus synthetic
 
+* The reviewed Development Robot Wars package also starts stereo without
+  the game's `-emulatestereo` argument when using the isolated
+  `-EngineStereo` fixture. Unreal still owns the built-in stereo device.
+  Both the menu and a match submitted 90 tracked frames each on SM5
+  and SM6, with seven sampled eye/UI checks per run and no CPU mailbox
+  pixel copies.
+  This is not a test of a physical headset or the standard injector.
+* The Epic device-local transfer control checked six saved 1280x720
+  pre/post-Slate pairs on two Vulkan devices on the same GPU. First use
+  and all 16 reuse slot combinations matched the input planes and the
+  CPU preview byte for byte. This proves transport and shader agreement,
+  not an exact alpha source or correct timing in a live game.
+* In two independent Epic CL 588266 launches, the game created its module
+  after the Vulkan device. The isolated backend verified stereo startup
+  without the game flag, then a separate camera lease submitted 90
+  tracked pairs at the menu and 90 in a loaded save. All 180 joined the
+  exact presentation, game frame and simulator request. No CPU mailbox
+  pixel transfer, seven sampled GPU checks per run. This is not zero
+  copy. The stock Vulkan shutdown fault in RHIFinalizeContext also
+  occurred after these runs. Do not infer a clean exit or Steam support.
+* A third Epic launch maximized the window before arming: 1280x720 to
+  1920x1017 (generation 2, 960x1017 per eye). All 90 submitted pairs
+  matched the new generation and the exact pose. Five other candidates
+  were skipped while the mailbox was occupied. The game returned to
+  1280x720 (generation 3) after retirement. This does not establish
+  resize support during active submission.
 * The reviewed Robot Wars package produces a named 10-bit pre/post Slate
   pair. Both shader models passed 90 tracked projections with render-ahead
   disabled for the test, with and without scene alpha propagation. A2 has

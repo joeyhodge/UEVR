@@ -23,10 +23,12 @@ struct FactoryCamera {
     std::unique_ptr<FactoryFrames> frames;
 
     bool prepare() noexcept;
+    static void report_startup(unsigned state) noexcept;
     static void report(const PresentTimeline::Report&,bool installed,bool restored) noexcept;
     static void results(const FactoryFrames&) noexcept;
     void cancel() noexcept {
         stopping.store(true);
+        if (frames) frames->cancel();
         if (trigger) SetEvent(trigger);
     }
     uint64_t owner_frame() const noexcept {

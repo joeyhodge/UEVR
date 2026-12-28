@@ -144,8 +144,7 @@ error. The two-bit value is not usable as full-precision coverage on its
 own. Changed pixels that do not fit
 (including some artwork and blur) retain the original composite as
 opaque pixels. Unchanged pixels are transparent. No cross-frame matte
-or previous-eye fallback is used. This path still stages two host
-planes, and is not the Development GPU mailbox path.
+or previous-eye fallback is used. By default this stages two host planes.
 
 Run the menu and gameplay checks separately. Do not load a level or
 resize the window during the exercise. After arming, a replacement
@@ -155,6 +154,43 @@ of both eyes and UI, camera motion, recentering and hook retirement.
 Restore Epic normally after testing as described above. This uses
 Unreal's emulated stereo callbacks, not production Native Fix or synced
 sequential rendering, and does not authorize physical headset output.
+
+### Opt-in engine startup and device-local transfer
+
+For the reviewed Epic build, remove **only** `-emulatestereo` from the
+above Epic arguments. Keep `-vulkan -NoHMD`. Quit Epic fully. From the
+staged probe directory:
+
+~~~powershell
+$test = .\Start-UEVRVulkanFactory.ps1 -GameDirectory 'D:\Games\Satisfactory' -CorrelatePresent -SlateFrames -EngineStereo -GpuMailbox
+# Launch only Satisfactory. Wait for a stable stereo menu OR loaded HUD.
+.\Test-UEVRVulkanCamera.ps1 -Backend $test.Backend -ObserverSession $test.ObserverSession -Consumer '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -RequirePresentMarkers -SlateFrames -LiveSlate -ImGuiOverlay -EngineStereo -GpuMailbox
+~~~
+
+* `-EngineStereo` is an option to the test scripts, **not a game flag**.
+  It changes startup before the camera lease, not an already running game.
+  The backend waits for the game module on its worker, then intercepts the
+  reviewed game-thread initialization call once. It restores the slot,
+  tries normal initialization first and refuses an existing XR owner.
+  Only on an empty owner does it request Unreal's built-in two-view
+  device via its factory, temporarily changing the game-thread stereo
+  CVar data and checking restoration. The device belongs to Unreal
+  until exit. No late activation or command-line/config rewrite.
+  Exit Epic completely after the test and restore your launch arguments.
+* `-GpuMailbox` is independent. Select it on **both** scripts, or omit
+  it on both for the host control. It requires existing Win32 external
+  memory, external semaphore and timeline support. Private pre/post
+  planes stay on the GPU. Only a complete presentation with an exact
+  pose can schedule a copy to the shared allocation. Submission occurs
+  on the original application queue, not the worker. The consumer
+  returns ownership via a separate timeline sequence; gaps in game
+  presentation numbers do not skip timeline values. The simulator
+  still performs diagnostic readbacks. No per-frame game CPU pixel copy
+  or wait for an unsignalled consumer value.
+* For the matching Robot Wars Development build, use `-EngineStereo`
+  with the tracked `-BackendLayer -GpuMailbox` live test and remove
+  `-emulatestereo` from its game arguments. Select exactly one shader
+  model. Neither layout is authorized by engine version alone.
 
 See [candidate titles and version boundaries](Compatibility.md).
 

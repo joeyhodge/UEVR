@@ -552,6 +552,9 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkInstance instanc
                                 matched = true;
                                 break;
                             }
+                            // A shared GPU offer cannot be discarded and recycled
+                            // like a CPU snapshot without returning ownership.
+                            if (live->gpu_mode) { live->channel.frame->close(); break; }
                             ++expired_previews;
                         }
                         // Don't strand a slow GPU behind a single old request.
@@ -630,13 +633,13 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkInstance instanc
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers = &cmd;
                 if (shared) shared->link.synchronize(submit,false);
-                if (input) REQUIRE(input->link.send(false,queue,cmd,fence,live->last));
+                if (input) REQUIRE(input->link.send(false,queue,cmd,fence,live->transfer_serial));
                 else OK(vkQueueSubmit(queue, 1, &submit, fence));
                 if (live) submitted_at=Clock::now();
                 // The bound graphics queue is also the sole submission queue.
                 // All commands (including the layout restores) are submitted
                 // before release. Only CPU readback needs a fence here.
-                retire_after_end = live && !test_overlay && !readback;
+                retire_after_end = live && !input && !test_overlay && !readback;
                 if (!retire_after_end) {
                     OK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
                     if (live) retired_at=Clock::now();
@@ -649,7 +652,8 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkInstance instanc
                         ++input->verified;
                         if (readback) {
                             const auto* planes=replay.mapped+5ull*replay.header.bytes();
-                            live->prepare<true>(replay.mapped,planes,replay.header.bytes());
+                            if (input->neutral) live->prepare<true,true>(replay.mapped,planes,replay.header.bytes());
+                            else live->prepare<true>(replay.mapped,planes,replay.header.bytes());
                             REQUIRE(live->inspect_alpha(planes,input->translucent ?
                                     replay.mapped+3ull*replay.header.bytes() : nullptr));
                         }
@@ -765,8 +769,9 @@ int main(int argc, char** argv) {
         f.camera_pid=DWORD(pid);
         const char* planes=std::getenv("UEVR_VULKAN_FACTORY_PLANES");
         const LONG mode=planes && !std::strcmp(planes,"1") ? 2 : 1;
-        REQUIRE(!factory || (mode==2 && !std::strcmp(argv[2],"64") && !std::strcmp(argv[3],"1.3") &&
-                             !uevr::vkprobe::LiveGpu::requested()));
+        REQUIRE(!factory || (mode==2 && !std::strcmp(argv[2],"64") && !std::strcmp(argv[3],"1.3")));
+        REQUIRE(factory || !uevr::vkprobe::LiveGpu::requested());
+        f.factory_gpu=unsigned(factory && uevr::vkprobe::LiveGpu::requested());
         REQUIRE(!f.owner && !f.tracking && !f.stopped() && !InterlockedCompareExchange(&f.camera_test,mode,0));
         std::puts("Camera mailbox ready; waiting for UEVRBackend.");
         const auto end = GetTickCount64()+240000;
@@ -775,7 +780,7 @@ int main(int argc, char** argv) {
         std::printf("UEVRBackend camera owner=%lu\n",DWORD(f.owner));
     }
     if (factory || (camera && component.channel.frame->camera_test==2)) {
-        REQUIRE(component.bind_factory(argv[1]));
+        REQUIRE(component.bind_factory(argv[1],factory && uevr::vkprobe::LiveGpu::requested()));
         std::printf("Factory surface generation=%llu extent=%ux%u\n",
             component.generation,component.header.width,component.header.height);
     } else if (live) {
@@ -959,7 +964,8 @@ int main(int argc, char** argv) {
         replay.allocate(device,gpu,true,component.gpu_mode);
         if (component.gpu_mode) {
             wchar_t option[2]{};
-            input.translucent=GetEnvironmentVariableW(L"UEVR_VULKAN_ALPHA",option,2)==1 && option[0]==L'1';
+            input.neutral=factory;
+            input.translucent=!factory && GetEnvironmentVariableW(L"UEVR_VULKAN_ALPHA",option,2)==1 && option[0]==L'1';
             REQUIRE(input.init(component.offer,gpu,device,instance,app.apiVersion,id.driverUUID,family,replay.header));
             InterlockedExchange(&component.channel.frame->gpu_ready,1);
         }

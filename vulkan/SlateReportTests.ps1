@@ -43,3 +43,28 @@ Reject ($events + 'event=chain device=7 generation=3 old=2')
 Reject ($events -replace 'restored=1','restored=0')
 Reject ($events + 'event=device_lost device=7')
 'Offline Slate sequence and simulator correlation tests passed.'
+
+$pairs=foreach ($i in 1..90) {
+    "event=factory_pair present=$(100+2*$i) frame=$(1000+$i) request=$(10+3*$i) generation=3"
+}
+$acks=foreach ($i in 1..90) {
+    "ack frame=$(1000+$i) request=$(10+3*$i) dx=-0.0100 qy=0.0000 present=$(100+2*$i)"
+}
+$cpu=$pairs+'event=factory_retire gpu=0 aged=0'
+$gpu=$pairs+'event=factory_retire gpu=1 aged=0'
+$lines=$acks+'Live GPU frames=90 cpu_pixel_mailbox_bytes=0 input_verification_bytes=12'
+function CheckPairs($log,$output,[switch]$external,[switch]$bad) {
+    try {
+        $journal=& "$PSScriptRoot\Test-UEVRVulkanReceipts.ps1" -Events $log -SimulatorLines $output -Generation 3 -GpuMailbox:$external
+    } catch { if ($bad) {return}; throw }
+    if ($bad -or $journal.Matched -ne 90) {throw 'Unexpected live receipt result'}
+}
+CheckPairs $cpu $acks
+CheckPairs $gpu $lines -external
+CheckPairs $gpu $acks -external -bad
+CheckPairs $cpu $lines -bad
+CheckPairs $gpu ($lines -creplace 'request=13 ','request=12 ') -external -bad
+CheckPairs ($gpu+$pairs[0]) $lines -external -bad
+CheckPairs $gpu ($lines[1..90]) -external -bad
+CheckPairs ($gpu -creplace 'generation=3','generation=2') $lines -external -bad
+'Host and GPU receipt correlation tests passed.'

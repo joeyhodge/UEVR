@@ -1,6 +1,9 @@
 #pragma once
 #include "LiveFrame.hpp"
 #include "StereoLayout.hpp"
+#ifdef UEVR_ENABLE_VULKAN
+#include "StereoStartup.hpp"
+#endif
 #include <atomic>
 #include <intrin.h>
 
@@ -34,6 +37,9 @@ struct NativeTracking {
 
     bool eligible(void* device, int32_t eye, void* caller, uintptr_t site) const noexcept {
         return installed.load() && unsigned(eye) < 2 && uintptr_t(caller) == site &&
+#ifdef UEVR_ENABLE_VULKAN
+               StereoStartup::get().accepts(device) &&
+#endif
                GetCurrentThreadId() == *layout.thread &&
                device && *static_cast<void**>(device) == reinterpret_cast<void*>(layout.vtable);
     }

@@ -22,6 +22,7 @@ struct VulkanComponent {
     bool rgba_preview{};
     bool gpu_mode{};
     bool factory_preview{};
+    uint64_t transfer_serial{};
     uint64_t fitted{}, matte_pixels{};
     GpuOffer offer{};
     uint64_t changed{},alpha_changed{},transparent_base{},partial_alpha{},reconstructed{};
@@ -91,7 +92,7 @@ struct VulkanComponent {
     // The simulator must send poses before there can be a first game
     // image. Pin the PID, device, API, generation and layout ahead of
     // time, then latch the source only from an accepted tracked pair.
-    bool bind_factory(const char* id) noexcept {
+    bool bind_factory(const char* id,bool external=false) noexcept {
         if (!id || std::strlen(id)!=sizeof(uuid)-1 ||
             std::strspn(id,"0123456789abcdef")!=sizeof(uuid)-1 ||
             !channel.frame || last || source || owner || gpu_mode) return false;
@@ -99,7 +100,13 @@ struct VulkanComponent {
         const auto size=f.header;
         const auto serial=f.generation;
         if (f.camera_test!=2 || !f.camera_pid || DWORD(f.owner)!=f.camera_pid || f.tracking!=1 ||
-            f.offer.size || f.gpu_ready || !serial || !LiveFrame::factory_extent(size)) return false;
+            f.factory_gpu!=unsigned(external) || bool(f.offer.size)!=external ||
+            f.gpu_ready || f.transfer_serial || !serial || !LiveFrame::factory_extent(size)) return false;
+        if (external) {
+            gpu_mode=true;
+            offer=f.offer;
+            transfer_serial=1;
+        }
         header=size;
         api=VK_API_VERSION_1_3;
         generation=serial;
@@ -194,8 +201,10 @@ struct VulkanComponent {
             const auto frame = f.header;
             const bool initial=factory_preview && !source;
             if ((f.tracking != LONG(tracking)) || !LiveFrame::supports(frame) ||
-                (factory_preview && (!upload || f.camera_test!=2 || f.camera_pid!=DWORD(owner) || f.gpu_ready)) ||
-                gpu_mode != (f.offer.size!=0) || (gpu_mode && (!tracking || f.serial!=last+1)) ||
+                (factory_preview && (!upload || f.camera_test!=2 || f.camera_pid!=DWORD(owner) ||
+                    f.factory_gpu!=unsigned(gpu_mode) || f.gpu_ready!=LONG(gpu_mode) ||
+                    (gpu_mode ? f.transfer_serial!=transfer_serial+1 : f.transfer_serial!=0))) ||
+                gpu_mode != (f.offer.size!=0) || (gpu_mode && (!tracking || (!factory_preview && f.serial!=last+1))) ||
                 !f.owner || !f.source || !f.generation || f.serial <= last ||
                 f.uuid[sizeof(uuid) - 1] || std::strspn(f.uuid, "0123456789abcdef") != sizeof(uuid) - 1 ||
                 (f.api != VK_API_VERSION_1_1 && f.api != VK_API_VERSION_1_3)) {
@@ -220,6 +229,7 @@ struct VulkanComponent {
                 return false;
             }
             last = f.serial;
+            if (gpu_mode) transfer_serial=factory_preview ? f.transfer_serial : last;
             const auto now = GetTickCount64();
             if (now - f.timestamp > 250 || (upload && tracking && !poses.accept(f.rendered, now))) {
                 if (tracking && ++rejected <= 6) std::fprintf(stderr,
@@ -233,12 +243,12 @@ struct VulkanComponent {
                 continue;
             }
             if (upload) {
+                if (initial) source=f.source;
                 if (gpu_mode) {
                     timestamp=f.timestamp;
                     return !f.stopped(); // Hold reading through return fence.
                 }
                 if (factory_preview) {
-                    if (initial) source=f.source;
                     prepare<true,true>(upload,f.pixels,frame.bytes());
                 } else if (rgba_preview) prepare<true>(upload, f.pixels, frame.bytes());
                 else prepare(upload, f.pixels, frame.bytes());
