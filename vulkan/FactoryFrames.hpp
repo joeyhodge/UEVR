@@ -38,8 +38,10 @@ struct FactoryFrames {
         VkFence fence{};
         std::atomic_bool pending{};
         uint64_t present{}, generation{}, source{};
-        unsigned stamp{}, post{};
-    } jobs[slots];
+        uint64_t stamp{};
+        unsigned post{};
+        bool retirement_only{};
+    } jobs[slots*2];
     struct Submit {
         uint64_t present{}, source{}, before{}, after{};
         Layout layout{};
@@ -51,9 +53,13 @@ struct FactoryFrames {
     };
     Readback gpu{};
     FactoryGpu output{};
+    VkFence export_fence{};
     TrackedPair staged{};
+    uint64_t staged_at{}, pose_to_record{}, record_to_stage{}, stage_to_publish{};
+    unsigned early_exports{}, timed{};
     struct Receipt { uint64_t present,frame,request,generation; };
     Receipt receipts[128]{};
+    bool continuous{};
     unsigned aged{}, unpaired{}, out_of_order{}, stale_pose{}, occupied{}, late_export{};
     PFN_vkQueueSubmit submit{};
     PFN_vkGetFenceStatus status{};
@@ -124,11 +130,14 @@ struct FactoryFrames {
         VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         for (auto& j:jobs)
             if (create(gpu.device,&info,nullptr,&j.fence)!=VK_SUCCESS) return false;
+        if (continuous && output.enabled() &&
+            create(gpu.device,&info,nullptr,&export_fence)!=VK_SUCCESS) return false;
         return true;
     }
     // Called only at vkDestroyDevice, after joining the control worker.
     // A dropped command or unpaired copy cannot release its allocation early.
     ~FactoryFrames() {
+        if (export_fence) destroy(gpu.device,export_fence,nullptr);
         for (auto& j:jobs) if (j.fence) destroy(gpu.device,j.fence,nullptr);
         gpu.release();
     }
@@ -208,11 +217,29 @@ struct FactoryFrames {
     static Submit inspect(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
         return {present,s.source,s.scene_ticket,s.final_ticket,FactorySlate::classify(s)};
     }
+    // A HUD transition can yield only one of the two copies. We have
+    // exact submitted tickets on this queue, but no display authority.
+    // Reclaim only those slots, and only after the presentation fence.
+    Job* discard(const Submit& s) noexcept {
+        if (!continuous || (!s.before && !s.after)) return nullptr;
+        const unsigned a=unsigned(s.before%(2*slots)), b=unsigned(s.after%(2*slots));
+        const auto i=s.before ? a : b;
+        if ((s.before && (a>=slots || !planes[a].busy.load() || planes[a].token!=s.before)) ||
+            (s.after && (b<slots || !planes[b].busy.load() || planes[b].token!=s.after)) ||
+            jobs[i].pending.load()) {
+            failed.store(true);
+            return nullptr;
+        }
+        auto& job=jobs[i];
+        job.post=s.after ? b : i;
+        job.retirement_only=true;
+        return &job;
+    }
     // Only successful, single-chain application presentations on the
     // original graphics queue. A change in identity ends this session.
     // Protected by the same observation lock as plan(). Do not call the
     // downstream driver while holding it.
-    Job* presented(Submit s,const Pending& item,unsigned stamp,bool valid) noexcept {
+    Job* presented(Submit s,const Pending& item,uint64_t stamp,bool valid) noexcept {
         if (!armed.load() || failed.load()) return nullptr;
         if (!valid || !window.handle || item.handle!=window.handle || item.generation!=window.generation ||
             !item.queue.handle || item.queue.flags ||
@@ -221,20 +248,21 @@ struct FactoryFrames {
             failed.store(true);
             return nullptr;
         }
-        if (s.layout==Layout::unknown) { ++unsuitable; warm=0; return nullptr; }
+        if (s.layout==Layout::unknown) { ++unsuitable; warm=0; return discard(s); }
         if (s.layout!=layout) { warm=0; layout=s.layout; }
         if (!bound) { queue=item.queue.handle; bound=s.source; }
-        if (warm<3) { ++warm; return nullptr; }
-        if (!s.before || !s.after) return nullptr;
+        if (warm<3) { ++warm; return discard(s); }
+        if (!s.before || !s.after) return discard(s);
         const auto pre=unsigned(s.before%(2*slots)), post=unsigned(s.after%(2*slots));
         auto& a=planes[pre];
         auto& b=planes[post];
-        if (pre>=slots || post<slots || stamp>=PresentTimeline::capacity-2 ||
+        if (pre>=slots || post<slots || stamp>=PresentTimeline::invalid-2 ||
             !a.busy.load() || !b.busy.load() || a.token!=s.before || b.token!=s.after ||
             a.image!=b.image || a.cmd==b.cmd || b.proof.chain!=item.handle ||
             b.proof.index!=item.image.index || b.proof.generation!=item.generation ||
             b.proof.source!=s.source || jobs[pre].pending.load()) { failed.store(true); return nullptr; }
         auto& j=jobs[pre];
+        j.retirement_only=false;
         j.present=s.present;
         j.generation=item.generation;
         j.source=s.source;
@@ -244,20 +272,23 @@ struct FactoryFrames {
     }
     void signal(VkQueue q,Job& j) noexcept {
         // Fence prior work on this queue without touching the game's fence.
-        if (submit(q,0,nullptr,j.fence)!=VK_SUCCESS) { failed.store(true); return; }
+        if ((!j.retirement_only && q!=queue) || submit(q,0,nullptr,j.fence)!=VK_SUCCESS) {
+            failed.store(true);
+            return;
+        }
         ++fenced;
         j.pending.store(true);
     }
     void release_planes(unsigned i) noexcept {
         const auto post=jobs[i].post;
         jobs[i].pending.store(false);
-        planes[post].busy.store(false);
+        if (post!=i) planes[post].busy.store(false);
         planes[i].busy.store(false);
     }
     void publish(LiveFrame& frame,unsigned i,const TrackedPair& pair) noexcept {
         const auto& j=jobs[i];
         const auto index=published.load();
-        if (index>=std::size(receipts) || !armed.load() || failed.load() || frame.stopped() ||
+        if ((index>=std::size(receipts) && !continuous) || !armed.load() || failed.load() || frame.stopped() ||
             !window.generation || window.generation!=j.generation || !bound || bound!=j.source) {
             frame.close();
             return;
@@ -280,7 +311,17 @@ struct FactoryFrames {
             frame.close();
             return;
         }
-        receipts[index]={j.present,pair.frame,pair.sample.sequence,j.generation};
+        if (!continuous && index<std::size(receipts)) receipts[index]={j.present,pair.frame,pair.sample.sequence,j.generation};
+        if (continuous) {
+            const auto now=GetTickCount64();
+            const auto recorded=planes[i].tick;
+            if (pair.sample.tick<=recorded && recorded<=staged_at && staged_at<=now) {
+                ++timed;
+                pose_to_record+=recorded-pair.sample.tick;
+                record_to_stage+=staged_at-recorded;
+                stage_to_publish+=now-staged_at;
+            }
+        }
         ++published;
     }
     void retire_export(LiveFrame& frame) noexcept {
@@ -288,7 +329,20 @@ struct FactoryFrames {
         const auto state=output.phase.load(std::memory_order_acquire);
         if (state==Phase::idle || state==Phase::queued) return;
         if (state==Phase::failed) { failed.store(true); return; }
+        // Streaming has a separate fence for the one outstanding export.
+        // Retain the private planes until BOTH submissions retire. If the
+        // export expired before submit only the original fence is in use.
+        if (export_fence) {
+            auto& original=jobs[output.plane].fence;
+            const auto r=status(gpu.device,original);
+            if (r==VK_NOT_READY) return;
+            if (r!=VK_SUCCESS) { failed.store(true); return; }
+        }
         if (state==Phase::stale) {
+            if (export_fence && reset(gpu.device,1,&jobs[output.plane].fence)!=VK_SUCCESS) {
+                failed.store(true);
+                return;
+            }
             // Nothing was submitted. The same timeline value is still available.
             ++expired;
             ++late_export;
@@ -296,9 +350,11 @@ struct FactoryFrames {
         } else {
             const auto result=status(gpu.device,output.fence);
             if (result==VK_NOT_READY) return;
-            if (result!=VK_SUCCESS || reset(gpu.device,1,&output.fence)!=VK_SUCCESS ||
-                !fresh_pose(staged.sample.tick,GetTickCount64())) {
-                // The external semaphore has advanced. Never skip the return acquire.
+            // A late, completed streaming export still needs a return
+            // acquire. The host retires it without displaying either plane.
+            const VkFence done[]{output.fence,jobs[output.plane].fence};
+            if (result!=VK_SUCCESS || reset(gpu.device,export_fence ? 2u : 1u,done)!=VK_SUCCESS ||
+                (!continuous && !fresh_pose(staged.sample.tick,GetTickCount64()))) {
                 failed.store(true);
                 return;
             }
@@ -313,30 +369,51 @@ struct FactoryFrames {
         if (!armed.load() || failed.load()) { frame.close(); return; }
         if (output.enabled()) retire_export(frame);
         if (failed.load()) { frame.close(); return; }
-        for (unsigned i=0;i<slots;++i) {
+        for (unsigned i=0;i<std::size(jobs);++i) {
             auto& j=jobs[i];
             if (!j.pending.load() || (output.phase.load()!=FactoryGpu::Phase::idle && output.plane==i)) continue;
             const auto result=status(gpu.device,j.fence);
-            if (result==VK_NOT_READY) continue;
-            if (result!=VK_SUCCESS) { failed.store(true); return; }
+            const bool early=result==VK_NOT_READY;
+            if (!early && result!=VK_SUCCESS) { failed.store(true); return; }
+            if (early && (!export_fence || j.retirement_only ||
+                output.phase.load()!=FactoryGpu::Phase::idle ||
+                InterlockedCompareExchange(&frame.state,0,0)!=LiveFrame::available)) continue;
+            if (j.retirement_only) {
+                if (reset(gpu.device,1,&j.fence)!=VK_SUCCESS) { failed.store(true); return; }
+                release_planes(i);
+                continue;
+            }
             const auto now=GetTickCount64();
             const auto tick=planes[i].tick;
             auto& journal=FactoryMarkers::timeline;
-            if (!journal.events[j.stamp+2].ready.load() && fresh_pose(tick,now)) continue;
+            PresentTimeline::Stamp tail{};
+            if (!journal.read(j.stamp+2,tail) && fresh_pose(tick,now)) continue;
             PresentTimeline::Match m{};
             TrackedPair pair{};
-            if (reset(gpu.device,1,&j.fence)!=VK_SUCCESS) { failed.store(true); return; }
-            if (!fresh_pose(tick,now)) ++aged;
-            else if (!journal.bracket(j.stamp,j.present,j.generation,m)) ++unpaired;
-            else if (j.present<=delivered || m.frame<=last_frame) ++out_of_order;
+            unsigned* skip=nullptr;
+            if (!fresh_pose(tick,now)) skip=&aged;
+            else if (!journal.bracket(j.stamp,j.present,j.generation,m)) skip=&unpaired;
+            else if (j.present<=delivered || m.frame<=last_frame) skip=&out_of_order;
             else if (!NativeTracking::get().resolve(m.frame,pair) || pair.sample.sequence!=m.request ||
-                     !fresh_pose(pair.sample.tick,now)) ++stale_pose;
+                     !fresh_pose(pair.sample.tick,now)) skip=&stale_pose;
             else if ((output.enabled() && InterlockedCompareExchange(&frame.gpu_ready,0,0)!=1) ||
-                     !frame.take(LiveFrame::available,LiveFrame::writing)) ++occupied;
-            else {
+                     !frame.take(LiveFrame::available,LiveFrame::writing)) skip=&occupied;
+            // The camera worker never submits. After the complete marker
+            // bracket, pump() may enqueue reads on the original queue:
+            // record() already orders each plane's transfer write -> read.
+            if (skip && early) continue;
+            if ((skip || !export_fence) && reset(gpu.device,1,&j.fence)!=VK_SUCCESS) {
+                failed.store(true);
+                frame.close();
+                return;
+            }
+            if (!skip) {
                 if (output.enabled()) {
                     staged=pair;
-                    if (!output.stage(queue,i,j.post,uint64_t(published.load())+2,pair.sample.tick,j.fence))
+                    staged_at=now;
+                    early_exports+=unsigned(early);
+                    if (!output.stage(queue,i,j.post,uint64_t(published.load())+2,pair.sample.tick,
+                                      export_fence ? export_fence : j.fence))
                         failed.store(true);
                 } else {
                     publish(frame,i,pair);
@@ -344,6 +421,7 @@ struct FactoryFrames {
                 }
                 continue;
             }
+            ++*skip;
             ++expired;
             release_planes(i);
         }

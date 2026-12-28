@@ -6,7 +6,7 @@
 #endif
 
 namespace uevr::vkprobe {
-// Simulator consumer: no direct access to Unreal, its command queues or its
+// OpenXR consumer: no direct access to Unreal, its command queues or its
 // synchronization primitives. All metadata is copied under mailbox ownership.
 struct VulkanComponent {
     LiveChannel channel;
@@ -50,10 +50,10 @@ struct VulkanComponent {
     }
     PoseHistory poses{};
     unsigned rejected{};
-    bool send(TrackingSample& s) noexcept {
+    bool send(TrackingSample& s,bool reset_origin=false) noexcept {
         s.sequence = poses.sequence + 1;
         s.tick = GetTickCount64();
-        if (poses.sequence) {
+        if (poses.sequence && !reset_origin) {
             std::memcpy(s.origin, poses.latest().origin, sizeof(s.origin));
         } else {
             s.origin[0] = (s.eyes[0].x + s.eyes[1].x) * .5f;
@@ -193,15 +193,25 @@ struct VulkanComponent {
         dark = bright < bytes / 25600;
     }
 
-    bool acquire(unsigned char* upload, uint64_t timeout) noexcept {
+    // In streaming mode no CPU upload area exists. A late GPU offer must
+    // still be acquired and returned, without displaying either plane.
+    bool discard_only{};
+    bool acquire(unsigned char* upload, uint64_t timeout,bool streaming=false) noexcept {
         auto& f = *channel.frame;
+        if (streaming && (!gpu_mode || !tracking || upload ||
+            f.backend_version!=LiveFrame::openxr_version)) return false;
+        const bool receiving=streaming || upload;
+        discard_only=false;
         const auto start = GetTickCount64();
-        while (!f.stopped() && GetTickCount64() - start < timeout) {
-            if (!f.take(LiveFrame::ready, LiveFrame::reading)) { Sleep(1); continue; }
+        while (!f.stopped() && (!timeout || GetTickCount64() - start < timeout)) {
+            if (!f.take(LiveFrame::ready, LiveFrame::reading)) {
+                if (!timeout) break;
+                Sleep(1); continue;
+            }
             const auto frame = f.header;
             const bool initial=factory_preview && !source;
             if ((f.tracking != LONG(tracking)) || !LiveFrame::supports(frame) ||
-                (factory_preview && (!upload || f.camera_test!=2 || f.camera_pid!=DWORD(owner) ||
+                (factory_preview && (!receiving || f.camera_test!=2 || f.camera_pid!=DWORD(owner) ||
                     f.factory_gpu!=unsigned(gpu_mode) || f.gpu_ready!=LONG(gpu_mode) ||
                     (gpu_mode ? f.transfer_serial!=transfer_serial+1 : f.transfer_serial!=0))) ||
                 gpu_mode != (f.offer.size!=0) || (gpu_mode && (!tracking || (!factory_preview && f.serial!=last+1))) ||
@@ -211,7 +221,7 @@ struct VulkanComponent {
                 f.close();
                 return false;
             }
-            if (!upload) {
+            if (!receiving) {
                 header = frame;
                 source = f.source;
                 generation = f.generation;
@@ -231,18 +241,24 @@ struct VulkanComponent {
             last = f.serial;
             if (gpu_mode) transfer_serial=factory_preview ? f.transfer_serial : last;
             const auto now = GetTickCount64();
-            if (now - f.timestamp > 250 || (upload && tracking && !poses.accept(f.rendered, now))) {
+            if (now - f.timestamp > 250 || (receiving && tracking && !poses.accept(f.rendered, now))) {
                 if (tracking && ++rejected <= 6) std::fprintf(stderr,
                     "Discard serial=%llu game=%llu pose=%llu image_ms=%llu pose_ms=%llu\n",
                     f.serial, f.rendered.frame, f.rendered.sample.sequence, now - f.timestamp,
                     f.rendered.sample.tick ? now - f.rendered.sample.tick : 0);
+                if (streaming && f.timestamp && f.timestamp<=now &&
+                    f.rendered.sample.tick && f.rendered.sample.tick<=now &&
+                    !fresh_pose(f.rendered.sample.tick,now)) {
+                    discard_only=true;
+                    return true;
+                }
                 // A skipped GPU serial cannot be recycled through the CPU
                 // mailbox. Close, rather than issuing an unsatisfied wait.
                 if (gpu_mode) { f.close(); return false; }
                 InterlockedExchange(&f.state, LiveFrame::available);
                 continue;
             }
-            if (upload) {
+            if (receiving) {
                 if (initial) source=f.source;
                 if (gpu_mode) {
                     timestamp=f.timestamp;

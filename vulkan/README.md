@@ -1,4 +1,4 @@
-# UEVR Vulkan: Win64 presentation and frame transfer diagnostics
+# UEVR Vulkan: Win64 experimental OpenXR host and diagnostics
 
 This is a diagnostic build, **not a general Vulkan headset release**. The explicit loader layer
 observes startup, queues and window-system presentation. By default it
@@ -8,8 +8,86 @@ image transitions and copies, and submits completion fences. Neither enables
 device extensions, changes image creation flags or calls OpenXR/OpenVR in
 the game. Do not inject UEVR alongside the layer. The Development-only
 -BackendLayer test and the opt-in Epic menu observer replace the probe
-with the Vulkan-enabled UEVR backend itself. They use a separate simulator consumer,
-not the normal Framework, desktop injector, profile, or HMD compositor.
+with the Vulkan-enabled UEVR backend itself. The original diagnostic
+scripts are still simulator-only. The following **separate** opt-in path
+does not start the normal Framework, desktop injector or profile.
+
+## Continuous Native Stereo (experimental)
+
+Only the exact two builds in [Compatibility.md](Compatibility.md) have
+camera adapters. This is not a general game launcher. The external host
+uses real OpenXR calls, not stereo screenshots. Tested with OpenXR
+Simulator 1.7.1, **not yet on a physical HMD**. A passing simulator test
+does not prove hardware timing or motion comfort. Use an offline game.
+
+Configure with `-DUEVR_ENABLE_VULKAN=ON`, Vulkan headers, the Win64 Vulkan
+import library and glslc. Build `uevr-vulkan-backend` and
+`uevr-vulkan-openxr` in Release. From `<build>/vulkan-probe/Release`
+in PowerShell 7, use one of the following (do not inject another backend):
+
+```powershell
+$sim = @{ Simulator='D:\Sim\openxr_simulator.json'; Frames=600; ExerciseTracking=$true; OpenMenu=$true }
+# Epic closed, Satisfactory options: -vulkan -NoHMD -windowed -ResX=1280 -ResY=720
+$run = .\Start-UEVRVulkanFactory.ps1 -GameDirectory 'D:\Games\Satisfactory' -OpenXRHost
+# Launch ONLY Satisfactory from this Epic session. Wait for two stable
+# views. Finish loading a save and/or maximizing the window before attaching.
+.\Start-UEVRVulkanOpenXR.ps1 -ObserverSession $run.ObserverSession @sim
+# Exit game and Epic completely after the run, and restore launch options.
+```
+
+```powershell
+# Alternative: the exact Robot Wars Development package, SM5 or SM6
+$game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
+    '-sm6','-NoHMD','-windowed','-ResX=1280','-ResY=720','-NoSaveConfig',
+    '-ini:Engine:[SystemSettings]:r.RDG.Events=3,[SystemSettings]:r.OneFrameThreadLag=0',
+    '-forcevulkandrawmarkers')
+.\Start-UEVRVulkanOpenXR.ps1 -Exe 'D:\Package\Windows\Engine\Binaries\Win64\UnrealGame.exe' -ArgumentList $game @sim
+```
+
+* Neither example uses `-emulatestereo`. The verified startup adapter
+  requests Unreal's built-in two-view device; `-NoHMD` keeps Unreal
+  from claiming the headset. On disconnect the camera overrides retire,
+  but Unreal retains the split device until the game exits.
+* Epic's `-OpenXRHost` listener can stay idle through a long world load.
+  It sleeps on a single-use event until attach or device cancellation.
+  Start the client only after the game has settled: it verifies the
+  current process and gives the listener 15 seconds to claim a fresh
+  camera lease. A missing host heartbeat still retires the active
+  camera after 10 seconds. A second attach requires a new game process.
+* Add `-Validation` for SDK checks on the **simulator client**. Only the
+  host uses the portable runtime. The script checks per-process projection
+  and quad reports in the new local run directory, including missing
+  layers, and fails the test on a gap. Simulator instrumentation may read
+  pixels; the host's normal GPU handoff does not. Check the initial
+  optical centers when comparing asymmetric views. The final pose-age
+  summary measures sample to host release for fresh pairs only, not
+  display latency. The Epic observer reports transfer timings on retirement.
+* To explicitly try the system OpenXR runtime, replace the entire
+  `@sim` splat with `-Headset`. No `XR_RUNTIME_JSON`, test motion, frame
+  limit or validation layer is accepted there. No runtime registration,
+  device-extension changes or persistent game/profile edits are made.
+  This requires XR_KHR_vulkan_enable2, matching game GPU and driver,
+  timeline/Win32 sharing, SRGB RGBA8 or BGRA8, and opaque stereo plus a
+  quad. Unsupported configurations stop; there is no DirectX fallback.
+* With the game focused: Insert toggles the headset ImGui panel. While
+  open, F5 recenters, F6 toggles the HUD matte, F7/F8 adjust width,
+  F9/F10 adjust distance and End disconnects. Keys are not swallowed;
+  they may also activate game bindings. These are session-only controls,
+  not the complete UEVR menu, controller support, Native Fix or Synced.
+* The OpenXR projection uses the rendered eye poses and FOVs. At a
+  missed game refresh only the complete projection and its own quad can
+  repeat, within 90 ms of release and 150 ms of the pose sample.
+  Recenter or tracking loss invalidates prior requests. A stale GPU
+  transfer is returned, not displayed. The camera worker retires on
+  disconnect or heartbeat expiry. Use one session per game process.
+* The pre-Slate A2B10G10R10 SDR image supplies both eye rectangles.
+  The GPU writes a fresh premultiplied UI layer, optionally fitting
+  neutral translucent pixels against the original image. This is not
+  lossless Slate isolation: ambiguous artwork, blur and colored
+  translucency retain their composited color as opaque changes. Width,
+  height, generation and device identity are fixed during the run.
+  Restart after a resize or ownership change. This path does not select
+  HMD-recommended render dimensions or handle HDR.
 
 ## Renderer choice and Satisfactory
 
@@ -49,8 +127,8 @@ For the same reviewed build and flags, fully exit Epic first. From the
 staged vulkan-probe/Release directory in PowerShell 7, use the following
 **instead of** an injector. Only launch Satisfactory in this Epic session.
 The isolated backend watches metadata; the camera remains idle until
-the script claims a fresh PID-bound lease and signals the observer within
-five minutes of device creation. A missing lease, mismatched module, DX
+the script claims a fresh PID-bound lease and signals the diagnostic
+observer within five minutes of readiness. A missing lease, mismatched module, DX
 RHI, second backend or probe is not a fallback to injection.
 
 ```powershell

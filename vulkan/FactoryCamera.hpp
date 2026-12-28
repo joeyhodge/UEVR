@@ -25,7 +25,17 @@ struct FactoryCamera {
     bool prepare() noexcept;
     static void report_startup(unsigned state) noexcept;
     static void report(const PresentTimeline::Report&,bool installed,bool restored) noexcept;
-    static void results(const FactoryFrames&) noexcept;
+    static void results(const FactoryFrames&,bool restored) noexcept;
+    // An idle host has no camera lease. Let the player finish loading
+    // before attaching. cancel() wakes this worker before joining it.
+    static constexpr DWORD request_timeout(bool host) noexcept {
+        return host ? INFINITE : 300000;
+    }
+    bool wait_for_request(bool host) const noexcept {
+        return trigger && !stopping.load() &&
+               WaitForSingleObject(trigger,request_timeout(host))==WAIT_OBJECT_0 &&
+               !stopping.load();
+    }
     void cancel() noexcept {
         stopping.store(true);
         if (frames) frames->cancel();

@@ -2,9 +2,11 @@
 // never opens the game's Vulkan device, resources or synchronization objects.
 #include "Frame.hpp"
 #include "VulkanComponent.hpp"
+#include "HeadsetPolicy.hpp"
 #include "SimulatorOverlay.hpp"
 #include "GpuControl.hpp"
 #include "GpuReceiver.hpp"
+#include "VulkanXrDevice.hpp"
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -34,14 +36,6 @@ void check(int result, const char* expression, int line) {
 }
 #define REQUIRE(test) check((test) ? 0 : -1, #test, __LINE__)
 #define OK(api) check(int(api), #api, __LINE__)
-
-template<class T>
-T resolve(XrInstance xr, const char* name) {
-    PFN_xrVoidFunction proc{};
-    OK(xrGetInstanceProcAddr(xr, name, &proc));
-    REQUIRE(proc);
-    return reinterpret_cast<T>(proc);
-}
 
 struct Replay {
     FrameHeader header{};
@@ -264,16 +258,6 @@ uevr::vkprobe::TrackingSample from_views(const XrView (&view)[2], XrTime predict
         sample.eyes[i] = {p.x,p.y,p.z,q.x,q.y,q.z,q.w,f.angleLeft,f.angleRight,f.angleUp,f.angleDown};
     }
     return sample;
-}
-
-void report_optics(const uevr::vkprobe::TrackingSample& sample,unsigned width,unsigned height) {
-    for (unsigned i=0;i<2;++i) {
-        const auto& e=sample.eyes[i];
-        const double left=std::tan(e.left), right=std::tan(e.right);
-        const double up=std::tan(e.up), down=std::tan(e.down);
-        std::printf("optics eye=%u extent=%ux%u forward_px=(%.2f,%.2f) fov_rad=(%.4f,%.4f,%.4f,%.4f)\n",
-            i,width,height,width*(-left)/(right-left),height*up/(up-down),e.left,e.right,e.up,e.down);
-    }
 }
 
 bool retire_camera(uevr::vkprobe::LiveFrame& f) noexcept {
@@ -803,144 +787,19 @@ int main(int argc, char** argv) {
     REQUIRE(format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB ||
             format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
             format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_R16G16B16A16_SFLOAT);
-    XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
-    std::strcpy(info.applicationInfo.applicationName, "UEVR Vulkan test");
-    info.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
-    const char* extension = XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME;
-    info.enabledExtensionCount = 1;
-    info.enabledExtensionNames = &extension;
-    XrInstance xr{};
-    OK(xrCreateInstance(&info, &xr));
-    XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
-    OK(xrGetInstanceProperties(xr, &runtime));
-    std::printf("runtime=%s\n", runtime.runtimeName);
-    REQUIRE(std::strstr(runtime.runtimeName, "OpenXR Simulator"));
-    XrSystemGetInfo system_info{XR_TYPE_SYSTEM_GET_INFO};
-    system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-    XrSystemId system{};
-    OK(xrGetSystem(xr, &system_info, &system));
-
-#define EXT(name) resolve<PFN_##name>(xr, #name)
-    XrGraphicsRequirementsVulkan2KHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
-    OK(EXT(xrGetVulkanGraphicsRequirements2KHR)(xr, system, &requirements));
-    const auto version = XR_MAKE_VERSION(1, minor, 0);
-    std::printf("OpenXR Vulkan range: %u.%u to %u.%u\n",
-                unsigned(XR_VERSION_MAJOR(requirements.minApiVersionSupported)),
-                unsigned(XR_VERSION_MINOR(requirements.minApiVersionSupported)),
-                unsigned(XR_VERSION_MAJOR(requirements.maxApiVersionSupported)),
-                unsigned(XR_VERSION_MINOR(requirements.maxApiVersionSupported)));
-    REQUIRE(requirements.minApiVersionSupported <= version && version <= requirements.maxApiVersionSupported);
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "UEVR Vulkan test";
-    app.apiVersion = VK_MAKE_API_VERSION(0, 1, minor, 0);
-    uint32_t loader{};
-    OK(vkEnumerateInstanceVersion(&loader));
-    REQUIRE(loader >= app.apiVersion);
-    VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    instance_info.pApplicationInfo = &app;
-    XrVulkanInstanceCreateInfoKHR create{XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
-    create.systemId = system;
-    create.pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
-    create.vulkanCreateInfo = &instance_info;
-    VkInstance instance{};
-    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-    OK(EXT(xrCreateVulkanInstanceKHR)(xr, &create, &instance, &result));
-    OK(result);
-    std::printf("Vulkan instance API requested: %s\n", api);
-    XrVulkanGraphicsDeviceGetInfoKHR gpu_info{XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
-    gpu_info.systemId = system;
-    gpu_info.vulkanInstance = instance;
-    VkPhysicalDevice gpu{};
-    OK(EXT(xrGetVulkanGraphicsDevice2KHR)(xr, &gpu_info, &gpu));
-    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
-    vkGetPhysicalDeviceProperties2(gpu, &props);
-    char uuid[2 * VK_UUID_SIZE + 1]{};
-    for (size_t n = 0; n < VK_UUID_SIZE; ++n) {
-        sprintf_s(uuid + 2 * n, 3, "%02x", unsigned(id.deviceUUID[n]));
-    }
-    REQUIRE(props.properties.apiVersion >= app.apiVersion);
-    REQUIRE(id.deviceLUIDValid && std::strcmp(uuid, expected) == 0);
-    std::printf("GPU matched game probe: %s\n", props.properties.deviceName);
-
-    VkPhysicalDeviceExternalBufferInfo bi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
-    bi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    VkExternalBufferProperties bp{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
-    vkGetPhysicalDeviceExternalBufferProperties(gpu, &bi, &bp);
-    VkPhysicalDeviceExternalSemaphoreInfo si{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
-    si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    VkExternalSemaphoreProperties sp{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
-    vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &si, &sp);
-    std::printf("Win32 opaque transfer buffer features=0x%x binary semaphore features=0x%x\n",
-                bp.externalMemoryProperties.externalMemoryFeatures, sp.externalSemaphoreFeatures);
-    uint32_t count{};
-    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
-    std::vector<VkQueueFamilyProperties> families(count);
-    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
-    uint32_t family = 0;
-    while (family < count && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-        ++family;
-    }
-    REQUIRE(family < count);
-    if (component.gpu_mode) REQUIRE(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT);
-    float priority = 1.0f;
-    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    q.queueFamilyIndex = family;
-    q.queueCount = 1;
-    q.pQueuePriorities = &priority;
-    // Simulator 1.7 imports a D3D12 fence as a timeline semaphore on this device.
-    const char* timeline_extension = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
-    const bool needs_extension = app.apiVersion < VK_API_VERSION_1_2;
-    const char* extensions_needed[]{VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-                                   VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,timeline_extension};
-    const bool external=shared || component.gpu_mode;
-    const unsigned extension_count=(external ? 2u : 0u) + unsigned(needs_extension);
-    const auto extension_names=extensions_needed+(external ? 0 : 2);
-    if (shared) {
-        REQUIRE(format==VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-        REQUIRE(TransferPlan::supported(bp.externalMemoryProperties,sp));
-    }
-    if (extension_count) {
-        uint32_t ext_count{};
-        OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, nullptr));
-        std::vector<VkExtensionProperties> extensions(ext_count);
-        OK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, extensions.data()));
-        for (unsigned i=0;i<extension_count;++i)
-            REQUIRE(std::any_of(extensions.begin(), extensions.end(), [&](const auto& ext) {
-                return std::strcmp(ext.extensionName,extension_names[i])==0;
-            }));
-    }
-    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
-    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
-    vkGetPhysicalDeviceFeatures2(gpu, &features);
-    REQUIRE(timeline.timelineSemaphore);
-    VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &timeline};
-    device_info.queueCreateInfoCount = 1;
-    device_info.pQueueCreateInfos = &q;
-    device_info.enabledExtensionCount=extension_count;
-    device_info.ppEnabledExtensionNames=extension_count ? extension_names : nullptr;
-    XrVulkanDeviceCreateInfoKHR make{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
-    make.systemId = system;
-    make.pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
-    make.vulkanPhysicalDevice = gpu;
-    make.vulkanCreateInfo = &device_info;
-    VkDevice device{};
-    result = VK_ERROR_INITIALIZATION_FAILED;
-    OK(EXT(xrCreateVulkanDeviceKHR)(xr, &make, &device, &result));
-    OK(result);
-    VkQueue queue{};
-    vkGetDeviceQueue(device, family, 0, &queue);
-    REQUIRE(queue);
-    XrGraphicsBindingVulkan2KHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR};
-    binding.instance = instance;
-    binding.physicalDevice = gpu;
-    binding.device = device;
-    binding.queueFamilyIndex = family;
-    XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO, &binding};
-    sci.systemId = system;
-    XrSession session{};
-    OK(xrCreateSession(xr, &sci, &session));
+    uevr::vkprobe::VulkanXrDevice connection;
+    connection.open(expected,minor,true,true,component.gpu_mode,shared,format);
+    const auto xr=connection.xr;
+    const auto system=connection.system;
+    const auto session=connection.session;
+    const auto instance=connection.instance;
+    const auto gpu=connection.gpu;
+    const auto device=connection.device;
+    const auto queue=connection.queue;
+    const auto family=connection.family;
+    const auto& id=connection.id;
+    const auto& app=connection.app;
+    const auto& device_info=connection.device_info;
     Replay replay{};
     replay.split = live || split || shared;
     GpuControl control;
@@ -1005,10 +864,7 @@ int main(int argc, char** argv) {
                     control.verified*GpuControl::sample_bytes);
     }
     replay.release(device);
-    OK(xrDestroySession(session));
-    vkDestroyDevice(device, nullptr);
-    vkDestroyInstance(instance, nullptr);
-    OK(xrDestroyInstance(xr));
+    OK(connection.close());
     std::puts("Simulator teardown complete");
     return verified ? 0 : 1;
 }

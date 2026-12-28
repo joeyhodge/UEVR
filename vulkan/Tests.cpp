@@ -11,6 +11,7 @@
 #include "EyeTransfer.hpp"
 #include "Startup.hpp"
 #include "StereoStartup.hpp"
+#include "HeadsetPolicy.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -62,6 +63,71 @@ static int present_marker_tests() {
     CHECK(log->finish().unreliable); // writer reserved but did not publish
     log->count.store(PresentTimeline::capacity+1);
     CHECK(log->finish().unreliable);
+    // A consumer can be inside a four-event bracket at ring rollover.
+    log=std::make_unique<PresentTimeline>();
+    log->count.store(PresentTimeline::capacity-2);
+    auto token=log->record(begin);
+    log->record({Stage::enter,10,900,3,0,true});
+    log->record({Stage::leave,10,900,3,0,true});
+    log->record({Stage::end,10,41,7,0,true});
+    PresentTimeline::Match m{};
+    CHECK(log->bracket(token+1,900,3,m));
+    auto& slot=log->events[token%PresentTimeline::capacity];
+    slot.busy.test_and_set();
+    CHECK(!log->bracket(token+1,900,3,m));
+    slot.busy.clear();
+    for (unsigned i=0;i<PresentTimeline::capacity;++i) log->record(begin);
+    CHECK(!log->bracket(token+1,900,3,m));
+
+    CHECK(FactoryCamera::request_timeout(false)==300000);
+    CHECK(FactoryCamera::request_timeout(true)==INFINITE);
+    {
+        FactoryCamera idle;
+        idle.trigger=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        CHECK(idle.trigger);
+        bool accepted=true;
+        idle.worker=std::thread([&] { accepted=idle.wait_for_request(true); });
+        idle.cancel();
+        CHECK(WaitForSingleObject(idle.trigger,0)==WAIT_OBJECT_0);
+        idle.worker.join();
+        CHECK(!accepted && !idle.wait_for_request(true));
+    }
+    {
+        FactoryCamera waiting;
+        waiting.trigger=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+        CHECK(waiting.trigger && waiting.wait_for_request(true));
+    }
+    auto host=std::make_unique<LiveFrame>();
+    CHECK(!host->negotiate(true,true));
+    host->client_version=LiveFrame::openxr_version;
+    CHECK(!host->negotiate(false,true) && !host->negotiate(true,true));
+    host->pulse();
+    CHECK(!host->negotiate(true,false) && host->negotiate(true,true));
+    CHECK(!host->negotiate(true,true));
+    CHECK(host->alive(host->heartbeat+9999) && !host->alive(host->heartbeat+10000));
+    HeadsetPolicy policy{};
+    CHECK(!policy.hold(1));
+    TrackedPair pair1{};
+    pair1.frame=42;
+    auto& pose=pair1.sample;
+    pose.sequence=11;
+    pose.tick=300;
+    pose.predicted=12345;
+    pose.eyes[0]={-.03f,0,0,0,0,0,1,-.8f,.7f,.8f,-.7f};
+    pose.eyes[1]=pose.eyes[0];
+    pose.eyes[1].x=.03f;
+    CHECK(policy.eligible(pair1,300) && !policy.eligible(pair1,451));
+    policy.visible=pair1;
+    policy.released=300;
+    CHECK(policy.hold(390) && !policy.hold(391) && !policy.hold(299));
+    policy.released=380;
+    CHECK(policy.hold(450) && !policy.hold(451));
+    policy.invalidate(11);
+    CHECK(!policy.hold(301) && !policy.eligible(pair1,301));
+    pose.sequence=12;
+    CHECK(policy.eligible(pair1,301));
+    pose.eyes[1].qw=0;
+    CHECK(!policy.eligible(pair1,301));
 
     // Never overwrite a changed slot, including a lost race on slot two.
     int a{},b{},x{},y{},other{};
@@ -323,6 +389,25 @@ static int tracking_tests() {
     CHECK(proj.m[2][3]==1 && proj.m[3][2]==10 && proj.m[2][0]>0 && proj.m[2][1]<0);
     CHECK(std::abs(std::tan(-.9)*proj.m[0][0]+proj.m[2][0]+1)<1e-6);
     CHECK(std::abs(std::tan(.8)*proj.m[1][1]+proj.m[2][1]-1)<1e-6);
+    // Quest 3 simulator: a distant highlight can exit just one eye after
+    // yaw. Verify optical axes and overlap, not identical screen pixels.
+    {
+        auto asymmetric=s;
+        asymmetric.eyes[0].left=-.9425f;
+        asymmetric.eyes[0].right=.6981f;
+        asymmetric.eyes[1].left=-.6981f;
+        asymmetric.eyes[1].right=.9425f;
+        Projection l=proj, right=proj;
+        CHECK(project_view(asymmetric,0,l) && project_view(asymmetric,1,right));
+        const auto preview_x=[](const Projection& m,double tangent) {
+            return 80.0*(1.0+m.m[2][0]+m.m[0][0]*tangent);
+        };
+        CHECK(std::abs(preview_x(l,0)-596.41/6)<.02);
+        CHECK(std::abs(preview_x(right,0)-363.59/6)<.02);
+        CHECK(std::abs(preview_x(l,.58)-preview_x(right,.58)-38.80)<.02);
+        CHECK(preview_x(l,.88)>160 && preview_x(right,.88)<160);
+        CHECK(l.m[3][2]==10 && right.m[3][2]==10);
+    }
     for (int i=0; i<4; ++i) {
         auto bad = s;
         if (i==0) bad.eyes[0].qx = NAN;
@@ -1901,14 +1986,121 @@ static int factory_frame_tests() {
     a.cmd=handle(2);b.cmd=handle(4);
     b.proof={item.handle,1,14,6,item.image.index};
     CHECK(f.presented(pair,item,stamp,true)==&f.jobs[0]);
+    f.continuous=true;
+    auto orphan=pair;
+    orphan.before=0;
+    CHECK(f.presented(orphan,item,stamp,true)==&f.jobs[4] && f.jobs[4].retirement_only);
+    CHECK(f.jobs[4].post==4 && b.busy && !f.published);
+    f.release_planes(4);
+    CHECK(a.busy && !b.busy);
+    orphan=pair;
+    orphan.after=0;
+    CHECK(f.presented(orphan,item,stamp,true)==&f.jobs[0] && f.jobs[0].retirement_only);
+    CHECK(f.jobs[0].post==0 && a.busy);
+    f.release_planes(0);
+    CHECK(!a.busy && !b.busy);
+    a.busy=b.busy=true;
+    CHECK(f.presented(pair,item,stamp,true)==&f.jobs[0] && !f.jobs[0].retirement_only);
     b.proof.index++;
     CHECK(!f.presented(pair,item,stamp,true) && f.failed.load());
+    return 0;
+}
+
+// Same-queue overlap must not trade a completed presentation or a fence
+// for lower latency. Emulate each possible order on the two private fences.
+static int factory_overlap_tests() {
+    using Phase=FactoryGpu::Phase;
+    using Stage=PresentTimeline::Stage;
+    static VkResult capture_status{}, export_status{};
+    static unsigned reset_count{};
+    static const auto capture=reinterpret_cast<VkFence>(uintptr_t{1});
+    static const auto exported=reinterpret_cast<VkFence>(uintptr_t{2});
+    enum Case { first, second, expired, lost, cancelled, wrong_pose, missing_marker, generation };
+    for (int scenario=first;scenario<=generation;++scenario) {
+        LiveChannel local;
+        CHECK(local_slot(local));
+        auto& frame=*local.frame;
+        frame.factory_gpu=1;
+        frame.gpu_ready=1;
+        FactoryFrames f;
+        f.armed=true;
+        f.continuous=true;
+        f.bound=5;
+        f.queue=reinterpret_cast<VkQueue>(uintptr_t{3});
+        f.output.instance=reinterpret_cast<VkInstance>(uintptr_t{4});
+        f.output.commands[0]=reinterpret_cast<VkCommandBuffer>(uintptr_t{5});
+        f.window.generation=7;
+        f.export_fence=exported;
+        auto& job=f.jobs[0];
+        job.fence=capture;
+        job.post=4;
+        job.pending=true;
+        job.generation=7;
+        job.source=5;
+        job.present=100;
+        f.planes[0].busy=true;
+        f.planes[4].busy=true;
+        f.planes[0].tick=GetTickCount64();
+        capture_status=export_status=VK_NOT_READY;
+        reset_count=0;
+        f.destroy=[](VkDevice,VkFence,const VkAllocationCallbacks*){};
+        f.status=[](VkDevice,VkFence x) {return x==capture ? capture_status : export_status;};
+        f.reset=[](VkDevice,uint32_t n,const VkFence* v) {
+            if (capture_status!=VK_SUCCESS ||
+                !(n==1 ? v[0]==capture : n==2 && v[0]==exported && v[1]==capture && export_status==VK_SUCCESS))
+                return VK_ERROR_DEVICE_LOST;
+            reset_count+=n;
+            return VK_SUCCESS;
+        };
+        auto& pair=NativeTracking::get().catalog[27%16].pair;
+        pair.frame=27;
+        pair.sample.sequence=scenario==wrong_pose ? 10 : 9;
+        pair.sample.tick=f.planes[0].tick;
+        auto& log=FactoryMarkers::timeline;
+        log.record({Stage::start,12,27,9,0,true});
+        job.stamp=log.record({Stage::enter,12,100,7,0,true});
+        log.record({Stage::leave,12,100,7,0,true});
+        f.poll(frame);
+        CHECK(!reset_count && f.output.phase==Phase::idle && frame.state==LiveFrame::available);
+        log.record({Stage::end,12,27,9,0,scenario!=missing_marker});
+        f.poll(frame);
+        pair={};
+        if (scenario==wrong_pose || scenario==missing_marker) {
+            CHECK(!reset_count && f.output.phase==Phase::idle && !f.early_exports && job.pending);
+            capture_status=VK_SUCCESS;
+            f.poll(frame);
+            CHECK(!job.pending && reset_count==1 && !f.published && frame.state==LiveFrame::available);
+            continue;
+        }
+        CHECK(f.output.phase==Phase::queued && f.output.fence==exported && f.early_exports==1);
+        CHECK(!reset_count && job.pending && frame.state==LiveFrame::writing);
+        f.output.phase=scenario==expired ? Phase::stale : Phase::submitted;
+        if (scenario==first) capture_status=VK_SUCCESS;
+        else if (scenario!=expired) export_status=VK_SUCCESS;
+        f.poll(frame);
+        CHECK(!reset_count && job.pending && frame.state==LiveFrame::writing && !f.published);
+        CHECK(f.planes[0].busy && f.planes[4].busy);
+        if (scenario==cancelled) f.cancel();
+        if (scenario==generation) ++f.window.generation;
+        capture_status=scenario==lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        if (scenario!=expired) export_status=VK_SUCCESS;
+        f.poll(frame);
+        if (scenario==lost || scenario==cancelled || scenario==generation) {
+            CHECK(frame.stopped() && !f.published && frame.state!=LiveFrame::ready);
+        } else {
+            CHECK(!f.failed && !frame.stopped() && !job.pending && !f.planes[0].busy && !f.planes[4].busy);
+            if (scenario==expired) CHECK(reset_count==1 && !f.published && frame.state==LiveFrame::available);
+            else CHECK(reset_count==2 && f.published==1 && frame.state==LiveFrame::ready &&
+                       frame.transfer_serial==2 && frame.rendered.frame==27 && frame.rendered.sample.sequence==9);
+        }
+    }
     return 0;
 }
 
 int main() {
     CHECK(factory_frame_tests()==0);
     CHECK(present_marker_tests()==0);
+    CHECK(factory_overlap_tests()==0);
     CHECK(eye_transfer_tests()==0);
     CHECK(shared_transfer_tests()==0);
     CHECK(startup_tests() == 0);

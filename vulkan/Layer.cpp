@@ -648,6 +648,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
                                     unsigned(d->camera && d->camera->frames && d->camera->correlate));
             if (external) trace.write("event=factory_gpu available=%u armed=0\n",
                                     unsigned(d->camera && d->camera->frames && d->camera->frames->output.enabled()));
+            if (d->camera && external && LiveFrame::host_requested())
+                trace.write("event=host_ready protocol=1\n");
         }
 #endif
         if (parent->track_images) {
@@ -1382,7 +1384,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     PresentTimeline::Stamp marker{};
     FactoryFrames::Submit frame_read{};
     FactoryFrames::Job* frame_job{};
-    unsigned stamp=PresentTimeline::capacity;
+    uint64_t stamp=PresentTimeline::invalid;
 #endif
     bool pair{}, authorized{}, enqueue{}, pump{};
     const auto count = info->swapchainCount;
@@ -1684,8 +1686,14 @@ void uevr::vkprobe::FactoryCamera::report_startup(unsigned state) noexcept {
     trace.write("event=factory_engine state=%u verified=%u\n",state,
                 unsigned(state==unsigned(StereoStartup::State::created)));
 }
-void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f) noexcept {
-    for (unsigned i=0;i<f.published.load();++i) {
+void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f,bool restored) noexcept {
+    if (f.continuous) {
+        trace.write("event=host_retired restored=%u\n",unsigned(restored));
+        trace.write("event=host_timing measured=%u early_exports=%u pose_to_record_sum_ms=%llu "
+                    "record_to_stage_sum_ms=%llu stage_to_publish_sum_ms=%llu\n",f.timed,f.early_exports,
+                    f.pose_to_record,f.record_to_stage,f.stage_to_publish);
+    }
+    for (unsigned i=0;!f.continuous && i<f.published.load() && i<std::size(f.receipts);++i) {
         const auto& x=f.receipts[i];
         trace.write("event=factory_pair present=%llu frame=%llu request=%llu generation=%llu\n",
                     x.present,x.frame,x.request,x.generation);

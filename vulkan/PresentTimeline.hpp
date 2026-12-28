@@ -26,33 +26,45 @@ struct PresentTimeline {
         Match samples[max_samples]{};
     };
 
-    // Single use. A marker and the call it brackets can run on different
-    // workers. Never block a worker, retain an engine object or allocate here.
+    // A marker and the call it brackets can run on different workers. Keep
+    // full tickets, not just indexes: a wrapped slot cannot authorize a
+    // pending presentation. A contended sample is lost, never waited on.
     static constexpr unsigned capacity=2048;
+    static constexpr uint64_t invalid=UINT64_MAX;
     struct Slot {
         Stamp stamp{};
-        std::atomic_bool ready{};
+        uint64_t ticket{invalid};
+        mutable std::atomic_flag busy{};
     } events[capacity];
-    std::atomic_uint count{};
+    std::atomic_uint64_t count{};
 
-    unsigned record(Stamp e) noexcept {
+    uint64_t record(Stamp e) noexcept {
         const auto i=count.fetch_add(1,std::memory_order_relaxed);
-        if (i>=capacity) return capacity;
-        events[i].stamp=e;
-        events[i].ready.store(true,std::memory_order_release);
+        auto& slot=events[i%capacity];
+        if (slot.busy.test_and_set(std::memory_order_acquire)) return invalid;
+        if (slot.ticket==invalid || slot.ticket<i) {
+            slot.stamp=e;
+            slot.ticket=i;
+        }
+        slot.busy.clear(std::memory_order_release);
         return i;
+    }
+
+    bool read(uint64_t ticket,Stamp& value) const noexcept {
+        const auto& slot=events[ticket%capacity];
+        if (ticket==invalid || slot.busy.test_and_set(std::memory_order_acquire)) return false;
+        const bool ok=slot.ticket==ticket;
+        if (ok) value=slot.stamp;
+        slot.busy.clear(std::memory_order_release);
+        return ok;
     }
 
     // Resolve only a completed, contiguous bracket. Never use the latest
     // observed frame as a stand-in for a missing RHI/Slate marker.
-    bool bracket(unsigned i,uint64_t present,uint64_t generation,Match& out) const noexcept {
-        if (!i || i>=capacity-2 || !present || !generation) return false;
-        for (unsigned j=i-1;j<=i+2;++j)
-            if (!events[j].ready.load(std::memory_order_acquire)) return false;
-        const auto& a=events[i-1].stamp;
-        const auto& b=events[i].stamp;
-        const auto& c=events[i+1].stamp;
-        const auto& d=events[i+2].stamp;
+    bool bracket(uint64_t i,uint64_t present,uint64_t generation,Match& out) const noexcept {
+        if (!i || i>=invalid-2 || !present || !generation) return false;
+        Stamp a{},b{},c{},d{};
+        if (!read(i-1,a) || !read(i,b) || !read(i+1,c) || !read(i+2,d)) return false;
         if (a.stage!=Stage::start || b.stage!=Stage::enter || c.stage!=Stage::leave || d.stage!=Stage::end ||
             !a.valid || !b.valid || !c.valid || !d.valid || !a.thread || a.thread!=b.thread ||
             b.thread!=c.thread || c.thread!=d.thread || !a.id || a.id!=d.id || !a.key || a.key!=d.key ||
@@ -72,8 +84,8 @@ struct PresentTimeline {
         Stamp begin{}, enter{}, leave{};
         unsigned step{};
         for (unsigned i=0;i<n;++i) {
-            if (!events[i].ready.load(std::memory_order_acquire)) { r.unreliable=true; break; }
-            const auto& e=events[i].stamp;
+            Stamp e{};
+            if (!read(i,e)) { r.unreliable=true; break; }
             switch (e.stage) {
             case Stage::start:
                 ++r.starts;

@@ -15,6 +15,7 @@ param(
     [switch]$GpuMailbox,
     [switch]$BackendLayer,
     [switch]$EngineStereo,
+    [switch]$OpenXRHost,
     [switch]$PropagateAlpha,
     [switch]$NoRenderAhead,
     [switch]$ExerciseTracking,
@@ -25,6 +26,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($OpenXRHost -and (!$EngineStereo -or !$BackendLayer -or !$Tracking -or !$GpuMailbox -or
+    !$LiveChannel -or $ExerciseTracking -or $SnapshotAfter -or $VerifySmoke)) {
+    throw 'The OpenXR host needs a fresh verified Vulkan backend, engine stereo and GPU channel.'
+}
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use x64 PowerShell 7 on Windows.' }
 $program = Get-Item -LiteralPath $Exe
 if ($TraceSlate -and (!$Unreal -or !$Vulkan -or !$TraceTransfers -or $VerifySmoke)) {
@@ -156,10 +161,15 @@ $null = $envMap.Remove('UEVR_VULKAN_GPU')
 if ($LiveChannel) {
     if ($GpuMailbox) {
         $envMap['UEVR_VULKAN_GPU'] = '1'
-        $envMap['VK_LAYER_VALIDATE_SYNC'] = '1'
+        if (!$OpenXRHost) { $envMap['VK_LAYER_VALIDATE_SYNC'] = '1' }
     }
     $envMap['UEVR_VULKAN_LIVE'] = $LiveChannel
     $envMap['UEVR_VULKAN_DELAY'] = "$DelaySeconds"
+    if ($OpenXRHost) {
+        $envMap['UEVR_VULKAN_OPENXR']='1'
+        Write-Host "Vulkan backend session: $session"
+        return [Diagnostics.Process]::Start($start)
+    }
     $envMap['VK_INSTANCE_LAYERS'] = (@($layer, 'VK_LAYER_KHRONOS_validation') + @($envMap['VK_INSTANCE_LAYERS'] -split ';') |
         Select-Object -Unique) -join ';'
     $envMap['VK_LOADER_DEBUG'] = 'error,warn,layer'

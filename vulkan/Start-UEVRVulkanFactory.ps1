@@ -8,9 +8,13 @@ param(
     [switch]$SlateFrames,
     [switch]$EngineStereo,
     [switch]$GpuMailbox,
+    [switch]$OpenXRHost,
     [string]$Launcher = "$env:LOCALAPPDATA\Epic Games\Launcher\EpicGamesLauncher.exe"
 )
 $ErrorActionPreference='Stop'
+if ($OpenXRHost) {
+    $CorrelatePresent=$SlateFrames=$EngineStereo=$GpuMailbox=$true
+}
 if ($EngineStereo -and !$SlateFrames) {throw 'Engine stereo needs the explicit frame test.'}
 if ($GpuMailbox -and !$SlateFrames) {throw 'GPU transport needs the explicit frame test.'}
 if ($SlateFrames -and !$CorrelatePresent) {throw 'The opt-in Slate frame check needs -CorrelatePresent.'}
@@ -74,6 +78,7 @@ if ($CorrelatePresent) {$m['UEVR_VULKAN_PRESENT_MARKERS']='1'}
 if ($SlateFrames) {$m['UEVR_VULKAN_FACTORY_PLANES']='1'}
 if ($EngineStereo) {$m['UEVR_VULKAN_ENGINE_STEREO']='1'}
 if ($GpuMailbox) {$m['UEVR_VULKAN_FACTORY_GPU']='1'}
+if ($OpenXRHost) {$m['UEVR_VULKAN_OPENXR']='1'}
 $process=[Diagnostics.Process]::Start($start)
 $process.Dispose()
 Write-Warning 'Launch ONLY Satisfactory. Do not inject a second backend. Fully exit Epic after the check.'

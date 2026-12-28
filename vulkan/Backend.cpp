@@ -133,11 +133,15 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     if (!open_test(module,ipc)) return;
     auto& f = *ipc.frame;
     auto* capture=observer ? observer->frames.get() : nullptr;
+    const bool continuous=LiveFrame::host_requested();
     if (f.camera_test!=(capture ? 2 : 1) || f.camera_pid!=GetCurrentProcessId() || f.stopped() || f.tracking ||
         (capture && (!observer->correlate || !on(L"UEVR_VULKAN_FACTORY_PLANES"))) ||
         f.factory_gpu!=unsigned(capture && capture->output.enabled()) ||
         f.gpu_ready || f.offer.size || f.serial || f.transfer_serial || f.state!=LiveFrame::available ||
         InterlockedCompareExchange(&f.owner, LONG(GetCurrentProcessId()),0)) return;
+    if (!f.negotiate(continuous,capture && capture->output.enabled() &&
+            StereoStartup::get().state.load()==StereoStartup::State::created)) { f.close(); return; }
+    if (capture) capture->continuous=continuous;
     Module engine{L"FactoryGameEGS-Engine-Win64-Shipping.dll"};
     Module core{L"FactoryGameEGS-Core-Win64-Shipping.dll"};
     Module rhi{L"FactoryGameEGS-VulkanRHI-Win64-Shipping.dll"};
@@ -169,7 +173,8 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     // The control process owns the timeout as well. Never let a crashed
     // simulator leave a camera override running indefinitely.
     const auto start = GetTickCount64();
-    while (!f.stopped() && (!observer || !observer->stopping.load()) && GetTickCount64()-start < 45000) {
+    while (!f.stopped() && (!observer || !observer->stopping.load()) &&
+           (continuous ? f.alive(GetTickCount64()) : GetTickCount64()-start < 45000)) {
         if (capture) capture->poll(f);
         Sleep(capture ? 1 : 20);
     }
@@ -177,8 +182,8 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     if (observer) observer->active.store(false);
     const bool imports_restored=!correlate || markers.retire();
     const bool restored=adapter.retire() && imports_restored;
-    if (correlate) FactoryCamera::report(FactoryMarkers::timeline.finish(),true,restored);
-    if (capture) FactoryCamera::results(*capture);
+    if (correlate && !continuous) FactoryCamera::report(FactoryMarkers::timeline.finish(),true,restored);
+    if (capture) FactoryCamera::results(*capture,restored);
     InterlockedExchange(&f.tracking,restored ? 2 : -2);
     f.close();
 }
@@ -207,6 +212,8 @@ bool FactoryCamera::prepare() noexcept {
 
     correlate=on(L"UEVR_VULKAN_PRESENT_MARKERS");
     const bool bootstrap=StereoStartup::requested();
+    const bool host=LiveFrame::host_requested();
+    if (host && (!bootstrap || !frames || !frames->output.enabled())) return false;
     if (bootstrap) {
         int n{};
         auto** args=CommandLineToArgvW(GetCommandLineW(),&n);
@@ -221,7 +228,7 @@ bool FactoryCamera::prepare() noexcept {
     if (GetLastError()==ERROR_ALREADY_EXISTS) { CloseHandle(event); return false; }
     trigger=event;
     try {
-        worker=std::thread([this,bootstrap,layout] {
+        worker=std::thread([this,bootstrap,layout,host] {
             if (bootstrap) {
                 // The game's module is not mapped yet at vkCreateDevice.
                 // Wait only on this control worker. Never call the engine
@@ -250,7 +257,7 @@ bool FactoryCamera::prepare() noexcept {
             // No polling the file system or doing symbol work on a draw.
             // A signal alone is insufficient: require a fresh, PID-bound
             // camera-only lease and the actual Vulkan RHI when activated.
-            if (WaitForSingleObject(trigger,300000)==WAIT_OBJECT_0 && !stopping.load() &&
+            if (wait_for_request(host) && host==LiveFrame::host_requested() &&
                 factory_observer_requested() && is_target() && !GetModuleHandleW(L"UEVRBackend.dll") &&
                 startup()==Startup::camera && !stopping.load())
                 camera_exercise(layer_module,this);

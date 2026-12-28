@@ -1,85 +1,19 @@
 #pragma once
-#include <imgui.h>
-#include <backends/imgui_impl_vulkan.h>
-#include <openxr/openxr.h>
-#include <openxr/openxr_platform.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <vector>
+#include "VulkanOverlay.hpp"
 
 namespace uevr::vkprobe {
-// Standalone OpenXR fixture only. No Win32 input hook, game swapchain, or
-// dependency on the active UEVR ImGui context. Reuse its pinned renderer.
-struct SimulatorOverlay {
+struct SimulatorOverlay : VulkanOverlay {
     static constexpr auto format = VK_FORMAT_R8G8B8A8_UNORM;
-    struct Attachment { VkImageView view{}; VkFramebuffer fb{}; unsigned draws{}; };
-    std::vector<Attachment> images;
-    VkExtent2D size{};
-    VkRenderPass pass{};
-    VkDescriptorPool pool{};
     VkBuffer readback{};
     VkDeviceMemory memory{};
     const unsigned char* pixels{};
-    bool uploaded{}, clicked{};
+    bool clicked{};
     unsigned previous_x{};
 
     bool init(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, VkQueue queue,
               uint32_t family, VkExtent2D extent, const std::vector<XrSwapchainImageVulkan2KHR>& chain,
               bool fresh_layer = false) {
-        if (chain.size()<2 || extent.width<320 || extent.height<240 || ImGui::GetCurrentContext()) return false;
-        size=extent;
-        VkAttachmentDescription target{};
-        target.format=format;
-        target.samples=VK_SAMPLE_COUNT_1_BIT;
-        // Only LOAD after a full transfer to this acquired image in this
-        // command buffer. Otherwise clear the previous panel and cursor.
-        target.loadOp=fresh_layer ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
-        target.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        target.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        target.initialLayout=fresh_layer ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-        target.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference color{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription sub{};
-        sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount=1;
-        sub.pColorAttachments=&color;
-        VkSubpassDependency acquire{VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,
-            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-        VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rp.attachmentCount=rp.subpassCount=rp.dependencyCount=1;
-        rp.pAttachments=&target;
-        rp.pSubpasses=&sub;
-        rp.pDependencies=&acquire;
-        if (vkCreateRenderPass(device,&rp,nullptr,&pass)!=VK_SUCCESS) return false;
-        images.resize(chain.size());
-        for (size_t i=0;i<images.size();++i) {
-            auto& a=images[i];
-            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vi.image=chain[i].image;
-            vi.viewType=VK_IMAGE_VIEW_TYPE_2D;
-            vi.format=format;
-            vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-            if (vkCreateImageView(device,&vi,nullptr,&a.view)!=VK_SUCCESS) return false;
-            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-            fi.renderPass=pass;
-            fi.attachmentCount=1;
-            fi.pAttachments=&a.view;
-            fi.width=size.width;
-            fi.height=size.height;
-            fi.layers=1;
-            if (vkCreateFramebuffer(device,&fi,nullptr,&a.fb)!=VK_SUCCESS) return false;
-        }
-        VkDescriptorPoolSize type{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2};
-        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dp.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dp.maxSets=2;
-        dp.poolSizeCount=1;
-        dp.pPoolSizes=&type;
-        if (vkCreateDescriptorPool(device,&dp,nullptr,&pool)!=VK_SUCCESS) return false;
-
+        if (!initialize(instance,gpu,device,queue,family,extent,chain,format,fresh_layer)) return false;
         // Four one-pixel probes, never a full-frame diagnostic readback.
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size=16;
@@ -101,30 +35,11 @@ struct SimulatorOverlay {
         void* mapped{};
         if (vkMapMemory(device,memory,0,16,0,&mapped)!=VK_SUCCESS) return false;
         pixels=static_cast<const unsigned char*>(mapped);
-        if (!IMGUI_CHECKVERSION() || !ImGui::CreateContext()) return false;
-        auto& io=ImGui::GetIO();
-        io.IniFilename=io.LogFilename=nullptr;
-        io.DisplaySize={float(size.width),float(size.height)};
-        ImGui_ImplVulkan_InitInfo renderer{};
-        renderer.Instance=instance;
-        renderer.PhysicalDevice=gpu;
-        renderer.Device=device;
-        renderer.QueueFamily=family;
-        renderer.Queue=queue;
-        renderer.MinImageCount=2;
-        renderer.ImageCount=uint32_t(chain.size());
-        renderer.DescriptorPool=pool;
-        renderer.MSAASamples=VK_SAMPLE_COUNT_1_BIT;
-        renderer.CheckVkResultFn=[](VkResult r) {
-            if (r!=VK_SUCCESS) { std::fprintf(stderr,"ImGui Vulkan test failed: %d\n",int(r)); std::exit(1); }
-        };
-        return ImGui_ImplVulkan_Init(&renderer,pass);
+        return true;
     }
 
     bool draw(VkCommandBuffer cmd, VkImage image, unsigned index, unsigned frame) {
-        if (index>=images.size()) return false;
-        if (!uploaded && !ImGui_ImplVulkan_CreateFontsTexture(cmd)) return false;
-        uploaded=true;
+        if (!begin(cmd,index)) return false;
         auto& io=ImGui::GetIO();
         io.DeltaTime=1.f/90.f;
         io.AddMousePosEvent(84,105);
@@ -148,17 +63,7 @@ struct SimulatorOverlay {
         const auto which=images[index].draws++ & 1u;
         const float x=which ? 120.f : 80.f;
         draw->AddRectFilled({x,8},{x+24,32},IM_COL32(0,0,255,255));
-        ImGui::Render();
-        VkClearValue transparent{};
-        VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        begin.renderPass=pass;
-        begin.framebuffer=images[index].fb;
-        begin.renderArea.extent=size;
-        begin.clearValueCount=1;
-        begin.pClearValues=&transparent;
-        vkCmdBeginRenderPass(cmd,&begin,VK_SUBPASS_CONTENTS_INLINE);
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),cmd);
-        vkCmdEndRenderPass(cmd);
+        render(cmd,index);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.image=image;
         b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
@@ -205,17 +110,10 @@ struct SimulatorOverlay {
     }
 
     void shutdown(VkDevice device) {
-        ImGui_ImplVulkan_Shutdown();
-        ImGui::DestroyContext();
+        VulkanOverlay::shutdown(device);
         vkUnmapMemory(device,memory);
         vkDestroyBuffer(device,readback,nullptr);
         vkFreeMemory(device,memory,nullptr);
-        for (auto& a:images) {
-            vkDestroyFramebuffer(device,a.fb,nullptr);
-            vkDestroyImageView(device,a.view,nullptr);
-        }
-        vkDestroyRenderPass(device,pass,nullptr);
-        vkDestroyDescriptorPool(device,pool,nullptr);
     }
 };
 } // namespace uevr::vkprobe

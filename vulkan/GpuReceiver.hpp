@@ -2,8 +2,8 @@
 #include "LiveGpu.hpp"
 
 namespace uevr::vkprobe {
-// Simulator-side reader. Only the seven validation samples read back the
-// full pair of input planes. The other frames read three UI control pixels.
+// The headset shader writes two contiguous output planes. Diagnostics
+// use a separate pipeline with an optional host verification buffer.
 struct GpuReceiver {
     LiveGpu link;
     VkBuffer ui{};
@@ -18,6 +18,12 @@ struct GpuReceiver {
     unsigned verified{};
     bool translucent{};
     bool neutral{};
+#ifdef UEVR_VK_HEADSET
+    static constexpr bool display=true;
+#else
+    static constexpr bool display=false;
+#endif
+    bool bgra{};
 
     bool init(GpuOffer offer,VkPhysicalDevice gpu,VkDevice device,VkInstance instance,uint32_t api,
               const uint8_t* driver,uint32_t family,FrameHeader frame) noexcept {
@@ -27,7 +33,7 @@ struct GpuReceiver {
             return false;
         bytes=frame.bytes();
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size=bytes;
+        ci.size=display ? 2ull*bytes : bytes;
         ci.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         VkBuffer created{};
@@ -73,7 +79,7 @@ struct GpuReceiver {
         ai.descriptorSetCount=1;
         ai.pSetLayouts=&sets;
         if (vkAllocateDescriptorSets(device,&ai,&set)!=VK_SUCCESS) return false;
-        VkDescriptorBufferInfo buffers[]{{link.buffer,0,2ull*bytes},{ui,0,bytes}};
+        VkDescriptorBufferInfo buffers[]{{link.buffer,0,2ull*bytes},{ui,0,ci.size}};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i=0;i<2;++i) {
             writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -85,7 +91,11 @@ struct GpuReceiver {
         }
         vkUpdateDescriptorSets(device,2,writes,0,nullptr);
         static constexpr uint32_t spirv[] =
+#ifdef UEVR_VK_HEADSET
+#include "DisplayShader.inc"
+#else
 #include "PreviewShader.inc"
+#endif
         ;
         VkShaderModuleCreateInfo sc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sc.codeSize=sizeof(spirv);
@@ -108,7 +118,7 @@ struct GpuReceiver {
 
     void prepare(VkCommandBuffer cmd,VkBuffer verification,uint32_t width,bool inspect) noexcept {
         link.ownership(cmd,false,true);
-        const uint32_t args[]{bytes/4,neutral ? 2u : uint32_t(translucent)};
+        const uint32_t args[]{bytes/4,(neutral ? 2u : uint32_t(translucent)) | (bgra ? 4u : 0u)};
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args);
@@ -118,6 +128,7 @@ struct GpuReceiver {
         output.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0,1,&output,0,nullptr,0,nullptr);
+        if (!verification) return;
         if (inspect) {
             VkBufferCopy both{0,5ull*bytes,2ull*bytes};
             vkCmdCopyBuffer(cmd,link.buffer,verification,1,&both);

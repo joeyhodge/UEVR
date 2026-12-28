@@ -49,6 +49,8 @@ struct VulkanHook {
     uint64_t last_start{}, earliest{}, delivered{};
     bool claimed{}, submitted{}, display{};
     bool tracking{};
+    LONG worker_retired{};
+    bool continuous{};
     TrackedPair rendered{};
     uint64_t labels{}, matched{}, last_frame{}, late_poses{};
     uint64_t measured{}, min_age{UINT64_MAX}, max_age{}, recording_ms{}, present_ms{};
@@ -87,6 +89,13 @@ struct VulkanHook {
             slot.fence = result;
         }
         gpu_mode=LiveGpu::requested();
+        continuous=LiveFrame::host_requested();
+#ifdef UEVR_ENABLE_VULKAN
+        if (!out.negotiate(continuous,gpu_mode && StereoStartup::requested() && backend_layer_requested()))
+            return false;
+#else
+        if (continuous || !out.negotiate(false,false)) return false;
+#endif
         wchar_t track[2]{};
         const bool requested_tracking=GetEnvironmentVariableW(L"UEVR_VULKAN_TRACK",track,2)==1 && track[0]==L'1';
         if (gpu_mode) {
@@ -136,7 +145,7 @@ struct VulkanHook {
         }
         // Recheck mailbox ownership after the worker releases the last slot.
         // Never recycle the export while the consumer is still reading it.
-        if (busy == 3 || now - last_start < 15 || ticket == UINT64_MAX ||
+        if (busy == 3 || (!continuous && now - last_start < 15) || ticket == UINT64_MAX ||
             (gpu_mode && (busy || InterlockedCompareExchange(&channel.frame->state,0,0)!=LiveFrame::available))) return false;
         active = busy & 1;
         last_start = now;
@@ -303,9 +312,12 @@ struct VulkanHook {
         try {
             worker = std::thread([this] {
                 while (!channel.frame->stopped()) {
+                    if (continuous && !channel.frame->alive(GetTickCount64())) { stop(); break; }
                     const unsigned busy = occupied.load();
                     if (!busy) {
-                        if (WaitForSingleObject(wake, INFINITE) != WAIT_OBJECT_0) { fail(); break; }
+                        const auto w=WaitForSingleObject(wake, continuous ? 200 : INFINITE);
+                        if (w==WAIT_TIMEOUT && continuous) continue;
+                        if (w!=WAIT_OBJECT_0) { fail(); break; }
                         continue;
                     }
                     VkFence pending[2]{};
@@ -317,6 +329,10 @@ struct VulkanHook {
                     if (result != VK_SUCCESS) { fail(); break; }
                     complete_slots(busy);
                 }
+                // A disconnected headset must not keep camera overrides
+                // installed until game exit. Only the owner worker writes
+                // the retirement result; the teardown path joins it first.
+                if (continuous && tracking) worker_retired=restore_camera() ? 2 : -2;
             });
         } catch (...) {
             CloseHandle(wake);
@@ -370,12 +386,16 @@ struct VulkanHook {
         occupied.fetch_and(~complete);
     }
 
-    bool retire_tracking() noexcept {
-        if (!tracking) return false;
-        tracking = false;
+    bool restore_camera() noexcept {
         const bool restored = NativeTracking::get().retire();
         InterlockedExchange(&channel.frame->tracking, restored ? 2 : -2);
         return restored;
+    }
+
+    bool retire_tracking() noexcept {
+        if (!tracking) return false;
+        tracking = false;
+        return worker_retired ? worker_retired==2 : restore_camera();
     }
 
     ~VulkanHook() {

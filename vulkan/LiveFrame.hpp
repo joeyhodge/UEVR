@@ -2,6 +2,7 @@
 #include "Frame.hpp"
 #include "Tracking.hpp"
 #include <windows.h>
+#include <cstddef>
 #include <cwchar>
 
 namespace uevr::vkprobe {
@@ -54,6 +55,27 @@ struct LiveFrame {
     // as a shared semaphore value, nor a semaphore value as a pose ID.
     uint32_t factory_gpu{};
     uint64_t transfer_serial{};
+    // A long-running host must negotiate on both sides and renew its
+    // lease. The original short exercises leave these fields at zero.
+    static constexpr LONG openxr_version=0x31525856; // VXR1
+    volatile LONG client_version{}, backend_version{};
+    alignas(8) volatile LONG64 heartbeat{};
+    static bool host_requested() noexcept {
+        wchar_t option[2]{};
+        return GetEnvironmentVariableW(L"UEVR_VULKAN_OPENXR",option,2)==1 && option[0]==L'1';
+    }
+    void pulse() noexcept { InterlockedExchange64(&heartbeat,LONG64(GetTickCount64())); }
+    bool alive(uint64_t now) noexcept {
+        const auto t=uint64_t(InterlockedCompareExchange64(&heartbeat,0,0));
+        return t && (t<=now ? now-t<10000 : t-now<=50);
+    }
+    bool negotiate(bool requested,bool gpu) noexcept {
+        if (backend_version || stopped()) return false;
+        if (!requested) return !client_version;
+        if (!gpu || InterlockedCompareExchange(&client_version,0,0)!=openxr_version ||
+            !alive(GetTickCount64())) return false;
+        return InterlockedCompareExchange(&backend_version,openxr_version,0)==0;
+    }
 
     static bool supports(FrameHeader h) noexcept {
         return h.bytes() && h.width <= 2048 && h.height <= 1152 && !(h.width & 1) &&
@@ -70,6 +92,8 @@ struct LiveFrame {
     void close() noexcept { InterlockedExchange(&stop, 1); }
 };
 static_assert(sizeof(LiveFrame) <= 20 * 1024 * 1024);
+// The launcher can only signal stop if interrupted before the host exits.
+static_assert(offsetof(LiveFrame,stop)==4 && sizeof(LONG)==4);
 
 struct LiveChannel {
     HANDLE mapping{};

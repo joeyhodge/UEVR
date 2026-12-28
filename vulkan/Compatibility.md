@@ -8,9 +8,9 @@ Windows Unreal Vulkan RHI. Test only permitted offline builds.
 
 | Title | Engine evidence | Scope and next check |
 | --- | --- | --- |
-| Satisfactory (Epic) | Local UE 5.6.1 CL 588266 | SM6: opt-in pre-Slate scene / UI preview and tracked emulation in the portable simulator only. See the conditions below. |
+| Satisfactory (Epic) | Local UE 5.6.1 CL 588266 | SM6: opt-in two-view startup, tracked pre-Slate scene and GPU HUD on the OpenXR host. Simulator results only; known game shutdown fault. |
 | Satisfactory (Steam) | [Developer renderer flags](https://store.steampowered.com/news/posts/?appids=526870&enddate=1692795524&feed=steam_community_announcements); [historical UE 4.26](https://store.steampowered.com/news/posts/?enddate=1632242194&feed=steam_community_announcements) | Get the current Steam module inventory and matching binaries or symbols. Do not substitute Epic addresses. |
-| Robot Wars (local Development fixture) | UE 5.8.4 CL 58902052 | SM5/SM6 tracked stereo emulation with the Vulkan-enabled UEVR backend, GPU transport and separate UI preview. Simulator only; render-ahead can exceed the 150 ms pose limit. |
+| Robot Wars (local Development fixture) | UE 5.8.4 CL 58902052 | SM5/SM6 tracked stereo with the Vulkan-enabled UEVR backend, GPU transport and separate OpenXR HUD. Simulator only; render-ahead can exceed the 150 ms pose limit. |
 | TRYP FPV | [UE 5.0 migration from 4.27](https://store.steampowered.com/news/posts/?enddate=1667151846&feed=steam_community_announcements) | Windows Vulkan was an experimental launch option at migration. Good next offline candidate if still cooked. |
 | Big Dig Energy | [Patch 1.1.3](https://store.steampowered.com/news/posts/?enddate=1754513129&feed=steam_community_announcements) | Developer announced Vulkan RHI. Verify active Windows build and engine version first. |
 | Will To Live Online | [Update 0.56.2, UE 4.26](https://store.steampowered.com/news/posts/?appids=707010&enddate=1634213193&feed=steam_community_announcements) | Historical renderer option; research only. Prefer a self-packaged 4.26 or 4.27 offline control. |
@@ -48,6 +48,49 @@ the presence of the Vulkan loader alone is insufficient.
 
 ## Live versus synthetic
 
+These are separate simulator checks on a GeForce RTX 2080 Super. Counts
+of fresh pairs exclude repeated presentations. The live tests below used
+the isolated backend without `-emulatestereo`, including tracking motion,
+return to center, ImGui and camera restoration.
+
+| Gameplay (OpenXR Simulator 1.7.1) | Fresh pairs | Projections including repeats | Missing | Mean / max pose age at release |
+| --- | ---: | ---: | ---: | ---: |
+| Robot Wars SM5 match, 1280x720 | 520 | 1019 | 0 | 28.2 / 47 ms |
+| Robot Wars SM6 match, 1280x720 | 520 | 1204 | 0 | 30.6 / 47 ms |
+| Epic Satisfactory SM6, new world, 1920x1017 | 620 | 1346 | **2** | 82.5 / 125 ms |
+
+* Both Robot Wars tests disabled render-ahead. No HUD composition
+  failures in these three runs. The Epic field test **failed** the strict
+  no-gap check: one initial refresh and one expired pair (156 ms).
+  Before overlapping the copies, the same world had 60 gaps in 1582
+  refreshes. The runs were not identical camera paths or workloads.
+  A lighter sky view had no gaps. Do not extrapolate to a large factory.
+* In the field run 614 of 620 exports could be queued early. The game
+  clock measurements averaged 61.5 ms from pose to recording, 5.8 ms to
+  staging and 11.1 ms to publication. These are host timestamps, not
+  GPU durations or motion-to-photon latency. A separate test acquired
+  the camera successfully after waiting over six minutes to attach.
+* For each of the three game configurations, 90 packed, 90 separate
+  and 90 sequential **synthetic** GPU pairs passed transfer, ImGui and
+  validation checks. Those 810 pairs are not part of the gameplay
+  totals. Only packed Native has a live game source here.
+
+* Continuous OpenXR host, portable Simulator 1.7.1, NVIDIA RTX 2080 Super:
+  at 1280x720 packed, the Robot Wars menu returned 680 fresh SM5 pairs
+  (1,304 projections) and 1,050 SM6 pairs (2,309 projections) with
+  render-ahead disabled. The Epic SM6 menu returned 730 (1,327
+  projections). All three runs exercised injected **simulator pose**
+  movement/return, the ImGui panel, the original HUD, SDK validation on
+  the consumer, no verification readbacks in the host and camera hook
+  retirement while the game stayed alive. No missing projections or
+  failed quad compositions on these runs. Prior stress runs had gaps;
+  a projection count includes repeated complete pairs and is not game FPS.
+  The simulator may perform its own readbacks.
+* A separate two-device GPU control replayed six captured Epic pairs
+  over all sixteen private pre/post buffer reuse combinations plus first
+  use, in both RGBA/BGRA and opaque/neutral modes. It checked unchanged
+  pixels, channel order and premultiplied recomposition over the original
+  input. This cannot prove true material opacity against other backgrounds.
 * The reviewed Development Robot Wars package also starts stereo without
   the game's `-emulatestereo` argument when using the isolated
   `-EngineStereo` fixture. Unreal still owns the built-in stereo device.
