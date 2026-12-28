@@ -1,9 +1,11 @@
-# UEVR Vulkan: Win64 Phase 1
+# UEVR Vulkan: Win64 presentation and frame transfer diagnostics
 
 This is a diagnostic build, **not a Vulkan VR backend**. The explicit loader layer
-observes startup, queues and window-system presentation. It does not enable
-extensions, submit commands, read pixels, perform stereo conversion, change
-image usage or layouts, or call OpenXR/OpenVR. Do not inject UEVR for this test.
+observes startup, queues and window-system presentation. By default it
+does not record commands or read pixels. Only the explicit Phase 2 snapshot
+test below adds a one-shot readback. No mode enables device extensions,
+changes game image usage or layouts, submits its own work, or calls
+OpenXR/OpenVR in the game. Do not inject UEVR for these tests.
 
 ## Build and launch
 
@@ -91,6 +93,71 @@ get distinct files. Device IDs are file-local; generations are device-local.
   on GPU work or logging of repeated success. Short metadata locks are not
   held across driver calls.
 
+## Phase 2: direct copy and offline replay
+
+Use only a local Development package you control. Start with metadata only:
+
+```powershell
+$game = 'D:\Test\Windows\Engine\Binaries\Win64\UnrealGame.exe'
+$options = @{
+    Exe = $game
+    Unreal = $true
+    Vulkan = $true
+    TraceTransfers = $true
+    ArgumentList = @('..\..\..\Project\Project.uproject','-sm6','-forcevulkandrawmarkers')
+}
+.\Start-UEVRVulkanProbe.ps1 @options
+```
+
+`-TraceTransfers` includes image-name tracking. In `transfer_summary` compare
+`acquired`, `recorded`, `submitted`, `presented` and `linked`. A link needs
+one live swapchain, an acquired image, a full base-level copy or blit from
+a tracked single-sample color image, a directly submitted one-time command
+buffer, an acquire wait covering transfer, and a signal waited by successful
+presentation on that queue. The trace recognizes `vkCmdCopyImage`,
+`vkCmdBlitImage` and `vkQueueSubmit`, not secondary buffers, *2 APIs,
+shader draws, split submissions, or all possible writes. A match is evidence
+of this transfer, not proof that nothing writes afterward. A miss does not
+mean the game missed a frame. This option adds CPU instrumentation, not GPU
+work. Do not use this mode as a performance baseline.
+
+For **one local desktop image** use the following instead. This can include
+private HUD or account information. Do not upload the session directory.
+
+```powershell
+.\Start-UEVRVulkanProbe.ps1 @options -SnapshotAfter 300
+```
+
+The positive threshold counts linked presentations, not seconds. A future
+full copy must match the last linked transfer, which must itself be a direct
+copy of the same named `RenderingBackBuffer` allocation and generation.
+Blits are observation-only. Requires Vulkan 1.1+, an Unreal
+instance, an unprotected single-device path, a coherent host memory type,
+and a supported 32-bit format at most 4096 x 4096. No automatic fallback.
+The first eligible copy in the layer lifetime can append one read of the
+same transfer source into a dedicated private buffer and a host-read
+barrier. No window image is read. The buffer stays alive until device
+destruction, even on discarded recordings. Publication additionally
+requires successful matching submit/present and a **subsequent** successful
+application `vkDeviceWaitIdle`. The layer adds no wait. Exit normally.
+Without completion evidence no frame is exported.
+
+Select the `presentation-*.log` containing `event=frame`, using its device
+and generation (example values below). Keep its adjacent `.vkf` file.
+
+```powershell
+.\Test-UEVRVulkanSimulator.ps1 -Exe '..\..\vulkan\Release\uevr-vulkan-simulator.exe' -Simulator 'D:\Sim\openxr_simulator.json' -ProbeLog 'D:\Run\presentation-1234-00000000000000000001.log' -DeviceId 2 -Generation 1 -MatchGameApi -Validate -ReplayFrame
+```
+
+The separate simulator uploads this single flat image to **both** acquired
+eye images at the original dimensions and format. On the first projection
+it copies both back to separate buffer ranges, waits for the test fence and
+compares every byte before release. Replay requires 90 submitted projections
+and no simulator anomalies or failed paints. Requires transfer-source and destination
+usage on the simulator images. This tests transport, not live frame pacing,
+independent eye views, pre-UI scene ownership, HUD separation, color-space
+interpretation, or headset tracking. It is not a zero-copy implementation.
+
 ## Coverage and boundaries
 
 The loader protocol has no UE version whitelist. A Windows-source survey
@@ -173,7 +240,7 @@ From the built probe directory:
   `-SrgbControl` explicitly tests RGBA8 sRGB instead; no automatic substitution.
   `-Validate` requires the Khronos validation layer discoverable by the Vulkan
   loader. The launcher checks its activation in loader diagnostics.
-* Submits 90 synthetic stereo projections to two eye swapchains. The simulator
+* Without `-ReplayFrame`, submits 90 synthetic stereo projections to two eye swapchains. The simulator
   writes periodic status samples, not a synchronous final count. Require
   at least 60 confirmed projections from that process with zero missing
   submissions and clean application teardown. Colors come

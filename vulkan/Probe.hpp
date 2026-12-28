@@ -82,6 +82,8 @@ struct Chain {
     bool warned{};
     bool suboptimal{};
     uint32_t labeled{};
+    VkExtent2D transfer_extent{};
+    VkFormat transfer_format{};
 };
 
 struct Pending {

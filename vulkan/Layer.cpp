@@ -1,11 +1,14 @@
 #include "Probe.hpp"
 #include "ImageNames.hpp"
+#include "Transfer.hpp"
+#include "Readback.hpp"
 #include "Target.hpp"
 
 #include <vulkan/vk_layer.h>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <new>
 
@@ -23,6 +26,8 @@ struct Log {
     SRWLOCK lock = SRWLOCK_INIT;
     HANDLE file{INVALID_HANDLE_VALUE};
     unsigned users{};
+    std::unique_ptr<wchar_t[]> log_path;
+    std::atomic_bool claimed{};
 
     bool attach() noexcept {
         if (!is_target()) {
@@ -48,9 +53,27 @@ struct Log {
             if (file == INVALID_HANDLE_VALUE) {
                 return false;
             }
+            log_path = std::move(path);
         }
         ++users;
         return true;
+    }
+
+    void save(const Readback& capture, uint64_t id) noexcept {
+        const auto& p = capture.proof;
+        auto path = std::unique_ptr<wchar_t[]>{new (std::nothrow) wchar_t[32768]};
+        if (!path || !log_path || swprintf_s(path.get(), 32768, L"%ls.%llu.%llu.vkf",
+                                            log_path.get(), id, p.generation) < 0) return;
+        const auto output = CreateFileW(path.get(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE) return;
+        DWORD count{};
+        const auto bytes = capture.frame.bytes();
+        const bool ok = WriteFile(output, &capture.frame, sizeof(FrameHeader), &count, nullptr) &&
+            count == sizeof(FrameHeader) && WriteFile(output, capture.mapped, bytes, &count, nullptr) && count == bytes;
+        if (CloseHandle(output) && ok) {
+            write("event=frame device=%llu generation=%llu source=%llu extent=%ux%u format=%d bytes=%u completion=device_idle scene=composite_candidate\n",
+                  id, p.generation, p.source, p.extent.width, p.extent.height, int(p.format), bytes);
+        }
     }
 
     void detach() noexcept {
@@ -139,6 +162,8 @@ struct Instance : Dispatch<Instance> {
     bool legacy_identity{};
     bool observing{};
     bool track_images{};
+    bool transfers{};
+    uint32_t snapshot_after{};
 };
 
 struct Device : Dispatch<Device> {
@@ -150,6 +175,13 @@ struct Device : Dispatch<Device> {
     PFN_vkSetDebugUtilsObjectNameEXT debug_name{};
     PFN_vkDebugMarkerSetObjectNameEXT marker_name{};
     std::unique_ptr<ImageNames> names;
+    std::unique_ptr<Transfer> transfers;
+    PFN_vkBeginCommandBuffer begin_command{};
+    PFN_vkCmdCopyImage copy_image{};
+    PFN_vkCmdBlitImage blit_image{};
+    PFN_vkQueueSubmit submit{};
+    PFN_vkDeviceWaitIdle wait_idle{};
+    Readback readback{};
     PFN_vkGetDeviceQueue get_queue{};
     PFN_vkGetDeviceQueue2 get_queue2{};
     PFN_vkCreateSwapchainKHR create_chain{};
@@ -169,6 +201,12 @@ struct Device : Dispatch<Device> {
     bool observing{};
 
     void named(uint64_t handle, const char* label) noexcept {
+        if (transfers && names) {
+            Guard guard{observations};
+            if (auto* r = names->slot(handle, false)) {
+                r->rendering_back_buffer = label && std::strcmp(label, "RenderingBackBuffer") == 0;
+            }
+        }
         if (const auto* category = ImageNames::classify(label)) {
             Guard guard{observations};
             if (names && !probe.lost) {
@@ -205,9 +243,12 @@ struct Device : Dispatch<Device> {
         }
     }
 
-    void acquired(VkSwapchainKHR chain, VkResult result, const uint32_t* index) noexcept {
+    void acquired(VkSwapchainKHR chain, VkResult result, const uint32_t* index, VkSemaphore semaphore) noexcept {
         Guard guard{observations};
         auto e = probe.acquire(chain, result, index);
+        if (transfers && index && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
+            transfers->acquire(probe, chain, *index, semaphore);
+        }
         if (e != Event::none) {
             auto* entry = probe.find(chain);
             event(e, entry ? entry->images.generation() : 0, result);
@@ -271,8 +312,16 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo* info,
         state->id = next_id.fetch_add(1, std::memory_order_relaxed);
         wchar_t enabled[2]{};
         state->track_images = GetEnvironmentVariableW(L"UEVR_VULKAN_IMAGE_NAMES", enabled, 2) == 1 && enabled[0] == L'1';
-        const auto version = state->api ? state->api : VK_API_VERSION_1_0;
+        state->transfers = state->track_images && GetEnvironmentVariableW(L"UEVR_VULKAN_TRANSFERS", enabled, 2) == 1 && enabled[0] == L'1';
         const char* engine = info->pApplicationInfo ? info->pApplicationInfo->pEngineName : nullptr;
+        if (state->transfers && engine && std::strncmp(engine, "UnrealEngine", 12) == 0) {
+            wchar_t value[9]{};
+            const auto len = GetEnvironmentVariableW(L"UEVR_VULKAN_SNAPSHOT_AFTER", value, 9);
+            if (len && len < 9 && std::wcsspn(value, L"0123456789") == len) {
+                state->snapshot_after = wcstoul(value, nullptr, 10);
+            }
+        }
+        const auto version = state->api ? state->api : VK_API_VERSION_1_0;
         trace.write("event=instance id=%llu pid=%lu api=%u.%u.%u engine=%.96s source=unverified\n",
                     state->id, GetCurrentProcessId(), VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version),
                     VK_API_VERSION_PATCH(version), engine ? engine : "unknown");
@@ -392,6 +441,29 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
         // Never probe absent device extensions through the instance during vkCreateDevice:
         // the loader may not have finished constructing its device dispatch table.
         d->names.reset(new (std::nothrow) ImageNames{});
+        if (parent->transfers) {
+            RESOLVE(begin_command, vkBeginCommandBuffer);
+            RESOLVE(copy_image, vkCmdCopyImage);
+            RESOLVE(blit_image, vkCmdBlitImage);
+            RESOLVE(submit, vkQueueSubmit);
+            if (d->names) d->transfers.reset(new (std::nothrow) Transfer{});
+            if (parent->snapshot_after) {
+                RESOLVE(wait_idle, vkDeviceWaitIdle);
+                auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                    parent->gipa(parent->instance, "vkGetPhysicalDeviceProperties"));
+                VkPhysicalDeviceProperties limits{};
+                if (props) props(physical, &limits);
+                if (d->transfers && d->wait_idle && limits.apiVersion >= VK_API_VERSION_1_1 &&
+                    Readback::allowed(parent->api, *info)) {
+                    d->transfers->after = parent->snapshot_after;
+                    d->readback.device = *out;
+                    d->readback.physical = physical;
+                    d->readback.gdpa = gdpa;
+                    d->readback.properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                        parent->gipa(parent->instance, "vkGetPhysicalDeviceMemoryProperties"));
+                }
+            }
+        }
     }
     RESOLVE(get_queue, vkGetDeviceQueue);
     RESOLVE(get_queue2, vkGetDeviceQueue2);
@@ -427,9 +499,18 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCal
     if (!d) {
         return;
     }
+    if (d->readback.ready(d->probe.lost)) {
+        trace.save(d->readback, d->probe.id);
+    }
+    d->readback.release();
     d->remove();
     d->destroy(device, alloc);
     if (d->observing) {
+        if (const auto* t = d->transfers.get()) {
+            const auto& s = t->stats;
+            trace.write("event=transfer_summary device=%llu acquired=%llu recorded=%llu submitted=%llu presented=%llu linked=%llu\n",
+                d->probe.id, s.acquired, s.recorded, s.submitted, s.presented, s.linked);
+        }
         if (d->names) {
             trace.write("event=image_summary device=%llu candidates=%u skipped=%llu limit=%u\n",
                         d->probe.id, d->names->reported, d->names->skipped, ImageNames::limit);
@@ -547,6 +628,10 @@ VKAPI_ATTR VkResult VKAPI_CALL create_chain(VkDevice device, const VkSwapchainCr
             d->event(d->probe.status(nullptr, result), old, result);
             trace.write("event=chain_untracked device=%llu old=%llu result=%d\n", d->probe.id, old, int(result));
         } else {
+            if (d->transfers && Transfer::eligible(*info)) {
+                entry->transfer_extent = info->imageExtent;
+                entry->transfer_format = info->imageFormat;
+            }
             trace.write("event=chain device=%llu generation=%llu old=%llu extent=%ux%u format=%d colorspace=%d "
                         "layers=%u mode=%d sharing=%d flags=0x%x usage=0x%x transfer_src=%u\n",
                         d->probe.id, entry->images.generation(), old, info->imageExtent.width, info->imageExtent.height,
@@ -603,7 +688,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice device, VkSwapchainKHR chain, ui
     }
     const auto result = d->acquire(device, chain, timeout, semaphore, fence, index);
     if (d->observing) {
-        d->acquired(chain, result, index);
+        d->acquired(chain, result, index, semaphore);
     }
     return result;
 }
@@ -615,7 +700,7 @@ VKAPI_ATTR VkResult VKAPI_CALL acquire2(VkDevice device, const VkAcquireNextImag
     }
     const auto result = d->acquire2(device, info, index);
     if (d->observing) {
-        d->acquired(info->swapchain, result, index);
+        d->acquired(info->swapchain, result, index, info->semaphore);
     }
     return result;
 }
@@ -629,12 +714,95 @@ VKAPI_ATTR VkResult VKAPI_CALL release_images(VkDevice device, const Info* info)
     if (d->observing) {
         Guard guard{d->observations};
         d->probe.release(info->swapchain, info->imageIndexCount, info->pImageIndices);
+        if (d->transfers) d->transfers->flight = {};
     }
     const auto result = (d->*Member)(device, info);
     if (result < 0 && d->observing) {
         Guard guard{d->observations};
         auto* entry = d->probe.find(info->swapchain);
         d->event(d->probe.status(entry, result), entry ? entry->images.generation() : 0, result);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL begin_command(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
+    auto* d = Device::get(cmd);
+    if (!d || !d->begin_command) return VK_ERROR_INITIALIZATION_FAILED;
+    if (d->transfers) {
+        Guard guard{d->observations};
+        d->transfers->begin(cmd, info->flags);
+    }
+    return d->begin_command(cmd, info);
+}
+
+template<class Region>
+void observe_copy(Device& d, VkCommandBuffer cmd, VkImage src, VkImageLayout sl,
+                  VkImage dst, VkImageLayout dl, uint32_t n, const Region* regions) noexcept {
+    if (!d.transfers) return;
+    Transfer::Flight capture{};
+    {
+        Guard guard{d.observations};
+        if (!d.transfers->copy(d.probe, *d.names, cmd, src, sl, dst, dl, n, regions) ||
+            !d.transfers->arm() || trace.claimed.exchange(true)) return;
+        capture = d.transfers->flight;
+    }
+    const bool recorded = d.readback.record(cmd, src, capture.proof);
+    {
+        Guard guard{d.observations};
+        if (recorded && d.transfers->flight.serial == capture.serial) {
+            d.transfers->flight.proof.snapshot = true;
+        }
+        trace.write("event=snapshot device=%llu generation=%llu source=%llu recorded=%u\n",
+                    d.probe.id, capture.proof.generation, capture.proof.source, unsigned(recorded));
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL copy_image(VkCommandBuffer cmd, VkImage src, VkImageLayout sl,
+        VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy* regions) {
+    auto* d = Device::get(cmd);
+    if (!d || !d->copy_image) return;
+    d->copy_image(cmd, src, sl, dst, dl, n, regions);
+    observe_copy(*d, cmd, src, sl, dst, dl, n, regions);
+}
+
+VKAPI_ATTR void VKAPI_CALL blit_image(VkCommandBuffer cmd, VkImage src, VkImageLayout sl,
+        VkImage dst, VkImageLayout dl, uint32_t n, const VkImageBlit* regions, VkFilter filter) {
+    auto* d = Device::get(cmd);
+    if (!d || !d->blit_image) return;
+    d->blit_image(cmd, src, sl, dst, dl, n, regions, filter);
+    observe_copy(*d, cmd, src, sl, dst, dl, n, regions);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto* d = Device::get(queue);
+    if (!d || !d->submit) return VK_ERROR_INITIALIZATION_FAILED;
+    Transfer::Flight observation{};
+    if (d->transfers) {
+        Guard guard{d->observations};
+        observation = d->transfers->submit(queue, count, submits);
+    }
+    const auto result = d->submit(queue, count, submits, fence);
+    if (observation.queue || result == VK_ERROR_DEVICE_LOST) {
+        Guard guard{d->observations};
+        if (d->transfers) d->transfers->submitted(observation, result);
+        d->event(d->probe.status(nullptr, result), 0, result);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wait_idle(VkDevice device) {
+    auto* d = Device::get(device);
+    if (!d || !d->wait_idle) return VK_ERROR_INITIALIZATION_FAILED;
+    bool pending{};
+    {
+        Guard guard{d->observations};
+        pending = d->readback.proof && !d->readback.idle;
+    }
+    const auto result = d->wait_idle(device);
+    if (pending || result == VK_ERROR_DEVICE_LOST) {
+        Guard guard{d->observations};
+        d->event(d->probe.status(nullptr, result), 0, result);
+        d->readback.complete(pending, result);
     }
     return result;
 }
@@ -649,6 +817,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     }
     // No writes to pResults, waits, command buffers or submitted images.
     Pending pending[DeviceProbe::max_chains];
+    Transfer::Proof proof{};
     const auto count = info->swapchainCount;
     {
         Guard guard{d->observations};
@@ -660,6 +829,13 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
                 d->probe.retire(item.handle);
             }
         }
+        if (auto* t = d->transfers.get()) {
+            if (count == 1 && info->waitSemaphoreCount == 1) {
+                proof = t->consume(pending[0], d->names->slot(t->flight.proof.handle, false), info->pWaitSemaphores[0]);
+            } else {
+                t->flight = {};
+            }
+        }
     }
     const auto result = d->present(queue, info);
     {
@@ -668,6 +844,14 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             const auto r = chain_result(result, info->pResults, i);
             const auto& item = pending[i];
             const auto e = d->probe.end(item, r);
+            if (proof && d->transfers->finish(d->probe, proof, r)) {
+                if (proof.snapshot) d->readback.proof = proof;
+                if (d->transfers->changed) {
+                    trace.write("event=transfer device=%llu generation=%llu source=%llu named=%u op=%s extent=%ux%u format=%d synced=acquire_submit_present scene=unverified\n",
+                        d->probe.id, proof.generation, proof.source, unsigned(proof.named), proof.blit ? "blit" : "copy",
+                        proof.extent.width, proof.extent.height, int(proof.format));
+                }
+            }
             if (e == Event::first_match) {
                 trace.write("event=present renderer=vulkan_wsi device=%llu generation=%llu image=%u "
                             "family=%u index=%u result=%d scene=unverified\n",
@@ -683,13 +867,22 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice device, const char* name);
 
-PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool track_images) noexcept {
+PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool track_images, bool transfers, bool snapshot) noexcept {
     if (!next) {
         return nullptr;
     }
 #define HOOK(api, fn) if (std::strcmp(name, #api) == 0) return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_##api>(fn))
     HOOK(vkGetDeviceProcAddr, gdpa);
     HOOK(vkDestroyDevice, destroy_device);
+    if (snapshot) {
+        HOOK(vkDeviceWaitIdle, wait_idle);
+    }
+    if (transfers) {
+        HOOK(vkBeginCommandBuffer, begin_command);
+        HOOK(vkCmdCopyImage, copy_image);
+        HOOK(vkCmdBlitImage, blit_image);
+        HOOK(vkQueueSubmit, submit);
+    }
     if (track_images) {
         HOOK(vkCreateImage, create_image);
         HOOK(vkDestroyImage, destroy_image);
@@ -716,7 +909,7 @@ PFN_vkVoidFunction intercept(const char* name, PFN_vkVoidFunction next, bool tra
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gdpa(VkDevice device, const char* name) {
     auto* d = Device::get(device);
-    return d && name ? intercept(name, d->gdpa(device, name), d->names != nullptr) : nullptr;
+    return d && name ? intercept(name, d->gdpa(device, name), d->names != nullptr, d->transfers != nullptr, d->wait_idle != nullptr) : nullptr;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gipa(VkInstance instance, const char* name) {
@@ -749,7 +942,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gipa(VkInstance instance, const char* n
     if (next && std::strcmp(name, "vkDestroyInstance") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_instance);
     }
-    return intercept(name, next, i->track_images);
+    return intercept(name, next, i->track_images, i->transfers, i->snapshot_after != 0);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_physical(VkInstance instance, const char* name) {

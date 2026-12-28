@@ -18,6 +18,8 @@ struct ImageNames {
         uint32_t layers{};
         VkSampleCountFlagBits samples{};
         const char* reported{};
+        bool plain{};
+        bool rendering_back_buffer{};
     };
 
     static constexpr uint32_t limit = 128;
@@ -71,6 +73,10 @@ struct ImageNames {
             return;
         }
         *r = Record{handle, ++serial, info.extent, info.format, info.usage, info.arrayLayers, info.samples};
+        r->plain = info.tiling == VK_IMAGE_TILING_OPTIMAL && info.mipLevels == 1 &&
+            info.sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+            !(info.flags & (VK_IMAGE_CREATE_PROTECTED_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                            VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT));
     }
 
     Record* name(uint64_t handle, const char* category) noexcept {

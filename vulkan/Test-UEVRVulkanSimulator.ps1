@@ -8,10 +8,14 @@ param(
     [uint64]$Generation,
     [switch]$SrgbControl,
     [switch]$MatchGameApi,
+    [switch]$ReplayFrame,
     [switch]$Validate
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ReplayFrame -and (!$MatchGameApi -or !$Validate -or $SrgbControl)) {
+    throw 'Replay requires -MatchGameApi -Validate with the original format.'
+}
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use x64 PowerShell 7 on Windows.' }
 $program = Get-Item -LiteralPath $Exe
 $manifest = Get-Item -LiteralPath $Simulator
@@ -64,6 +68,34 @@ if ($MatchGameApi) {
     Write-Host "Matching game instance $instance on device $id, generation $gen (Vulkan $api)."
 }
 
+$kind = 'synthetic stereo'
+if ($ReplayFrame) {
+    $kind = 'desktop replay'
+    $frames = @($lines -clike "event=frame device=$id generation=$gen *")
+    if ($frames.Count -ne 1 -or $frames[0] -cnotmatch " source=([1-9][0-9]*) extent=([0-9]+)x([0-9]+) format=$format bytes=([0-9]+) completion=device_idle scene=composite_candidate$") {
+        throw 'Expected one completed desktop frame for the selected presentation chain.'
+    }
+    $source = $Matches[1]
+    $width = [uint32]$Matches[2]
+    $height = [uint32]$Matches[3]
+    $bytes = [uint32]$Matches[4]
+    $extent = "$($width)x$height"
+    $snapshots = @($lines -ceq "event=snapshot device=$id generation=$gen source=$source recorded=1")
+    if (!$width -or !$height -or $width -gt 4096 -or $height -gt 4096 -or $bytes -ne (4*$width*$height) -or
+        $chains[0] -cnotlike "* extent=$extent *" -or $snapshots.Count -ne 1 -or
+        ($lines -clike "event=device_lost device=$id *")) {
+        throw 'Incomplete or inconsistent frame provenance.'
+    }
+    $file = Get-Item -LiteralPath "$ProbeLog.$id.$gen.vkf"
+    if ($file.PSIsContainer -or $file.Length -ne (16 + $bytes)) { throw 'Unexpected frame length.' }
+    $reader = [IO.BinaryReader]::new($file.OpenRead())
+    try {
+        if ($reader.ReadUInt32() -ne 0x31464b56 -or $reader.ReadUInt32() -ne $width -or
+            $reader.ReadUInt32() -ne $height -or $reader.ReadUInt32() -ne [uint32]$format) {
+            throw 'Frame header does not match the selected game image.'
+        }
+    } finally { $reader.Dispose() }
+}
 $dir = Join-Path $env:LOCALAPPDATA "UEVR\VulkanProbes\sim-$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $dir
 Write-Host "Simulator diagnostics: $dir"
@@ -76,6 +108,10 @@ $start.RedirectStandardError = $true
 $start.ArgumentList.Add($uuid)
 $start.ArgumentList.Add($format)
 if ($MatchGameApi) { $start.ArgumentList.Add($api) }
+if ($ReplayFrame) {
+    $start.ArgumentList.Add('replay')
+    $start.Environment['UEVR_VULKAN_REPLAY_FILE'] = $file.FullName
+}
 $start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
 $start.Environment['SIMXR_DATA_DIR'] = $dir
 if ($Validate) {
@@ -105,17 +141,26 @@ try {
     if (($stdout.Result + $stderr.Result) -match 'Validation (Error|Warning)|VUID-') { throw 'Vulkan validation reported a problem.' }
     $status = Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
     # flicker_status.json can lag the final frame. Check both independent counts.
-    if ($stdout.Result -notmatch '(?m)^submitted (\d+) synthetic stereo frames\r?$') {
+    if ($ReplayFrame -and (($stdout.Result -split '\r?\n') -cnotcontains "desktop replay extent=$extent format=$format bytes=$bytes" -or
+        $stdout.Result -cnotmatch 'Verified first projection: both acquired images match the desktop bytes')) {
+        throw 'Simulator did not verify the selected desktop image in both swapchains.'
+    }
+    if ($stdout.Result -notmatch "(?m)^submitted (\d+) $kind frames\r?$") {
         throw 'Missing completed projection count.'
     }
     $submitted = [int]$Matches[1]
     $confirmed = [int]$status.projectionSubmissions
+    if ($ReplayFrame -and ($submitted -ne 90 -or $status.anomalyCount -ne 0 -or $status.failedPaints -ne 0)) {
+        throw 'Desktop replay requires 90 submissions and no simulator anomalies or failed paints.'
+    }
     if ($status.pid -ne $process.Id -or $confirmed -lt 60 -or $confirmed -gt $submitted -or
         $status.totalSubmissions -ne $confirmed -or $status.missingProjectionSubmissions -ne 0 -or
         $status.projectionPresenceTransitions -ne 0) {
         throw "Simulator did not confirm at least 60 uninterrupted projections (sampled $confirmed of $submitted)."
     }
-    Write-Host "Verified synthetic Vulkan stereo, format $format. Runtime sampled $confirmed of $submitted projections. No game pixels were read."
+    Write-Host "Verified Vulkan $kind, format $format. Runtime sampled $confirmed of $submitted projections."
+    if ($ReplayFrame) { Write-Host 'One flat desktop image in both eyes, not live gameplay or stereo.' }
+    else { Write-Host 'No game pixels were read.' }
 } finally {
     $process.Dispose()
 }

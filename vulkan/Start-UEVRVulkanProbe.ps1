@@ -6,12 +6,20 @@ param(
     [switch]$Unreal,
     [switch]$Vulkan,
     [switch]$ImageNames,
+    [switch]$TraceTransfers,
+    [ValidateRange(0,1000000)][int]$SnapshotAfter = 0,
     [switch]$VerifySmoke
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use x64 PowerShell 7 on Windows.' }
 $program = Get-Item -LiteralPath $Exe
+if ($SnapshotAfter -and (!$Unreal -or !$Vulkan -or !$TraceTransfers -or $VerifySmoke)) {
+    throw 'Single-frame readback is only for explicit -Unreal -Vulkan -TraceTransfers Development tests.'
+}
+if ($SnapshotAfter -and $program.Name -match '(^|-)Shipping\.exe$') {
+    throw 'Use a Development package for pixel capture, or omit -SnapshotAfter for metadata only.'
+}
 if ($program.PSIsContainer -or $program.Extension -ne '.exe') { throw 'Specify the actual Win64 executable.' }
 if ($VerifySmoke -and ($program.Name -ne 'uevr-vulkan-smoke.exe' -or $Unreal -or $Vulkan)) {
     throw 'Use -VerifySmoke only with the bundled hardware exercise.'
@@ -47,7 +55,9 @@ $layer = 'VK_LAYER_UEVR_presentation_probe'
 $envMap['VK_INSTANCE_LAYERS'] = (@($envMap['VK_INSTANCE_LAYERS'] -split ';') + $layer |
     Where-Object { $_ } | Select-Object -Unique) -join ';'
 $envMap['UEVR_VULKAN_PROBE'] = '1'
-$envMap['UEVR_VULKAN_IMAGE_NAMES'] = if ($ImageNames -or $VerifySmoke) { '1' } else { '0' }
+$envMap['UEVR_VULKAN_IMAGE_NAMES'] = if ($ImageNames -or $VerifySmoke -or $TraceTransfers) { '1' } else { '0' }
+$envMap['UEVR_VULKAN_TRANSFERS'] = if ($TraceTransfers) { '1' } else { '0' }
+$envMap['UEVR_VULKAN_SNAPSHOT_AFTER'] = "$SnapshotAfter"
 $envMap['UEVR_VULKAN_TARGET'] = $program.FullName
 $envMap['UEVR_VULKAN_LOG_DIR'] = $session
 
@@ -66,7 +76,7 @@ try {
             Write-Host "Lifetime: $($part.Name)"
             $lines = @(Get-Content -LiteralPath $part.FullName)
             foreach ($line in $lines) {
-                if ($line -match '^event=(instance|device|chain|present|chain_end|device_lost|instance_failed|device_failed|unmatched|chain_untracked|retired) ') {
+                if ($line -match '^event=(instance|device|chain|present|chain_end|device_lost|instance_failed|device_failed|unmatched|chain_untracked|retired|transfer|transfer_summary|snapshot|frame) ') {
                     Write-Host $line
                 }
             }
@@ -134,6 +144,9 @@ try {
         }
     }
     if ($process.ExitCode -ne 0) { throw "Application exit code: $($process.ExitCode)" }
+    if ($SnapshotAfter -and !($events -match '^event=frame ')) {
+        Write-Warning 'No verified frame saved. Check named direct copy, transfer count, successful present and a subsequent application device-idle call.'
+    }
 } finally {
     $process.Dispose()
 }
