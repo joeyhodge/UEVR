@@ -35,8 +35,11 @@ T resolve(XrInstance xr, const char* name) {
 
 struct Replay {
     FrameHeader header{};
+    bool split{};
     VkBuffer buffer{};
     VkDeviceMemory memory{};
+
+    uint32_t eye_width() const noexcept { return split ? header.width / 2 : header.width; }
 
     void load(VkDevice device, VkPhysicalDevice gpu, VkFormat format) {
         auto path = std::make_unique<wchar_t[]>(32768);
@@ -51,6 +54,7 @@ struct Replay {
         LARGE_INTEGER length{};
         REQUIRE(bytes && header.format == uint32_t(format) && GetFileSizeEx(file, &length) &&
                 length.QuadPart == LONGLONG(sizeof(header) + bytes));
+        REQUIRE(!split || (header.width % 2 == 0));
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         // One upload and a disjoint first-frame verification range per eye.
         bi.size = 3ull * bytes;
@@ -91,10 +95,16 @@ struct Replay {
         void* data{};
         OK(vkMapMemory(device, memory, 0, 3ull * bytes, 0, &data));
         const auto* pixels = static_cast<const unsigned char*>(data);
-        REQUIRE(std::memcmp(pixels, pixels + bytes, bytes) == 0);
-        REQUIRE(std::memcmp(pixels, pixels + 2 * bytes, bytes) == 0);
+        if (split) {
+            REQUIRE(uevr::vkprobe::matches_emulated_eyes(header, {pixels, bytes},
+                    {pixels + bytes, bytes / 2}, {pixels + 2 * bytes, bytes / 2}));
+        } else {
+            REQUIRE(std::memcmp(pixels, pixels + bytes, bytes) == 0);
+            REQUIRE(std::memcmp(pixels, pixels + 2 * bytes, bytes) == 0);
+        }
         vkUnmapMemory(device, memory);
-        std::puts("Verified first projection: both acquired images match the desktop bytes");
+        std::puts(split ? "Verified first projection: distinct left and right images match their original desktop halves"
+                        : "Verified first projection: both acquired images match the desktop bytes");
     }
 
     void release(VkDevice device) {
@@ -116,7 +126,7 @@ struct Eye {
         info.height = (std::min)(view.recommendedImageRectHeight, 512u);
         if (replay.buffer) {
             info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
-            info.width = replay.header.width;
+            info.width = replay.eye_width();
             info.height = replay.header.height;
             REQUIRE(info.width <= view.maxImageRectWidth && info.height <= view.maxImageRectHeight);
         }
@@ -160,7 +170,11 @@ struct Eye {
         if (replay.buffer) {
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageExtent = {replay.header.width, replay.header.height, 1};
+            copy.imageExtent = {replay.eye_width(), replay.header.height, 1};
+            if (replay.split) {
+                copy.bufferRowLength = replay.header.width;
+                copy.bufferOffset = eye * replay.eye_width() * 4ull;
+            }
             vkCmdCopyBufferToImage(cmd, replay.buffer, barrier.image, barrier.newLayout, 1, &copy);
             if (first) {
                 barrier.oldLayout = barrier.newLayout;
@@ -170,6 +184,7 @@ struct Eye {
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &barrier);
                 copy.bufferOffset = (eye + 1) * replay.header.bytes();
+                copy.bufferRowLength = 0;
                 vkCmdCopyImageToBuffer(cmd, barrier.image, barrier.newLayout, replay.buffer, 1, &copy);
                 VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                 host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -331,7 +346,8 @@ void run(XrInstance xr, XrSystemId system, XrSession session, VkDevice device, V
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const auto* manifest = std::getenv("XR_RUNTIME_JSON");
-    REQUIRE(manifest && (argc == 3 || argc == 4 || (argc == 5 && std::strcmp(argv[4], "replay") == 0)));
+    const bool split = argc == 5 && std::strcmp(argv[4], "split-emulated") == 0;
+    REQUIRE(manifest && (argc == 3 || argc == 4 || split || (argc == 5 && std::strcmp(argv[4], "replay") == 0)));
     const char* api = argc >= 4 ? argv[3] : "1.2";
     REQUIRE(std::strlen(api) == 3 && api[0] == '1' && api[1] == '.' && api[2] >= '1' && api[2] <= '4');
     const uint32_t minor = uint32_t(api[2] - '0');
@@ -473,6 +489,7 @@ int main(int argc, char** argv) {
     XrSession session{};
     OK(xrCreateSession(xr, &sci, &session));
     Replay replay{};
+    replay.split = split;
     if (argc == 5) replay.load(device, gpu, format);
     run(xr, system, session, device, queue, family, format, replay);
     replay.release(device);

@@ -181,6 +181,20 @@ usage on the simulator images. This tests transport, not live frame pacing,
 independent eye views, pre-UI scene ownership, HUD separation, color-space
 interpretation, or headset tracking. It is not a zero-copy implementation.
 
+**Optional side-by-side routing control:** use only for a visually inspected
+two-view emulation frame from your own Development build. Add
+`'-emulatestereo'` to the Slate test's argument list, run it with
+`-SnapshotAfter 300`, then add `-SplitEmulatedEyes` to the replay command.
+Keep the matching `unreal.log`. The script checks the command line, even
+width and an attachment observation for that source. These are not proof
+of stereo. The simulator uploads each half with the original row stride and
+checks both tightly packed eye readbacks independently. Identical halves
+are inconclusive and rejected. A single desktop HUD will still be split;
+this is a routing test, not an HMD rendering mode. No automatic detection.
+If independent byte verification passes but the simulator flags asymmetric
+brightness, inspect its local preview for one-sided desktop widgets. The
+test still fails; don't turn off the anomaly check to make it pass.
+
 ## Coverage and boundaries
 
 The loader protocol has no UE version whitelist. A Windows-source survey

@@ -9,10 +9,12 @@ param(
     [switch]$SrgbControl,
     [switch]$MatchGameApi,
     [switch]$ReplayFrame,
+    [switch]$SplitEmulatedEyes,
     [switch]$Validate
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SplitEmulatedEyes -and !$ReplayFrame) { throw 'Split emulation requires -ReplayFrame.' }
 if ($ReplayFrame -and (!$MatchGameApi -or !$Validate -or $SrgbControl)) {
     throw 'Replay requires -MatchGameApi -Validate with the original format.'
 }
@@ -81,6 +83,15 @@ if ($ReplayFrame) {
     $bytes = [uint32]$Matches[4]
     $extent = "$($width)x$height"
     $snapshots = @($lines -ceq "event=snapshot device=$id generation=$gen source=$source recorded=1")
+    if ($SplitEmulatedEyes) {
+        $ueLog = Join-Path (Get-Item -LiteralPath $ProbeLog).DirectoryName 'unreal.log'
+        $cmd = @(Select-String -LiteralPath $ueLog -Pattern 'LogInit: Command Line:')
+        $seen = @($lines -cmatch "^event=slate_attachment device=$id generation=$gen source=$source view_id=[1-9][0-9]* order=tonemap_slate_copy scene=composite_candidate$")
+        if (($width % 2) -or $cmd.Count -ne 1 -or $cmd[0].Line -notmatch '(?:^|\s)-emulatestereo(?:\s|$)' -or
+            $cmd[0].Line -match 'StereoEmulationViews' -or $seen.Count -ne 1) {
+            throw 'Split replay requires a matching labeled composite, even width and an explicit -emulatestereo launch.'
+        }
+    }
     if (!$width -or !$height -or $width -gt 4096 -or $height -gt 4096 -or $bytes -ne (4*$width*$height) -or
         $chains[0] -cnotlike "* extent=$extent *" -or $snapshots.Count -ne 1 -or
         ($lines -clike "event=device_lost device=$id *")) {
@@ -109,7 +120,8 @@ $start.ArgumentList.Add($uuid)
 $start.ArgumentList.Add($format)
 if ($MatchGameApi) { $start.ArgumentList.Add($api) }
 if ($ReplayFrame) {
-    $start.ArgumentList.Add('replay')
+    if ($SplitEmulatedEyes) { $start.ArgumentList.Add('split-emulated') }
+    else { $start.ArgumentList.Add('replay') }
     $start.Environment['UEVR_VULKAN_REPLAY_FILE'] = $file.FullName
 }
 $start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
@@ -141,9 +153,16 @@ try {
     if (($stdout.Result + $stderr.Result) -match 'Validation (Error|Warning)|VUID-') { throw 'Vulkan validation reported a problem.' }
     $status = Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
     # flicker_status.json can lag the final frame. Check both independent counts.
-    if ($ReplayFrame -and (($stdout.Result -split '\r?\n') -cnotcontains "desktop replay extent=$extent format=$format bytes=$bytes" -or
-        $stdout.Result -cnotmatch 'Verified first projection: both acquired images match the desktop bytes')) {
-        throw 'Simulator did not verify the selected desktop image in both swapchains.'
+    if ($ReplayFrame) {
+        $expected = if ($SplitEmulatedEyes) {
+            'Verified first projection: distinct left and right images match their original desktop halves'
+        } else {
+            'Verified first projection: both acquired images match the desktop bytes'
+        }
+        $output = $stdout.Result -split '\r?\n'
+        if ($output -cnotcontains "desktop replay extent=$extent format=$format bytes=$bytes" -or $output -cnotcontains $expected) {
+            throw 'Simulator did not verify the selected desktop image in both swapchains.'
+        }
     }
     if ($stdout.Result -notmatch "(?m)^submitted (\d+) $kind frames\r?$") {
         throw 'Missing completed projection count.'
@@ -151,7 +170,8 @@ try {
     $submitted = [int]$Matches[1]
     $confirmed = [int]$status.projectionSubmissions
     if ($ReplayFrame -and ($submitted -ne 90 -or $status.anomalyCount -ne 0 -or $status.failedPaints -ne 0)) {
-        throw 'Desktop replay requires 90 submissions and no simulator anomalies or failed paints.'
+        throw ("Desktop replay failed after byte verification: submitted=$submitted anomalies=$($status.anomalyCount) " +
+               "failedPaints=$($status.failedPaints) reason=$($status.lastReason). Inspect the local simulator diagnostics.")
     }
     if ($status.pid -ne $process.Id -or $confirmed -lt 60 -or $confirmed -gt $submitted -or
         $status.totalSubmissions -ne $confirmed -or $status.missingProjectionSubmissions -ne 0 -or
@@ -159,7 +179,8 @@ try {
         throw "Simulator did not confirm at least 60 uninterrupted projections (sampled $confirmed of $submitted)."
     }
     Write-Host "Verified Vulkan $kind, format $format. Runtime sampled $confirmed of $submitted projections."
-    if ($ReplayFrame) { Write-Host 'One flat desktop image in both eyes, not live gameplay or stereo.' }
+    if ($SplitEmulatedEyes) { Write-Host 'Offline desktop halves only. No live stereo, head tracking or UI separation.' }
+    elseif ($ReplayFrame) { Write-Host 'One flat desktop image in both eyes, not live gameplay or stereo.' }
     else { Write-Host 'No game pixels were read.' }
 } finally {
     $process.Dispose()

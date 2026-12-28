@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <vulkan/vulkan.h>
 
 namespace uevr::vkprobe {
-// A private, local snapshot of a single packed desktop image, never a stereo pair.
+// A private snapshot of the desktop composite. The header makes no stereo claim.
 struct FrameHeader {
     uint32_t magic{0x31464b56}; // VKF1
     uint32_t width{}, height{}, format{};
@@ -19,4 +21,19 @@ struct FrameHeader {
     }
 };
 static_assert(sizeof(FrameHeader) == 16);
+
+// The caller must independently identify a side-by-side emulation capture.
+// Validate the tightly packed GPU readbacks against the original desktop rows.
+inline bool matches_emulated_eyes(const FrameHeader& h, std::span<const unsigned char> original,
+        std::span<const unsigned char> left, std::span<const unsigned char> right) noexcept {
+    if (!h.bytes() || (h.width & 1) || original.size() != h.bytes() ||
+        left.size() != h.bytes() / 2 || right.size() != h.bytes() / 2) return false;
+    const auto row = h.width * 2u;
+    for (uint32_t y = 0; y < h.height; ++y) {
+        const auto* src = original.data() + y * row * 2;
+        if (std::memcmp(left.data() + y * row, src, row) ||
+            std::memcmp(right.data() + y * row, src + row, row)) return false;
+    }
+    return std::memcmp(left.data(), right.data(), left.size()) != 0;
+}
 } // namespace uevr::vkprobe

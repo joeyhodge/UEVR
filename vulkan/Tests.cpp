@@ -134,6 +134,19 @@ static int slate_tests() {
 }
 
 static int transfer_tests() {
+    const FrameHeader packed{0x31464b56, 2, 2, VK_FORMAT_B8G8R8A8_UNORM};
+    const unsigned char desktop[] = {1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16};
+    const unsigned char left[] = {1,2,3,4, 9,10,11,12};
+    const unsigned char right[] = {5,6,7,8, 13,14,15,16};
+    const unsigned char flat[] = {1,2,3,4, 1,2,3,4, 9,10,11,12, 9,10,11,12};
+    CHECK(matches_emulated_eyes(packed, desktop, left, right));
+    CHECK(!matches_emulated_eyes(packed, desktop, right, left));
+    CHECK(!matches_emulated_eyes(packed, flat, left, left));
+    CHECK(!matches_emulated_eyes(packed, desktop, left, {}));
+    auto odd = packed;
+    odd.width = 1;
+    odd.height = 4;
+    CHECK(!matches_emulated_eyes(odd, desktop, left, right));
     FrameHeader header{};
     CHECK(!header.bytes());
     header.width = 1280;
