@@ -1456,7 +1456,318 @@ static int retirement_tests() {
     return 0;
 }
 
+static int factory_frame_tests() {
+    constexpr FrameHeader standard{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+    constexpr FrameHeader maximized{0x31464b56,1920,1017,VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+    const auto rgb=[](unsigned r,unsigned g,unsigned b){return 0xc0000000u|r|(g<<10)|(b<<20);};
+    const auto base=rgb(800,400,200), shade=rgb(400,200,100);
+    CHECK(!SlatePreview::neutral(base,base));
+    CHECK(!SlatePreview::neutral(base&0x3fffffffu,shade));
+    CHECK(!SlatePreview::neutral(base,rgb(400,440,100)));
+    CHECK(!SlatePreview::neutral(base,rgb(400,240,100)));
+    CHECK(!SlatePreview::neutral(base,rgb(0,0,0)));
+    const auto clear=base&0x3fffffffu, half=shade&0x3fffffffu;
+    CHECK(SlatePreview::neutral(clear,half|0x40000000u)==0x7f000000u);
+    CHECK(SlatePreview::neutral(clear,half|0x80000000u)==0x7f000000u);
+    CHECK(!SlatePreview::neutral(clear,half));
+    CHECK(!SlatePreview::neutral(clear,clear|0x40000000u));
+    CHECK(!SlatePreview::neutral(clear|0x40000000u,half|0x80000000u));
+    CHECK(!SlatePreview::neutral(base,half|0x80000000u));
+    for (unsigned i=1;i<255;++i) {
+        const auto shade8=[i](unsigned v){return (v*(255-i)+127)/255;};
+        const auto c=rgb(shade8(800),shade8(400),shade8(200));
+        const auto black=SlatePreview::neutral(base,c);
+        CHECK(black==i<<24 && SlatePreview::reproduces(base,c,black));
+        const auto white=SlatePreview::neutral(base^0x3fffffffu,c^0x3fffffffu);
+        CHECK(white==i*0x01010101u && SlatePreview::reproduces(base^0x3fffffffu,c^0x3fffffffu,white));
+        for (unsigned a=0;a<4;++a) {
+            const auto hud=(c&0x3fffffffu)|(a<<30);
+            const auto consistent=i+43>=85*a && 85*a+43>=i;
+            CHECK(SlatePreview::neutral(clear,hud)==(consistent ? black : 0));
+            CHECK(SlatePreview::neutral(clear^0x3fffffffu,hud^0x3fffffffu)==(consistent ? white : 0));
+        }
+    }
+#if defined(_M_X64)
+    // Random chroma, fringe values, ties, mixed opacity, and exact ramps.
+    uint32_t seed=29;
+    const auto random=[&]() { seed=seed*1664525u+1013904223u; return seed; };
+    for (unsigned i=0;i<32768;++i) {
+        uint32_t pre[4]{},post[4]{},result[4]{};
+        pre[0]=random(); post[0]=random();
+        pre[1]=random()|0xc0000000u; post[1]=random()|0xc0000000u;
+        pre[2]=random()|0xc0000000u;
+        const unsigned t=i%256;
+        const auto f=[&](unsigned shift){return (SlatePreview::channel(pre[2],shift)*t+127)/255;};
+        post[2]=rgb(f(0),f(10),f(20));
+        if (i&256) {
+            pre[2]&=0x3fffffffu;
+            const auto bucket=(i&512) ? ((255-t+42)/85) : ((i>>10)&3);
+            post[2]=(post[2]&0x3fffffffu)|(bucket<<30);
+        }
+        pre[3]=pre[2]^0x3fffffffu;
+        post[3]=post[2]^0x3fffffffu;
+        const auto simd=SlatePreview::neutral4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pre)),
+                                               _mm_loadu_si128(reinterpret_cast<const __m128i*>(post)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(result),simd);
+        for (unsigned j=0;j<4;++j) {
+            CHECK(result[j]==SlatePreview::neutral(pre[j],post[j]));
+            CHECK(!result[j] || SlatePreview::reproduces(pre[j],post[j],result[j]));
+        }
+    }
+#endif
+    {
+        VulkanComponent client;
+        CHECK(local_slot(client.channel));
+        auto& frame=*client.channel.frame;
+        frame.owner=frame.tracking=1;
+        frame.camera_pid=1;
+        frame.camera_test=1;
+        std::memset(frame.uuid,'1',VK_UUID_SIZE*2);
+        CHECK(!client.bind_factory(frame.uuid));
+        frame.camera_test=2;
+        CHECK(!client.bind_factory(frame.uuid));
+        frame.generation=2;
+        frame.header=maximized;
+        frame.header.width--;
+        CHECK(!client.bind_factory(frame.uuid));
+        frame.header=standard;
+        CHECK(!client.bind_factory("1"));
+        CHECK(client.bind_factory(frame.uuid));
+        CHECK(client.generation==2 && client.header.bytes()==standard.bytes());
+        frame.source=3;
+        frame.api=VK_API_VERSION_1_3;
+        frame.serial=17;
+        const auto bytes=frame.header.bytes();
+        auto data=std::make_unique<unsigned char[]>(bytes*4);
+        std::memcpy(frame.pixels,&base,4);
+        std::memcpy(frame.pixels+bytes,&shade,4);
+        TrackingSample sample{1,GetTickCount64(),1000};
+        for (unsigned i=0;i<2;++i)
+            sample.eyes[i]={i ? .032f : -.032f,0,0,0,0,0,1,-.8f,.8f,.8f,-.8f};
+        client.poses.remember(sample);
+        frame.rendered.sample=sample;
+        frame.rendered.frame=32;
+        frame.timestamp=sample.tick;
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready) && client.acquire(data.get(),100));
+        CHECK(client.source==3 && client.fitted==1 && client.matte_pixels==1);
+        CHECK(!std::memcmp(data.get(),&base,4) && data[3*bytes+3]==127 && data[3*bytes+7]==0);
+        // A disappeared cursor must clear all lanes, including an alpha-only change.
+        std::memset(data.get()+3*bytes,0xff,bytes);
+        std::memcpy(frame.pixels,&clear,4);
+        std::memcpy(frame.pixels+bytes,&base,4);
+        client.prepare<true,true>(data.get(),frame.pixels,bytes);
+        CHECK(!client.covered_pixels && client.matte_pixels==1 && client.fitted==1);
+        CHECK(std::all_of(data.get()+3*bytes,data.get()+4*bytes,[](auto p){return !p;}));
+        ++frame.serial;
+        ++frame.rendered.frame;
+        ++frame.source;
+        CHECK(frame.take(LiveFrame::available,LiveFrame::ready));
+        CHECK(!client.acquire(data.get(),100) && frame.stopped());
+    }
+    using Stage=PresentTimeline::Stage;
+    auto journal=std::make_unique<PresentTimeline>();
+    PresentTimeline::Match m{};
+    journal->record({Stage::start,3,9,25,0,true});
+    unsigned stamp=journal->record({Stage::enter,3,400,1,0,true});
+    journal->record({Stage::leave,3,400,1,0,true});
+    CHECK(!journal->bracket(stamp,400,1,m));
+    journal->record({Stage::end,3,9,25,0,true});
+    CHECK(journal->bracket(stamp,400,1,m) && m.frame==9 && m.request==25);
+    CHECK(!journal->bracket(stamp,401,1,m) && !journal->bracket(stamp,400,2,m));
+    journal->events[3].stamp.thread=4;
+    CHECK(!journal->bracket(stamp,400,1,m));
+    journal->events[3].stamp.thread=3;
+    journal->events[3].stamp.key=24;
+    CHECK(!journal->bracket(stamp,400,1,m));
+    CHECK(!journal->bracket(PresentTimeline::capacity,400,1,m));
+
+    const auto queue=reinterpret_cast<VkQueue>(uintptr_t{5});
+    const auto handle=[](unsigned i){return reinterpret_cast<VkCommandBuffer>(uintptr_t{i});};
+    ClassicTrace::Sequence s{};
+    ClassicTrace::Dynamic d{};
+    ClassicTrace::Pass p{};
+    p.cmd=handle(2);
+    p.fb.count=1;
+    p.fb.target={nullptr,14,VK_FORMAT_A2B10G10R10_UNORM_PACK32,{1280,720},false,8,'0',
+                 reinterpret_cast<VkImage>(uintptr_t{6})};
+    p.paired_scissors=2;
+    p.area.extent={1280,720};
+    for (unsigned i=0;i<4;++i) {
+        const unsigned mask=i==0 ? 1u : i==3 ? 4u : 2u;
+        ClassicTrace::Event e{14,mask,i==3 ? 0u : mask,1};
+        e.pipeline=reinterpret_cast<VkPipeline>(uintptr_t{i==1?2u:1u});
+        e.draw_count=1;
+        e.attachment=i ? 'L' : 'C';
+        e.shape=i==3 ? 'I' : 'T';
+        e.indices={reinterpret_cast<VkBuffer>(uintptr_t{i==3?2u:1u}),0,VK_INDEX_TYPE_UINT16};
+        e.lifetime=i==1 ? 9 : 8;
+        e.command=handle(i==3 ? 3u : i ? 2u : 1u);
+        e.vertices="pFps"[i];
+        e.area='F'; e.slice='0';
+        e.compositing=i==3 ? 'A' : 'W';
+        e.slate=i==3 ? 'S' : '.';
+        if (mask==2) {d.add(e); p.pipeline=e.pipeline;}
+        if (i==2) e.ticket=8;
+        s.append(queue,e);
+    }
+    using Layout=FactorySlate::Layout;
+    CHECK(FactorySlate::scene_end(d,p,Layout::menu));
+    CHECK(!FactorySlate::scene_end(d,p,Layout::hud));
+    p.fb.target.wsi=true;
+    CHECK(!FactorySlate::scene_end(d,p,Layout::menu));
+    p.fb.target.wsi=false;
+    d.events[1].attachment='?';
+    CHECK(!FactorySlate::scene_end(d,p,Layout::menu));
+    d.events[1].attachment='L';
+    d.events[1].vertices='F';
+    CHECK(!FactorySlate::scene_end(d,p,Layout::menu));
+    ClassicTrace::Event copy{14,0,0,0,true};
+    copy.command=handle(4);
+    copy.ticket=12;
+    CHECK(!FactorySlate::menu(s));
+    s.append(queue,copy);
+    CHECK(s.invalid && s.repeated==2 && FactorySlate::menu(s));
+    CHECK(s.scene_ticket==8 && s.final_ticket==12);
+    CHECK(FactorySlate::classify(s)==Layout::menu);
+    auto early=s;
+    early.scene_position=2;
+    CHECK(FactorySlate::classify(early)==Layout::unknown);
+    auto single=d;
+    single.used=1;
+    auto end=p;
+    end.pipeline=single.events[0].pipeline;
+    end.fb.target.lifetime=single.events[0].lifetime;
+    CHECK(FactorySlate::scene_end(single,end,Layout::hud));
+    CHECK(!FactorySlate::scene_end(single,end,Layout::menu));
+    CHECK(!FactorySlate::scene_end(single,end,Layout::unknown));
+    ClassicTrace::Sequence hud{};
+    auto eye=single.events[0];
+    eye.render_pass=reinterpret_cast<VkRenderPass>(uintptr_t{2});
+    auto left=eye;
+    left.command=handle(1);
+    left.attachment='C';
+    left.draws=left.triangles=1;
+    left.render_pass=reinterpret_cast<VkRenderPass>(uintptr_t{1});
+    hud.append(queue,left);
+    eye.ticket=8;
+    hud.append(queue,eye);
+    auto widgets=eye;
+    widgets.ticket=0;
+    widgets.command=handle(3);
+    widgets.draws=4;
+    widgets.triangles=0;
+    widgets.draw_count=widgets.indexed=29;
+    widgets.compositing='A';
+    widgets.shape='I';
+    widgets.vertices='?';
+    widgets.slate='S';
+    widgets.pipeline={};
+    widgets.indices={reinterpret_cast<VkBuffer>(uintptr_t{3}),0,VK_INDEX_TYPE_UINT16};
+    hud.append(queue,widgets);
+    CHECK(FactorySlate::classify(hud)==Layout::unknown);
+    hud.append(queue,copy);
+    CHECK(FactorySlate::classify(hud)==Layout::hud);
+    auto mixed=hud;
+    mixed.scene_position=3;
+    CHECK(FactorySlate::classify(mixed)==Layout::unknown);
+    mixed=hud;
+    mixed.slate[2]='M';
+    CHECK(FactorySlate::classify(mixed)==Layout::unknown);
+    mixed=hud;
+    mixed.views[1]='B';
+    CHECK(FactorySlate::classify(mixed)==Layout::unknown);
+    mixed=hud;
+    mixed.commands[1]='A';
+    CHECK(FactorySlate::classify(mixed)==Layout::unknown);
+    for (unsigned i=0;i<4;++i) {
+        auto other=s;
+        other.slices[i]='L';
+        CHECK(!FactorySlate::menu(other));
+        other=s;
+        other.loads[i]='?';
+        CHECK(!FactorySlate::menu(other));
+    }
+    auto wrong=s;
+    wrong.compositing[3]='X';
+    CHECK(!FactorySlate::menu(wrong));
+    wrong=s;
+    wrong.reject();
+    CHECK(!FactorySlate::menu(wrong));
+    ImageNames::Record image{6,14,{1280,720,1},VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,1,VK_SAMPLE_COUNT_1_BIT,nullptr,true};
+    CHECK(FactorySlate::source(&image,14,standard) && !FactorySlate::source(&image,15,standard));
+    CHECK(!FactorySlate::source(&image,14,maximized));
+    image.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    CHECK(!FactorySlate::source(&image,14,standard));
+    FactoryFrames f;
+    Pending item{};
+    item.queue.handle=queue;
+    item.generation=1;
+    item.handle=reinterpret_cast<VkSwapchainKHR>(uintptr_t{32});
+    DeviceProbe screen{};
+    screen.id=1;
+    const auto make_window=[&](FrameHeader h){
+        auto* c=screen.create(item.handle);
+        c->transfer_format=VkFormat(h.format);
+        c->color_space=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        c->transfer_extent={h.width,h.height};
+        c->observed=c->matched=3;
+        return c;
+    };
+    CHECK(!FactoryFrames::current(screen).handle);
+    auto* chain=make_window(standard);
+    f.window=FactoryFrames::current(screen);
+    CHECK(f.window.generation==1 && f.window.matches(chain));
+    screen.retire(item.handle);
+    CHECK(!f.window.matches(chain) && !FactoryFrames::current(screen).handle);
+    screen.destroy(item.handle);
+    chain=make_window(maximized);
+    auto second=FactoryFrames::current(screen);
+    CHECK(second.matches(chain) && second.generation==2 && second.frame.bytes()==1920*1017*4);
+    CHECK(!f.window.matches(chain));
+    --chain->transfer_extent.width;
+    CHECK(!second.matches(chain) && !FactoryFrames::current(screen).handle);
+    chain->transfer_extent={1920,1200};
+    CHECK(!FactoryFrames::current(screen).handle);
+    chain->transfer_extent={2560,1080};
+    CHECK(!FactoryFrames::current(screen).handle);
+    screen.destroy(item.handle);
+    chain=make_window(standard);
+    CHECK(!second.matches(chain) && !f.window.matches(chain));
+    CHECK(FactoryFrames::current(screen).generation==3);
+    chain->color_space=VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    CHECK(!FactoryFrames::current(screen).handle);
+    chain->color_space=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    chain->suboptimal=true;
+    CHECK(!FactoryFrames::current(screen).handle);
+    chain->suboptimal=false;
+    --chain->matched;
+    CHECK(!FactoryFrames::current(screen).handle);
+    ++chain->matched;
+    CHECK(screen.create(reinterpret_cast<VkSwapchainKHR>(uintptr_t{33})));
+    CHECK(!FactoryFrames::current(screen).handle);
+    auto pair=FactoryFrames::inspect(s,400);
+    CHECK(!f.presented(pair,item,stamp,true) && !f.warm);
+    f.armed=true;
+    const auto hud_pair=FactoryFrames::inspect(hud,398);
+    for (unsigned i=0;i<3;++i) CHECK(!f.presented(hud_pair,item,stamp,true));
+    CHECK(f.warm==3 && f.layout==Layout::hud);
+    for (unsigned i=0;i<3;++i) CHECK(!f.presented(pair,item,stamp,true));
+    CHECK(f.warm==3 && f.layout==Layout::menu);
+    auto& a=f.planes[0];auto& b=f.planes[4];
+    a.busy=true;b.busy=true;
+    a.token=8;b.token=12;
+    a.image=b.image=p.fb.target.image;
+    a.cmd=handle(2);b.cmd=handle(4);
+    b.proof={item.handle,1,14,6,item.image.index};
+    CHECK(f.presented(pair,item,stamp,true)==&f.jobs[0]);
+    b.proof.index++;
+    CHECK(!f.presented(pair,item,stamp,true) && f.failed.load());
+    return 0;
+}
+
 int main() {
+    CHECK(factory_frame_tests()==0);
     CHECK(present_marker_tests()==0);
     CHECK(eye_transfer_tests()==0);
     CHECK(shared_transfer_tests()==0);

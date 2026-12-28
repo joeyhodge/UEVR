@@ -8,7 +8,7 @@ Windows Unreal Vulkan RHI. Test only permitted offline builds.
 
 | Title | Engine evidence | Scope and next check |
 | --- | --- | --- |
-| Satisfactory (Epic) | Local UE 5.6.1 CL 588266 | SM6 menu: exact camera-to-presentation association verified via Slate markers. No authorization yet for Shipping scene or HUD submission. |
+| Satisfactory (Epic) | Local UE 5.6.1 CL 588266 | SM6: opt-in pre-Slate scene / UI preview and tracked emulation in the portable simulator only. See the conditions below. |
 | Satisfactory (Steam) | [Developer renderer flags](https://store.steampowered.com/news/posts/?appids=526870&enddate=1692795524&feed=steam_community_announcements); [historical UE 4.26](https://store.steampowered.com/news/posts/?enddate=1632242194&feed=steam_community_announcements) | Get the current Steam module inventory and matching binaries or symbols. Do not substitute Epic addresses. |
 | Robot Wars (local Development fixture) | UE 5.8.4 CL 58902052 | SM5/SM6 tracked stereo emulation with the Vulkan-enabled UEVR backend, GPU transport and separate UI preview. Simulator only; render-ahead can exceed the 150 ms pose limit. |
 | TRYP FPV | [UE 5.0 migration from 4.27](https://store.steampowered.com/news/posts/?enddate=1667151846&feed=steam_community_announcements) | Windows Vulkan was an experimental launch option at migration. Good next offline candidate if still cooked. |
@@ -120,7 +120,8 @@ the presence of the Vulkan loader alone is insufficient.
   ? unknown or mixed, and - a copy. Strides and offsets were checked
   against the Epic 588266 SlateRHIRenderer and RenderCore binaries.
   These signatures are not proof of shader behavior or texture ownership.
-  No presentation, transfer or camera decision uses it.
+  Only the isolated Epic frame exercise uses this as part of a
+  multi-condition, whole-surface check. Not a generic eye selector.
   In slate, S means all observed draws have S/s layouts, M a mix and .
   no positive match (including unknown layouts). In compositing, A/P
   require straight/premultiplied source-over RGB **and** source-over alpha,
@@ -150,7 +151,7 @@ the presence of the Vulkan loader alone is insufficient.
     Filter-compatible unblended draws also occurred **between** widget
     batches. A copy around a single batch misses UI; the composited image
     alone does not preserve a separate background-independent UI layer.
-    Need a verified Unreal-side source and treatment of backdrop effects.
+    Accurate backdrop effects still need a separate Unreal-side UI source.
   * All matched samples retained ambiguous=1 and rejected_stage=0x2000.
     Do not use the acquire wait at BOTTOM_OF_PIPE to justify transfer
     access to the presentation image. See [Vulkan stages](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineStageFlagBits.html)
@@ -160,6 +161,42 @@ the presence of the Vulkan loader alone is insufficient.
   check. Zero is **not** permission to submit. Unknown state, indirect
   draws, secondary buffers and other unobserved commands preclude inferring
   a complete rendering history from a sequence, even if ambiguous=0.
+* Separately opted-in Epic 588266 frame test: three agreeing complete
+  presentations, one app image identity, one pinned swapchain generation,
+  fixed SDR format and extent, plain 2D transfer source, single-sample stored color
+  attachment with a known final layout. Read the **whole** packed image
+  before Slate, restore the layout, then read the app's own transfer
+  source at its final copy. Require distinct recording tickets, same
+  queue, the exact acquired destination, successful presentation, a
+  completed fence, a contiguous same-thread Slate bracket, and the exact
+  fresh tracked pair. Unknown layouts or devices are not candidates.
+  No access to the acquired destination, no selection of one R draw, no
+  modification of engine waits. The 1280x720 menu control matched 65
+  surface pairs. The scene had two distinct views without the menu.
+  A2 was fully opaque in both planes at all RGB changes in the three
+  saved controls. A two-bit alpha read cannot extract this menu.
+* In a separate saved-world control, the main gameplay HUD used LRFC,
+  not the menu's LRR prefix. The two full-screen passes shared the
+  pipeline, followed by a single indexed Slate pass and the final copy.
+  62 pairs matched; 3 were discarded. All 921600 pre-Slate pixels in
+  the center sample had clear A2. The menu-only opacity condition
+  correctly failed the gameplay check despite 90 tracked projections.
+  Use a separate, strict HUD pattern and validate the neutral-color
+  fit against the final A2 bucket when the input starts clear.
+  On retest 90 game poses matched 90 projections, with 7/7 sampled
+  readbacks showing distinct eyes and a matching overlay. The simulator
+  independently sampled 75 fresh quads with no missing compositions.
+  These are bounded tests, not measurements of headset frame rates.
+* Maximizing the same menu replaced the 1280x720 chain with 1920x1017.
+  The packed layout persisted, but the image identity and generation
+  both changed. Restoring to 1280x720 produced a third identity. Select
+  only a single stable chain at activation. Never revive an older chain
+  by matching dimensions or reusing a raw handle.
+  A second run armed on generation 2: two 960x1017 eyes and one
+  1920x1017 quad, 90/90 tracked projections, 7/7 distinct eye/UI
+  samples, and 90 ImGui alpha/clear/input checks. The host path retired
+  57 extra captures without publishing them. This does not demonstrate
+  throughput parity with a GPU-only path or live resize mid-test.
 * Before widening any gate, repeat with and without tracing, both shader
   models when cooked, level changes, resolution and RHI changes, retirement,
   UI opacity and a moving-headset control. Never substitute the previous

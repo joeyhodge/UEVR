@@ -1,0 +1,275 @@
+#pragma once
+#include "FactorySlate.hpp"
+#include "FactoryMarkers.hpp"
+#include "Readback.hpp"
+
+namespace uevr::vkprobe {
+// Separate, explicitly armed test. The application owns the image, layouts
+// and submit order. Each read is recorded in the original primary command
+// while we know the exact layout, never against an acquired WSI image.
+struct FactoryFrames {
+    using Layout=FactorySlate::Layout;
+    static constexpr uint32_t slots=4;
+    FrameHeader header{};
+    uint32_t bytes{};
+    struct Window {
+        VkSwapchainKHR handle{};
+        uint64_t generation{};
+        FrameHeader frame{};
+        bool matches(const Chain* c) const noexcept {
+            return handle && generation && c && c->handle==handle && c->images.generation()==generation &&
+                !c->images.retired() && !c->suboptimal && !c->warned &&
+                c->transfer_extent.width==frame.width && c->transfer_extent.height==frame.height &&
+                c->transfer_format==frame.format && c->color_space==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        }
+    } window{};
+    // The camera worker joins before the device's observation storage is released.
+    SRWLOCK* observations{};
+    const DeviceProbe* device{};
+    struct Plane {
+        std::atomic_bool busy{};
+        VkCommandBuffer cmd{};
+        uint64_t token{}, tick{};
+        VkImage image{};
+        Transfer::Proof proof{};
+    } planes[slots*2];
+    struct Job {
+        VkFence fence{};
+        std::atomic_bool pending{};
+        uint64_t present{}, generation{}, source{};
+        unsigned stamp{}, post{};
+    } jobs[slots];
+    struct Submit {
+        uint64_t present{}, source{}, before{}, after{};
+        Layout layout{};
+    };
+    struct Copy {
+        VkCommandBuffer cmd{};
+        VkImage image{};
+        uint32_t plane{};
+    };
+    Readback gpu{};
+    PFN_vkQueueSubmit submit{};
+    PFN_vkGetFenceStatus status{};
+    PFN_vkResetFences reset{};
+    PFN_vkDestroyFence destroy{};
+    char uuid[VK_UUID_SIZE*2+1]{};
+    std::atomic_bool armed{}, failed{};
+    std::atomic_uint recorded{}, composites{}, fenced{}, unsuitable{}, exhausted{}, expired{}, published{};
+    uint64_t bound{}, serial{}, delivered{}, last_frame{};
+    VkQueue queue{};
+    unsigned warm{};
+    Layout layout{};
+
+    static Window current(const DeviceProbe& probe) noexcept {
+        Window w{};
+        if (!probe.serial || probe.lost) return {};
+        for (const auto& c:probe.chains) {
+            if (!c.handle) continue;
+            if (w.handle || c.matched<3 || c.matched!=c.observed || c.images.retired() ||
+                c.suboptimal || c.warned || c.images.generation()!=probe.serial ||
+                c.color_space!=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return {};
+            w={c.handle,probe.serial,{0x31464b56,c.transfer_extent.width,c.transfer_extent.height,
+                                      uint32_t(c.transfer_format)}};
+            if (!LiveFrame::factory_extent(w.frame)) return {};
+        }
+        return w;
+    }
+    Window snapshot() const noexcept {
+        AcquireSRWLockShared(observations);
+        const auto result=current(*device);
+        ReleaseSRWLockShared(observations);
+        return result;
+    }
+    bool prepare(LiveFrame& frame) noexcept {
+        if (!device || !observations) return false;
+        window=snapshot();
+        if (!window.handle || !init(window.frame)) return false;
+        // No observation lock across driver calls. Reject a resize while allocating.
+        const auto check=snapshot();
+        if (window.handle!=check.handle || window.generation!=check.generation ||
+            header.width!=check.frame.width || header.height!=check.frame.height) return false;
+        // NativeTracking publishes tracking=1 only after this immutable handshake.
+        frame.header=header;
+        frame.generation=window.generation;
+        return true;
+    }
+    bool init(FrameHeader size) noexcept {
+        if (!gpu.device || !gpu.gdpa || !gpu.properties || !submit || !uuid[0] || gpu.buffer ||
+            !LiveFrame::factory_extent(size)) return false;
+        header=size;
+        bytes=header.bytes();
+        const auto proc=[&](const char* name){return gpu.gdpa(gpu.device,name);};
+        const auto create=reinterpret_cast<PFN_vkCreateFence>(proc("vkCreateFence"));
+        status=reinterpret_cast<PFN_vkGetFenceStatus>(proc("vkGetFenceStatus"));
+        reset=reinterpret_cast<PFN_vkResetFences>(proc("vkResetFences"));
+        destroy=reinterpret_cast<PFN_vkDestroyFence>(proc("vkDestroyFence"));
+        if (!create || !status || !reset || !destroy || !gpu.allocate(bytes*slots*2,true)) return false;
+        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        for (auto& j:jobs)
+            if (create(gpu.device,&info,nullptr,&j.fence)!=VK_SUCCESS) return false;
+        return true;
+    }
+    // Called only at vkDestroyDevice, after joining the control worker.
+    // A dropped command or unpaired copy cannot release its allocation early.
+    ~FactoryFrames() {
+        for (auto& j:jobs) if (j.fence) destroy(gpu.device,j.fence,nullptr);
+        gpu.release();
+    }
+
+    // Caller holds the per-device observation lock. Ticket identity travels
+    // with the recorded event, not an assumption about worker recording order.
+    Copy plan(ClassicTrace& trace, ImageNames& names, Transfer& transfer, DeviceProbe& probe,
+              VkCommandBuffer cmd, const ClassicTrace::Pass* pass) noexcept {
+        if (!armed.load() || failed.load() || warm<3 || probe.lost || probe.serial!=window.generation ||
+            transfer.slot(cmd)!=cmd || !fresh_pose(NativeTracking::get().last_pair_tick.load(),GetTickCount64()))
+            return {};
+        auto* d=trace.dynamic.find(cmd);
+        if (!d || !d->used || d->overflow) return {};
+        auto& e=d->events[d->used-1];
+        if (e.source!=bound || e.ticket || e.copy!=(!pass) || !window.matches(probe.find(window.handle))) return {};
+        const auto& proof=transfer.flight.proof;
+        VkImage image{};
+        if (pass) {
+            if (!FactorySlate::scene_end(*d,*pass,layout)) return {};
+            image=pass->fb.target.image;
+        } else {
+            if (!proof || proof.blit || proof.source!=bound || transfer.flight.command!=cmd ||
+                proof.chain!=window.handle || proof.generation!=window.generation || proof.format!=header.format ||
+                proof.extent.width!=header.width || proof.extent.height!=header.height) return {};
+            image=reinterpret_cast<VkImage>(proof.handle);
+        }
+        if (!image || !FactorySlate::source(names.slot(uint64_t(image),false),bound,header)) return {};
+        for (auto wsi:trace.images) if (wsi==image) return {};
+        for (unsigned i=pass ? 0 : slots;i<(pass ? slots : slots*2);++i) {
+            auto& p=planes[i];
+            if (p.busy.exchange(true)) continue;
+            e.ticket=p.token=(++serial)*slots*2+i;
+            p.cmd=cmd;
+            p.image=image;
+            p.tick=GetTickCount64();
+            if (pass) ++recorded;
+            else { p.proof=proof; ++composites; }
+            return {cmd,image,i};
+        }
+        ++exhausted;
+        return {};
+    }
+    void record(Copy c) noexcept {
+        if (!c.cmd) return;
+        // Before: the single stored attachment has just left its render
+        // pass. After: Unreal is already reading the same image for its
+        // own transfer. Do not transition the WSI destination or modify waits.
+        const bool before=c.plane<slots;
+        VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        image.srcQueueFamilyIndex=image.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        image.image=c.image;
+        image.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        image.oldLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        image.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        image.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+        image.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+        if (before) gpu.barrier(c.cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0,0,nullptr,0,nullptr,1,&image);
+        VkBufferImageCopy region{};
+        region.bufferOffset=VkDeviceSize(c.plane)*bytes;
+        region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        region.imageExtent={header.width,header.height,1};
+        gpu.copy(c.cmd,c.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,gpu.buffer,1,&region);
+        VkBufferMemoryBarrier buffer{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        buffer.buffer=gpu.buffer;
+        buffer.offset=region.bufferOffset;
+        buffer.size=bytes;
+        buffer.srcQueueFamilyIndex=buffer.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        buffer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        buffer.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        std::swap(image.oldLayout,image.newLayout);
+        std::swap(image.srcAccessMask,image.dstAccessMask);
+        gpu.barrier(c.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,
+                    0,0,nullptr,1,&buffer,before ? 1 : 0,before ? &image : nullptr);
+    }
+    static Submit inspect(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
+        return {present,s.source,s.scene_ticket,s.final_ticket,FactorySlate::classify(s)};
+    }
+    // Only successful, single-chain application presentations on the
+    // original graphics queue. A change in identity ends this session.
+    // Protected by the same observation lock as plan(). Do not call the
+    // downstream driver while holding it.
+    Job* presented(Submit s,const Pending& item,unsigned stamp,bool valid) noexcept {
+        if (!armed.load() || failed.load()) return nullptr;
+        if (!valid || !window.handle || item.handle!=window.handle || item.generation!=window.generation ||
+            !item.queue.handle || item.queue.flags ||
+            (bound && (queue!=item.queue.handle || bound!=s.source))) {
+            failed.store(true);
+            return nullptr;
+        }
+        if (s.layout==Layout::unknown) { ++unsuitable; warm=0; return nullptr; }
+        if (s.layout!=layout) { warm=0; layout=s.layout; }
+        queue=item.queue.handle;
+        bound=s.source;
+        if (warm<3) { ++warm; return nullptr; }
+        if (!s.before || !s.after) return nullptr;
+        const auto pre=unsigned(s.before%(2*slots)), post=unsigned(s.after%(2*slots));
+        auto& a=planes[pre];
+        auto& b=planes[post];
+        if (pre>=slots || post<slots || stamp>=PresentTimeline::capacity-2 ||
+            !a.busy.load() || !b.busy.load() || a.token!=s.before || b.token!=s.after ||
+            a.image!=b.image || a.cmd==b.cmd || b.proof.chain!=item.handle ||
+            b.proof.index!=item.image.index || b.proof.generation!=item.generation ||
+            b.proof.source!=s.source || jobs[pre].pending.load()) { failed.store(true); return nullptr; }
+        auto& j=jobs[pre];
+        j.present=s.present;
+        j.generation=item.generation;
+        j.source=s.source;
+        j.post=post;
+        j.stamp=stamp;
+        return &j;
+    }
+    void signal(VkQueue q,Job& j) noexcept {
+        // Fence prior work on this queue without touching the game's fence.
+        if (submit(q,0,nullptr,j.fence)!=VK_SUCCESS) { failed.store(true); return; }
+        ++fenced;
+        j.pending.store(true);
+    }
+    // Sole reader/retirer: the PID-bound camera control worker. No waiting
+    // on the game or sharing mapped VkDeviceMemory with another process.
+    void poll(LiveFrame& frame) noexcept {
+        if (failed.load()) { frame.close(); return; }
+        for (unsigned i=0;i<slots;++i) {
+            auto& j=jobs[i];
+            if (!j.pending.load()) continue;
+            const auto result=status(gpu.device,j.fence);
+            if (result==VK_NOT_READY) continue;
+            if (result!=VK_SUCCESS) { failed.store(true); return; }
+            const auto now=GetTickCount64();
+            const auto tick=planes[i].tick;
+            auto& journal=FactoryMarkers::timeline;
+            if (!journal.events[j.stamp+2].ready.load() && fresh_pose(tick,now)) continue;
+            PresentTimeline::Match m{};
+            TrackedPair pair{};
+            if (j.present>delivered && fresh_pose(tick,now) &&
+                journal.bracket(j.stamp,j.present,j.generation,m) && m.frame>last_frame &&
+                NativeTracking::get().resolve(m.frame,pair) && pair.sample.sequence==m.request &&
+                fresh_pose(pair.sample.tick,now) && frame.take(LiveFrame::available,LiveFrame::writing)) {
+                frame.api=VK_API_VERSION_1_3;
+                std::memcpy(frame.uuid,uuid,sizeof(uuid));
+                frame.source=j.source;
+                frame.serial=delivered=j.present;
+                frame.rendered=pair;
+                last_frame=m.frame;
+                frame.timestamp=tick;
+                const auto* data=static_cast<const unsigned char*>(gpu.mapped);
+                std::memcpy(frame.pixels,data+bytes*i,bytes);
+                std::memcpy(frame.pixels+bytes,data+bytes*j.post,bytes);
+                ++published;
+                InterlockedExchange(&frame.state,LiveFrame::ready);
+            } else ++expired;
+            if (reset(gpu.device,1,&j.fence)!=VK_SUCCESS) { failed.store(true); return; }
+            const auto post=j.post;
+            j.pending.store(false);
+            planes[post].busy.store(false);
+            planes[i].busy.store(false);
+        }
+    }
+};
+} // namespace uevr::vkprobe

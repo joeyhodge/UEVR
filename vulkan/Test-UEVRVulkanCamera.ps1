@@ -7,11 +7,17 @@ param(
     [ValidatePattern('^[0-9a-f]{32}$')][string]$AdapterUUID,
     [string]$ObserverSession,
     [switch]$RequirePresentMarkers,
-    [switch]$RequireSlateSamples
+    [switch]$RequireSlateSamples,
+    [switch]$SlateFrames,
+    [switch]$LiveSlate,
+    [switch]$ImGuiOverlay
 )
 $ErrorActionPreference='Stop'
 if ($RequirePresentMarkers -and !$ObserverSession) {throw 'RequirePresentMarkers needs a combined observer session.'}
 if ($RequireSlateSamples -and !$RequirePresentMarkers) {throw 'Slate samples need -RequirePresentMarkers.'}
+if ($SlateFrames -and !$RequirePresentMarkers) {throw 'Frame capture needs a combined present marker run.'}
+if ($LiveSlate -and (!$SlateFrames -or $RequireSlateSamples)) {throw 'Use LiveSlate only with SlateFrames and without metadata-only Slate samples.'}
+if ($ImGuiOverlay -and !$LiveSlate) {throw 'ImGui needs LiveSlate.'}
 $game=@(Get-Process FactoryGameEGS-Win64-Shipping -ErrorAction SilentlyContinue)
 if ($game.Count -ne 1) {throw 'Launch just one Satisfactory Epic instance in Vulkan and wait for its menu.'}
 $idGame=$game[0].Id
@@ -39,6 +45,23 @@ if ($ObserverSession) {
     $events=Get-Content -LiteralPath $log
     $correlate=($events -match '^event=present_marker_test armed=1 image_access=0$').Count -eq 1
     if ($RequirePresentMarkers -and !$correlate) {throw 'The combined observer is not armed for present markers.'}
+    if ([bool]$SlateFrames -ne [bool]($events -cmatch '^event=factory_planes available=1 armed=0$')) {
+        throw 'Slate frame access must be selected at both launch and camera start.'
+    }
+    if ($SlateFrames) {
+        $window=@($events -cmatch '^event=chain ')
+        if (!$window.Count -or $window[-1] -cnotmatch '^event=chain device=(\d+) generation=([1-9]\d*) old=\d+ extent=(\d+)x(\d+) format=64 colorspace=0 layers=1 ') {
+            throw 'Waiting for an unambiguous SDR window. No camera was started.'
+        }
+        $device,$generation,$width,$height=$Matches[1],$Matches[2],[int]$Matches[3],[int]$Matches[4]
+        $identity="device=$device generation=$generation "
+        if (($width % 2) -or $width -lt 640 -or $width -gt 2048 -or $height -lt 360 -or $height -gt 1152 -or
+            ($events -cmatch "^event=chain_end $identity") -or
+            !($events -cmatch "^event=present renderer=vulkan_wsi $identity")) {
+            throw 'Need a stable single window with an even width, 640x360 through 2048x1152. No camera was started.'
+        }
+        $surface="Factory surface generation=$generation extent=${width}x$height"
+    }
     if ($RequireSlateSamples -and !($events -cmatch '^event=classic_sequence .* slices=\S+ areas=\S+ compositing=\S+ slate=')) {
         throw 'Wait for the new Slate diagnostic fields. No camera was started.'
     }
@@ -72,11 +95,15 @@ $start.WindowStyle='Hidden'
 $start.WorkingDirectory=$dir
 $start.RedirectStandardOutput=$true
 $start.RedirectStandardError=$true
-foreach($arg in $AdapterUUID,'64','1.3','camera'){$start.ArgumentList.Add($arg)}
+$mode=if($LiveSlate){'factory-live'}else{'camera'}
+foreach($arg in $AdapterUUID,'64','1.3',$mode){$start.ArgumentList.Add($arg)}
 $start.Environment['SIMXR_DATA_DIR']=$dir
 $start.Environment['XR_RUNTIME_JSON']=$sim
 $start.Environment['UEVR_VULKAN_LIVE']=$nonce
 $start.Environment['UEVR_VULKAN_CAMERA_PID']="$idGame"
+foreach($key in 'UEVR_VULKAN_FACTORY_PLANES','UEVR_VULKAN_FACTORY_IMGUI') { $null=$start.Environment.Remove($key) }
+if($SlateFrames){$start.Environment['UEVR_VULKAN_FACTORY_PLANES']='1'}
+if($ImGuiOverlay){$start.Environment['UEVR_VULKAN_FACTORY_IMGUI']='1'}
 if (!(Test-Path -LiteralPath "$env:VULKAN_SDK\Bin\VkLayer_khronos_validation.json")) {throw 'Set VULKAN_SDK to the SDK with the validation layer.'}
 $start.Environment['VK_LAYER_PATH']="$env:VULKAN_SDK\Bin"
 $start.Environment['VK_INSTANCE_LAYERS']='VK_LAYER_KHRONOS_validation'
@@ -134,7 +161,21 @@ try{
     }
     $samples | Set-Content -LiteralPath "$dir\camera-observations.log"
     $matchesFound=@($samples -match ' matched_pose=1 ').Count
-    Write-Host "Camera observations: $($samples.Count); render-thread pose matches: $matchesFound. No game image submitted."
+    Write-Host "Camera observations: $($samples.Count); direct render-thread matches: $matchesFound. Mode: $mode."
+    if ($SlateFrames) {
+        $capture=@($events -cmatch '^event=factory_capture ')
+        if ((Get-Content -LiteralPath "$dir\stdout.log") -cnotcontains $surface -or
+            @($events -cmatch '^event=chain ')[-1] -cne $window[-1] -or
+            ($events -cmatch "^event=chain_end $identity") -or
+            (($events -cmatch '^event=present_pose ') -cnotmatch " generation=$generation ")) {
+            throw "Window changed during capture, or no matching surface handshake: $dir"
+        }
+        Write-Host $surface
+        Write-Host $capture
+        if ($capture.Count -ne 1 -or $capture[0] -cnotmatch ' published=[1-9]\d* .*failed=0 wsi_reads=0$') {
+            throw "No complete app-owned scene pair. Inspect $dir"
+        }
+    }
     if ($correlate) {
         $summary=@($events -match '^event=present_markers ')
         $joined=@($events -match '^event=present_pose ')
@@ -166,8 +207,34 @@ try{
         if (!$motion) {throw "No independently acknowledged moving pose in the presentation sample: $dir"}
     }
   }
+  $output=Get-Content -LiteralPath "$dir\stdout.log"
+  if ($LiveSlate) {
+      if ($count -ne 90 -or !($output -cmatch '^submitted 90 live tracked frames$') -or
+          !($output -cmatch '^tracking moved=[1-9]\d* returned=[1-9]\d*$') -or
+          !($output -cmatch '^live verified=7 distinct=7 with_ui=7 last_serial=\d+$') -or
+          !($output -cmatch '^Factory simulator matte=[1-9]\d* opaque=\d+ restored=1$') -or
+          ($ImGuiOverlay -and !($output -cmatch '^ImGui verified alpha/clear/input=90$'))) {
+          throw "Incomplete live eye, overlay, motion or retirement check: $dir"
+      }
+      # A successful xrEndFrame alone is not evidence of composition.
+      $s=Get-Content -Raw -LiteralPath "$dir\flicker_status.json" | ConvertFrom-Json
+      $ui=Get-Content -Raw -LiteralPath "$dir\ui_flicker_status.json" | ConvertFrom-Json
+      if ($s.pid -ne $test.Id -or $s.projectionSubmissions -lt 60 -or $s.projectionSubmissions -gt 90 -or
+          $s.totalSubmissions -ne $s.projectionSubmissions -or $s.lastLayerCount -ne 2 -or
+          $s.missingProjectionSubmissions -ne 0 -or $s.projectionPresenceTransitions -ne 0 -or
+          $s.anomalyCount -ne 0 -or $s.failedPaints -ne 0 -or
+          $ui.pid -ne $test.Id -or $ui.quadSubmittedFrames -lt 60 -or $ui.quadSubmittedFrames -gt 90 -or
+          $ui.freshCompositions -ne $ui.quadSubmittedFrames -or $ui.missingAfterProjection -ne 0 -or
+          $ui.lastQuadLayers -ne 1 -or $ui.compositionFailures -ne 0 -or $ui.anomalyCount -ne 0) {
+          throw "Missing runtime projection or fresh quad evidence: $dir"
+      }
+      "Simulator recorded projections=$($s.projectionSubmissions) fresh quads=$($ui.freshCompositions)"
+      $output -cmatch '^(submitted|tracking|live verified|Factory simulator|ImGui verified) '
+  } elseif (!($output -cmatch '^camera only .*projections=0 restored=1$') -or
+            ($SlateFrames -and !($output -cmatch '^App surfaces matched=[1-9]\d* saved_mask=7$'))) {
+      throw "Incomplete camera control: $dir"
+  }
   if(!(Select-String -Quiet -LiteralPath "$dir\stdout.log" -Pattern "^UEVRBackend camera owner=$idGame$") -or
-     !(Select-String -Quiet -LiteralPath "$dir\stdout.log" -Pattern '^camera only .*projections=0 restored=1$') -or
      $err.Result -notmatch 'Inserted device layer "VK_LAYER_KHRONOS_validation"' -or
      (Select-String -Quiet -LiteralPath "$dir\stdout.log" -Pattern 'VUID-|Validation (Error|Warning)') -or
      $test.ExitCode -or $err.Result -match 'VUID-|Validation (Error|Warning)|failed at' -or $stage -ne 2){throw "Incomplete camera exercise: $dir"}

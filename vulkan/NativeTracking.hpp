@@ -91,7 +91,7 @@ struct NativeTracking {
                 ++t.projections;
                 t.mask |= 2u << (2 * eye);
                 if (t.mask == 15) {
-                    if (t.channel->camera_test == 1)
+                    if (t.channel->camera_test == 1 || t.channel->camera_test == 2)
                         t.channel->camera_pair(t.current,true);
                     auto& slot = t.catalog[t.current.frame % 16];
                     if (!slot.busy.test_and_set()) {

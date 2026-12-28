@@ -55,6 +55,10 @@ struct LiveFrame {
         return h.bytes() && h.width <= 2048 && h.height <= 1152 && !(h.width & 1) &&
                h.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     }
+    static bool factory_extent(FrameHeader h) noexcept {
+        // Each packed eye must fit, including odd client heights after maximize.
+        return supports(h) && h.width>=640 && h.height>=360 && h.bytes()<=capacity;
+    }
     bool take(LONG from, LONG to) noexcept {
         return InterlockedCompareExchange(&state, to, from) == from;
     }

@@ -1,12 +1,14 @@
 #pragma once
 #include "NativeTracking.hpp"
 #include "PresentTimeline.hpp"
+#include "FactoryFrames.hpp"
 #include <atomic>
+#include <memory>
 #include <thread>
 
 namespace uevr::vkprobe {
-// Only the reserved backend may combine camera control with passive
-// presentation metadata. This mode has no VulkanHook or pixel mailbox.
+// Camera-only by default. Frame reads require a separate session and
+// matching consumer opt-in as well as the verified marker imports.
 bool factory_observer_requested() noexcept;
 
 struct FactoryCamera {
@@ -18,9 +20,11 @@ struct FactoryCamera {
     std::thread worker;
     unsigned reports{};
     bool correlate{};
+    std::unique_ptr<FactoryFrames> frames;
 
     bool prepare() noexcept;
     static void report(const PresentTimeline::Report&,bool installed,bool restored) noexcept;
+    static void results(const FactoryFrames&) noexcept;
     void cancel() noexcept {
         stopping.store(true);
         if (trigger) SetEvent(trigger);

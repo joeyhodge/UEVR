@@ -86,7 +86,7 @@ bool reserve_layer_module(HMODULE module) noexcept {
 bool factory_observer_requested() noexcept {
     // Epic's child processes can inherit the explicit layer. Non-targets
     // negotiate pass-through only; Log::attach and prepare both check the
-    // exact executable. Never allow the observer to request a readback.
+    // exact executable. Never use the generic snapshot or live paths.
     return layer_module && on(L"UEVR_VULKAN_BACKEND_LAYER") && on(L"UEVR_VULKAN_FACTORY_CAMERA") &&
            on(L"UEVR_VULKAN_CLASSIC") && on(L"UEVR_VULKAN_TRACE_SLATE") &&
            on(L"UEVR_VULKAN_TRANSFERS") && on(L"UEVR_VULKAN_IMAGE_NAMES") &&
@@ -126,7 +126,9 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     LiveChannel ipc;
     if (!open_test(module,ipc)) return;
     auto& f = *ipc.frame;
-    if (f.camera_test!=1 || f.camera_pid!=GetCurrentProcessId() || f.stopped() || f.tracking ||
+    auto* capture=observer ? observer->frames.get() : nullptr;
+    if (f.camera_test!=(capture ? 2 : 1) || f.camera_pid!=GetCurrentProcessId() || f.stopped() || f.tracking ||
+        (capture && (!observer->correlate || !on(L"UEVR_VULKAN_FACTORY_PLANES"))) ||
         f.gpu_ready || f.offer.size || f.serial || f.state!=LiveFrame::available ||
         InterlockedCompareExchange(&f.owner, LONG(GetCurrentProcessId()),0)) return;
     Module engine{L"FactoryGameEGS-Engine-Win64-Shipping.dll"};
@@ -140,6 +142,7 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     auto& adapter = NativeTracking::get();
     if (!layout.ready() || (observer && (observer->stopping.load() || core.handle!=observer->core)) ||
         (correlate && !FactoryMarkers::verified(slate.address(),commands.address(),engine.address(),core.address())) ||
+        (capture && !capture->prepare(f)) ||
         !adapter.start(f,engine.address(),layout)) {
         if (correlate) FactoryCamera::report({},false,false);
         InterlockedExchange(&f.tracking,-1);
@@ -155,14 +158,20 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
         return;
     }
     if (observer) observer->active.store(true);
+    if (capture) capture->armed.store(true);
     // The control process owns the timeout as well. Never let a crashed
     // simulator leave a camera override running indefinitely.
     const auto start = GetTickCount64();
-    while (!f.stopped() && (!observer || !observer->stopping.load()) && GetTickCount64()-start < 45000) Sleep(20);
+    while (!f.stopped() && (!observer || !observer->stopping.load()) && GetTickCount64()-start < 45000) {
+        if (capture) capture->poll(f);
+        Sleep(capture ? 1 : 20);
+    }
+    if (capture) capture->armed.store(false);
     if (observer) observer->active.store(false);
     const bool imports_restored=!correlate || markers.retire();
     const bool restored=adapter.retire() && imports_restored;
     if (correlate) FactoryCamera::report(FactoryMarkers::timeline.finish(),true,restored);
+    if (capture) FactoryCamera::results(*capture);
     InterlockedExchange(&f.tracking,restored ? 2 : -2);
     f.close();
 }

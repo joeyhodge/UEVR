@@ -13,6 +13,7 @@ struct ClassicTrace {
         bool wsi{};
         uint64_t lifetime{};
         char slice{'?'};
+        VkImage image{};
     };
     // Compare bindings within this one submit sequence only. Unreal can
     // suballocate different index streams from the same VkBuffer.
@@ -44,8 +45,8 @@ struct ClassicTrace {
         char compositing{'?'};
         bool any_slate{}, other_vertices{};
     };
-    // Submission order is not recording order. This is passive telemetry:
-    // never feed it to Transfer::Proof or authorize a GPU read from it.
+    // Submission order is not recording order. These observations alone
+    // do not establish a Transfer::Proof or authorize a GPU read.
     struct Event {
         uint64_t source{};
         unsigned draws{}, triangles{}, indexed{};
@@ -62,6 +63,7 @@ struct ClassicTrace {
         uint64_t owner_frame{};
         char vertices{'?'};
         char slice{'?'}, area{'?'}, compositing{'?'}, slate{'?'};
+        uint64_t ticket{};
     };
     struct Dynamic {
         VkViewport viewport{};
@@ -93,6 +95,12 @@ struct ClassicTrace {
         unsigned used{};
         VkPipelineStageFlags rejected_stages{};
         bool copied{}, invalid{};
+        // A repeated half is always invalid for generic pairing. Track
+        // other losses separately for the opt-in whole-surface experiment.
+        bool incomplete{};
+        uint64_t scene_ticket{}, final_ticket{};
+        unsigned scene_position{};
+        void reject() noexcept { invalid=incomplete=true; }
         uint64_t owner_frame{};
         unsigned tagged{};
         bool mixed_frames{};
@@ -111,7 +119,13 @@ struct ClassicTrace {
             return '?';
         }
         void note(char kind,const Event& e) noexcept {
-            if (used>=sizeof(order)-1) { invalid=true; return; }
+            if (used>=sizeof(order)-1) { reject(); return; }
+            if (e.ticket) {
+                auto& slot=e.copy ? final_ticket : scene_ticket;
+                if (slot) reject();
+                if (!e.copy) scene_position=used+1;
+                slot=e.ticket;
+            }
             pipelines[used]=key(pipeline_keys,e.pipeline);
             passes[used]=key(pass_keys,e.render_pass);
             counts[used]=e.draw_count>=10 ? '+' : char('0'+e.draw_count);
@@ -131,7 +145,7 @@ struct ClassicTrace {
         }
         void append(VkQueue q, const Event& e) noexcept {
             if (!q || !e.source || (queue && q!=queue) || (source && source!=e.source) || copied) {
-                invalid=true;
+                reject();
                 return;
             }
             queue=q;
@@ -285,6 +299,7 @@ struct ClassicTrace {
                 !(r->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
             t.source=r->id;
             t.slice=slice(*r,info);
+            t.image=info.image;
         }
         if (view_serial==UINT64_MAX) { ++stats.lost; return; }
         t.lifetime=++view_serial;
@@ -541,17 +556,17 @@ struct ClassicTrace {
         else ++stats.lost;
     }
     void submitting(VkQueue q, uint32_t n, const VkSubmitInfo* info) noexcept {
-        if (n>64 || (n && !info)) { sequence.invalid=true; return; }
+        if (n>64 || (n && !info)) { sequence.reject(); return; }
         for (uint32_t i=0; i<n; ++i) {
             const auto& s=info[i];
             if (s.commandBufferCount>1024 || (s.commandBufferCount && !s.pCommandBuffers)) {
-                sequence.invalid=true;
+                sequence.reject();
                 return;
             }
             for (uint32_t j=0; j<s.commandBufferCount; ++j) {
                 const auto* d=dynamic.find(s.pCommandBuffers[j]);
-                if (!d) { sequence.invalid=true; continue; }
-                if (d->overflow) sequence.invalid=true;
+                if (!d) { sequence.reject(); continue; }
+                if (d->overflow) sequence.reject();
                 for (unsigned k=0; k<d->used; ++k) sequence.append(q,d->events[k]);
             }
         }
@@ -559,7 +574,7 @@ struct ClassicTrace {
     Sequence presenting(VkQueue q) noexcept {
         auto result=sequence;
         sequence={};
-        result.invalid |= !q || result.queue!=q;
+        if (!q || result.queue!=q) result.reject();
         ++presents;
         return result;
     }

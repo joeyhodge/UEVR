@@ -84,6 +84,7 @@ struct Chain {
     uint32_t labeled{};
     VkExtent2D transfer_extent{};
     VkFormat transfer_format{};
+    VkColorSpaceKHR color_space{VK_COLOR_SPACE_MAX_ENUM_KHR};
 };
 
 struct Pending {

@@ -35,11 +35,31 @@ struct PresentTimeline {
     } events[capacity];
     std::atomic_uint count{};
 
-    void record(Stamp e) noexcept {
+    unsigned record(Stamp e) noexcept {
         const auto i=count.fetch_add(1,std::memory_order_relaxed);
-        if (i>=capacity) return;
+        if (i>=capacity) return capacity;
         events[i].stamp=e;
         events[i].ready.store(true,std::memory_order_release);
+        return i;
+    }
+
+    // Resolve only a completed, contiguous bracket. Never use the latest
+    // observed frame as a stand-in for a missing RHI/Slate marker.
+    bool bracket(unsigned i,uint64_t present,uint64_t generation,Match& out) const noexcept {
+        if (!i || i>=capacity-2 || !present || !generation) return false;
+        for (unsigned j=i-1;j<=i+2;++j)
+            if (!events[j].ready.load(std::memory_order_acquire)) return false;
+        const auto& a=events[i-1].stamp;
+        const auto& b=events[i].stamp;
+        const auto& c=events[i+1].stamp;
+        const auto& d=events[i+2].stamp;
+        if (a.stage!=Stage::start || b.stage!=Stage::enter || c.stage!=Stage::leave || d.stage!=Stage::end ||
+            !a.valid || !b.valid || !c.valid || !d.valid || !a.thread || a.thread!=b.thread ||
+            b.thread!=c.thread || c.thread!=d.thread || !a.id || a.id!=d.id || !a.key || a.key!=d.key ||
+            b.id!=present || c.id!=present || b.key!=generation || c.key!=generation ||
+            (b.recorded && b.recorded!=a.id)) return false;
+        out={a.id,a.key,present,generation,false};
+        return true;
     }
 
     // Called on the control thread after disabling observation. An unfinished

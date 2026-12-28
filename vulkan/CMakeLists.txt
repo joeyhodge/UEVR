@@ -55,7 +55,8 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
         add_executable(uevr-vulkan-smoke EXCLUDE_FROM_ALL Smoke.cpp)
         target_compile_features(uevr-vulkan-smoke PRIVATE cxx_std_20)
         target_compile_definitions(uevr-vulkan-smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-        target_include_directories(uevr-vulkan-smoke PRIVATE "${UEVR_VULKAN_INCLUDE_DIR}")
+        target_include_directories(uevr-vulkan-smoke PRIVATE "${UEVR_VULKAN_INCLUDE_DIR}"
+            "${UEVR_VK_MATH}" ../dependencies/submodules/UESDK/src)
         target_link_libraries(uevr-vulkan-smoke PRIVATE "${UEVR_VULKAN_LOADER}")
         add_dependencies(uevr-vulkan-smoke uevr-vulkan-layer)
         add_executable(uevr-vulkan-simulator EXCLUDE_FROM_ALL Simulator.cpp LiveFrame.hpp VulkanComponent.hpp

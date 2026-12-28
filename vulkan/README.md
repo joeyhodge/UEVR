@@ -97,7 +97,64 @@ and the matching camera session's stdout.log. No game or SDK required:
 Exit the game, fully quit this Epic instance, and reopen Epic normally
 afterward. This build has a known shutdown fault in RHIFinalizeContext
 even without the observer. Remove the stereo test flags before ordinary
-play. Neither camera check submits projections or changes the XR runtime.
+play. Neither metadata check submits projections or changes the XR runtime.
+
+### Satisfactory: pre-Slate scene and live simulator
+
+Epic CL 588266, Vulkan SM6, same launch options as
+above. **Do not use a second backend or injector.** Start a fresh Epic
+session for each run and leave the scene stationary during the exercise.
+Start at 1280x720. To test a maximized client, maximize **before**
+starting the camera test, then wait for the new window to settle. The
+game, consumer and log must agree on one active SDR surface, generation
+and extent. The transfer limit is 640x360 through 2048x1152 packed,
+with even width. Actual support also depends on the simulator's layer
+limits and the observed pass layout.
+
+~~~powershell
+$test = .\Start-UEVRVulkanFactory.ps1 -GameDirectory 'D:\Games\Satisfactory' -CorrelatePresent -SlateFrames
+# Wait for the split menu OR a stable gameplay HUD. One exercise per process.
+$control = @{
+    Backend = $test.Backend
+    ObserverSession = $test.ObserverSession
+    Consumer = '..\..\vulkan\Release\uevr-vulkan-simulator.exe'
+    Simulator = 'D:\Sim\openxr_simulator.json'
+    RequirePresentMarkers = $true
+    SlateFrames = $true
+}
+.\Test-UEVRVulkanCamera.ps1 @control
+# On a NEW run, use this instead of the previous command:
+# .\Test-UEVRVulkanCamera.ps1 @control -LiveSlate -ImGuiOverlay
+~~~
+
+Both sides must request `-SlateFrames`. The control saves three private
+local .vkpair files (center, motion, return; VKF1 header then packed
+10-bit scene and composite planes) and submits **no** projections.
+They can include account and gameplay information. Inspect them before
+trying the live exercise. Neither exercise samples the WSI images.
+
+`-LiveSlate` sends up to 90 projections using the game-rendered views
+and their exact tracked poses. It uses a separate premultiplied RGBA8
+quad, with optional moving ImGui test controls. It does not save pairs.
+This is a **preview**, not lossless Slate extraction. The simulator fits
+black shading or white glyph coverage, checking all three color channels.
+In the menu both A2 values must be opaque. Gameplay starts with clear A2;
+the result must also agree with the final A2 bucket within quantization
+error. The two-bit value is not usable as full-precision coverage on its
+own. Changed pixels that do not fit
+(including some artwork and blur) retain the original composite as
+opaque pixels. Unchanged pixels are transparent. No cross-frame matte
+or previous-eye fallback is used. This path still stages two host
+planes, and is not the Development GPU mailbox path.
+
+Run the menu and gameplay checks separately. Do not load a level or
+resize the window during the exercise. After arming, a replacement
+swapchain ends the test even if its dimensions match. The script checks
+simulator composition counters, sampled GPU readbacks
+of both eyes and UI, camera motion, recentering and hook retirement.
+Restore Epic normally after testing as described above. This uses
+Unreal's emulated stereo callbacks, not production Native Fix or synced
+sequential rendering, and does not authorize physical headset output.
 
 See [candidate titles and version boundaries](Compatibility.md).
 

@@ -418,7 +418,8 @@ VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const VkAllocat
     delete state;
 }
 
-void log_adapter(const Instance& i, VkPhysicalDevice physical, uint64_t id, const VkDeviceCreateInfo& info) {
+void log_adapter(const Instance& i, VkPhysicalDevice physical, uint64_t id, const VkDeviceCreateInfo& info,
+                 char (&identity_text)[VK_UUID_SIZE*2+1]) {
     const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
         i.gipa(i.instance, "vkGetPhysicalDeviceProperties"));
     if (!properties) {
@@ -442,6 +443,8 @@ void log_adapter(const Instance& i, VkPhysicalDevice physical, uint64_t id, cons
                 sprintf_s(uuid + 2 * j, 3, "%02x", unsigned(identity.deviceUUID[j]));
             }
             trace.write("event=adapter device=%llu uuid=%s\n", id, uuid);
+            if (p.apiVersion>=VK_API_VERSION_1_3 && std::strspn(uuid,"0")!=VK_UUID_SIZE*2)
+                std::memcpy(identity_text,uuid,sizeof(uuid));
         }
     }
     bool memory = false, semaphore = false;
@@ -607,15 +610,37 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
     d->observing = parent->observing;
     if (d->observing) {
         d->probe.id = next_id.fetch_add(1, std::memory_order_relaxed);
-        log_adapter(*parent, physical, d->probe.id, *info);
+        char identity[VK_UUID_SIZE*2+1]{};
+        log_adapter(*parent, physical, d->probe.id, *info,identity);
 #ifdef UEVR_ENABLE_VULKAN
         if (parent->factory_camera && d->classic && !d->live && !parent->snapshot_after) {
             auto camera=std::unique_ptr<FactoryCamera>{new (std::nothrow) FactoryCamera{}};
+            wchar_t option[2]{};
+            const bool planes=GetEnvironmentVariableW(L"UEVR_VULKAN_FACTORY_PLANES",option,2)==1 && option[0]==L'1';
+            if (planes && camera && identity[0] && parent->api==VK_API_VERSION_1_3 && d->submit &&
+                Readback::allowed(parent->api,*info)) {
+                auto f=std::unique_ptr<FactoryFrames>{new (std::nothrow) FactoryFrames{}};
+                if (f) {
+                    f->gpu.device=*out;
+                    f->gpu.physical=physical;
+                    f->gpu.gdpa=gdpa;
+                    f->gpu.properties=reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                        parent->gipa(parent->instance,"vkGetPhysicalDeviceMemoryProperties"));
+                    f->submit=d->submit;
+                    f->device=&d->probe;
+                    f->observations=&d->observations;
+                    std::memcpy(f->uuid,identity,sizeof(identity));
+                    camera->frames=std::move(f);
+                }
+            }
+            if (planes && camera && !camera->frames) camera.reset();
             if (camera && camera->prepare()) d->camera=std::move(camera);
             trace.write("event=backend_observer pid=%lu device=%llu ready=%u image_access=0\n",
                         GetCurrentProcessId(),d->probe.id,unsigned(bool(d->camera)));
             if (d->camera && d->camera->correlate)
                 trace.write("event=present_marker_test armed=1 image_access=0\n");
+            if (planes) trace.write("event=factory_planes available=%u armed=0\n",
+                                    unsigned(d->camera && d->camera->frames && d->camera->correlate));
         }
 #endif
         if (parent->track_images) {
@@ -805,6 +830,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_chain(VkDevice device, const VkSwapchainCr
             if (d->transfers && Transfer::eligible(*info)) {
                 entry->transfer_extent = info->imageExtent;
                 entry->transfer_format = info->imageFormat;
+                entry->color_space = info->imageColorSpace;
             }
             if (d->classic) d->classic->swapchain(info->imageExtent,0,nullptr);
             trace.write("event=chain device=%llu generation=%llu old=%llu extent=%ux%u format=%d colorspace=%d "
@@ -1037,6 +1063,9 @@ VKAPI_ATTR void VKAPI_CALL end_pass(VkCommandBuffer cmd) {
     auto* d = Device::get(cmd);
     if (!d || !d->end_pass) return;
     d->end_pass(cmd);
+#ifdef UEVR_ENABLE_VULKAN
+    FactoryFrames::Copy reading{};
+#endif
     if (d->classic) {
         Guard guard{d->observations};
         auto& c = *d->classic;
@@ -1045,13 +1074,19 @@ VKAPI_ATTR void VKAPI_CALL end_pass(VkCommandBuffer cmd) {
         if (d->camera && c.active.find(cmd)) frame=d->camera->owner_frame();
 #endif
         const auto p = c.end(cmd,frame);
-        if (!c.report(p)) return;
-        trace.write("event=classic_pass source=%llu wsi=%u format=%d attachments=%u area=%d,%d,%ux%u "
+#ifdef UEVR_ENABLE_VULKAN
+        if (d->camera && d->camera->frames && p.cmd && p.draws==2)
+            reading=d->camera->frames->plan(c,*d->names,*d->transfers,d->probe,cmd,&p);
+#endif
+        if (c.report(p)) trace.write("event=classic_pass source=%llu wsi=%u format=%d attachments=%u area=%d,%d,%ux%u "
                     "viewports=%u draws=%u scissors=%u triangles=%u indexed=%u\n",
                     p.fb.target.source, unsigned(p.fb.target.wsi), int(p.fb.target.format), p.fb.count,
                     p.area.offset.x, p.area.offset.y,p.area.extent.width,p.area.extent.height,p.flags,
                     p.draws,p.paired_scissors,p.triangles,p.indexed);
     }
+#ifdef UEVR_ENABLE_VULKAN
+    if (reading.cmd) d->camera->frames->record(reading);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL begin_label(VkCommandBuffer cmd, const VkDebugUtilsLabelEXT* info) {
@@ -1215,13 +1250,23 @@ void observe_copy(Device& d, VkCommandBuffer cmd, VkImage src, VkImageLayout sl,
                   VkImage dst, VkImageLayout dl, uint32_t n, const Region* regions) noexcept {
     if (!d.transfers) return;
     Transfer::Flight capture{};
+#ifdef UEVR_ENABLE_VULKAN
+    FactoryFrames::Copy reading{};
+#endif
     {
         Guard guard{d.observations};
         if (!d.transfers->copy(d.probe, *d.names, cmd, src, sl, dst, dl, n, regions)) return;
         if (d.classic) d.classic->copy(cmd,d.transfers->flight.proof.source);
-        if (!d.transfers->arm() || trace.claimed.exchange(true)) return;
-        capture = d.transfers->flight;
+#ifdef UEVR_ENABLE_VULKAN
+        if (d.camera && d.camera->frames)
+            reading=d.camera->frames->plan(*d.classic,*d.names,*d.transfers,d.probe,cmd,nullptr);
+#endif
+        if (d.transfers->arm() && !trace.claimed.exchange(true)) capture=d.transfers->flight;
     }
+#ifdef UEVR_ENABLE_VULKAN
+    if (reading.cmd) d.camera->frames->record(reading);
+#endif
+    if (!capture.command) return;
     const bool recorded = d.readback.record(cmd, src, capture.proof);
     {
         Guard guard{d.observations};
@@ -1272,7 +1317,7 @@ VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSub
     if (d->slate || observation.queue || result == VK_ERROR_DEVICE_LOST || (d->classic && result!=VK_SUCCESS)) {
         Guard guard{d->observations};
         if (d->transfers) d->transfers->submitted(observation, result);
-        if (d->classic && result!=VK_SUCCESS) d->classic->sequence.invalid=true;
+        if (d->classic && result!=VK_SUCCESS) d->classic->sequence.reject();
         if (d->live) d->live->submitted_to(queue, count, submits, result);
         if (batch) d->slate->submitted(queue, *batch, observation, result);
         d->event(d->probe.status(nullptr, result), 0, result);
@@ -1311,6 +1356,9 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     uint64_t shared_view{}, ticket{}, frame{};
 #ifdef UEVR_ENABLE_VULKAN
     PresentTimeline::Stamp marker{};
+    FactoryFrames::Submit frame_read{};
+    FactoryFrames::Job* frame_job{};
+    unsigned stamp=PresentTimeline::capacity;
 #endif
     bool pair{}, authorized{}, enqueue{}, pump{};
     const auto count = info->swapchainCount;
@@ -1321,10 +1369,11 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             bool report=c->report(s);
 #ifdef UEVR_ENABLE_VULKAN
             if (d->camera && d->camera->correlate && d->camera->active.load() && FactoryMarkers::recording.load()) {
-                // A repeated right draw still disqualifies the image. We're
-                // testing only whether this presentation has an exact pose.
+                // Generic pairing still rejects a repeated R. The opt-in
+                // packed-surface exercise has its own sequence and tickets.
                 marker={PresentTimeline::Stage::enter,GetCurrentThreadId(),c->presents,0,s.owner_frame,
                     count==1 && s.halves==3 && s.copied && !s.mixed_frames && s.source && s.queue==queue};
+                if (d->camera->frames) frame_read=FactoryFrames::inspect(s,c->presents);
             }
             if (auto* camera=d->camera.get(); camera && camera->active.load() &&
                 s.halves==3 && camera->reports<16 && (!camera->reports || !(c->presents%5))) {
@@ -1378,7 +1427,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
 #ifdef UEVR_ENABLE_VULKAN
     if (marker.id) {
         if (count==1) marker.key=pending[0].generation;
-        FactoryMarkers::timeline.record(marker);
+        stamp=FactoryMarkers::timeline.record(marker);
     }
 #endif
     const auto result = d->present(queue, info);
@@ -1396,6 +1445,9 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
                     item.queue.handle==queue && chain->images.owns(item.image);
                 FactoryMarkers::timeline.record({PresentTimeline::Stage::leave,GetCurrentThreadId(),
                     marker.id,item.generation,0,valid});
+                if (d->camera->frames)
+                    frame_job=d->camera->frames->presented(frame_read,item,stamp,
+                        valid && marker.valid && d->probe.serial==item.generation && !chain->suboptimal);
             }
 #endif
             if (proof && d->transfers->finish(d->probe, proof, r)) {
@@ -1434,6 +1486,9 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
             pump = true;
         }
     }
+#ifdef UEVR_ENABLE_VULKAN
+    if (frame_job) d->camera->frames->signal(queue,*frame_job);
+#endif
     if (pump) d->live->presented(queue, enqueue);
     return result;
 }
@@ -1600,6 +1655,12 @@ void uevr::vkprobe::FactoryCamera::report(const PresentTimeline::Report& r,bool 
                 "brackets=%u absent_pose=%u rejected=%u matched=%u handoffs=%u image_access=0\n",
                 unsigned(installed),unsigned(restored),unsigned(r.unreliable),r.starts,r.ends,r.entered,r.returned,
                 r.brackets,r.absent_pose,r.rejected,r.matched,r.handoffs);
+}
+void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f) noexcept {
+    trace.write("event=factory_capture scene=%u composite=%u fenced=%u published=%u "
+                "unsuitable=%u exhausted=%u expired=%u failed=%u wsi_reads=0\n",
+                f.recorded.load(),f.composites.load(),f.fenced.load(),f.published.load(),
+                f.unsuitable.load(),f.exhausted.load(),f.expired.load(),unsigned(f.failed.load()));
 }
 #endif
 

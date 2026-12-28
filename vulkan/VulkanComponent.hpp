@@ -21,6 +21,8 @@ struct VulkanComponent {
     bool tracking{};
     bool rgba_preview{};
     bool gpu_mode{};
+    bool factory_preview{};
+    uint64_t fitted{}, matte_pixels{};
     GpuOffer offer{};
     uint64_t changed{},alpha_changed{},transparent_base{},partial_alpha{},reconstructed{};
     // Sampled diagnostics only. A2 cannot represent a full Slate alpha plane.
@@ -86,23 +88,53 @@ struct VulkanComponent {
         return index < count && (!sampled || index % 15 == 0 || index == count - 1);
     }
 
+    // The simulator must send poses before there can be a first game
+    // image. Pin the PID, device, API, generation and layout ahead of
+    // time, then latch the source only from an accepted tracked pair.
+    bool bind_factory(const char* id) noexcept {
+        if (!id || std::strlen(id)!=sizeof(uuid)-1 ||
+            std::strspn(id,"0123456789abcdef")!=sizeof(uuid)-1 ||
+            !channel.frame || last || source || owner || gpu_mode) return false;
+        const auto& f=*channel.frame;
+        const auto size=f.header;
+        const auto serial=f.generation;
+        if (f.camera_test!=2 || !f.camera_pid || DWORD(f.owner)!=f.camera_pid || f.tracking!=1 ||
+            f.offer.size || f.gpu_ready || !serial || !LiveFrame::factory_extent(size)) return false;
+        header=size;
+        api=VK_API_VERSION_1_3;
+        generation=serial;
+        owner=f.owner;
+        std::memcpy(uuid,id,sizeof(uuid));
+        tracking=rgba_preview=factory_preview=true;
+        return true;
+    }
+
     // Read the two mailbox planes once, writing directly to the two mapped
     // upload regions. Never read the upload allocation to compute the matte.
-    template<bool rgba=false>
+    template<bool rgba=false,bool neutral=false>
     void prepare(unsigned char* upload, const unsigned char* planes, uint32_t bytes) noexcept {
+        static_assert(!neutral || rgba);
         auto* ui = upload + 3ull * bytes;
         covered_pixels = 0;
         uint32_t i = 0;
 #if defined(_M_X64)
         const auto alpha = _mm_set1_epi32(-1073741824);
         auto count = _mm_setzero_si128();
+        auto partial = _mm_setzero_si128();
         for (; i + 16 <= bytes; i += 16) {
             const auto pre = _mm_loadu_si128(reinterpret_cast<const __m128i*>(planes + i));
             const auto post = _mm_loadu_si128(reinterpret_cast<const __m128i*>(planes + bytes + i));
             const auto changed = _mm_andnot_si128(alpha, _mm_xor_si128(pre, post));
             const auto mask = _mm_cmpgt_epi32(changed, _mm_setzero_si128());
-            count = _mm_sub_epi32(count, mask);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(upload + i), pre);
+            if constexpr (neutral) {
+                // Most gameplay pixels have no HUD. Clear rather than reuse the last quad.
+                if (!_mm_movemask_epi8(mask)) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(ui + i),_mm_setzero_si128());
+                    continue;
+                }
+            }
+            count = _mm_sub_epi32(count, mask);
             auto color=_mm_or_si128(post,alpha);
             if constexpr (rgba) {
                 const auto byte=[](__m128i v) {
@@ -115,11 +147,21 @@ struct VulkanComponent {
                 const auto rg=_mm_or_si128(byte(post),_mm_slli_epi32(byte(_mm_srli_epi32(post,10)),8));
                 const auto ba=_mm_or_si128(_mm_slli_epi32(byte(_mm_srli_epi32(post,20)),16),_mm_set1_epi32(-16777216));
                 color=_mm_or_si128(rg,ba);
+                if constexpr (neutral) {
+                    const auto shade=SlatePreview::neutral4(pre,post);
+                    const auto fallback=_mm_cmpeq_epi32(shade,_mm_setzero_si128());
+                    color=_mm_or_si128(_mm_and_si128(fallback,color),shade);
+                    partial=_mm_sub_epi32(partial,_mm_andnot_si128(fallback,mask));
+                }
             }
             _mm_storeu_si128(reinterpret_cast<__m128i*>(ui + i), _mm_and_si128(mask,color));
         }
         count = _mm_add_epi32(count, _mm_srli_si128(count, 8));
         covered_pixels = _mm_cvtsi128_si32(_mm_add_epi32(count, _mm_srli_si128(count, 4)));
+        if constexpr (neutral) {
+            partial=_mm_add_epi32(partial,_mm_srli_si128(partial,8));
+            fitted+=_mm_cvtsi128_si32(_mm_add_epi32(partial,_mm_srli_si128(partial,4)));
+        }
 #endif
         for (; i < bytes; i += 4) {
             uint32_t pre{}, post{};
@@ -127,10 +169,14 @@ struct VulkanComponent {
             std::memcpy(&post, planes + bytes + i, 4);
             auto pixel = preview(pre, post);
             if constexpr (rgba) pixel=rgba8(pixel);
+            if constexpr (neutral) {
+                if (const auto shade=SlatePreview::neutral(pre,post)) { pixel=shade; ++fitted; }
+            }
             covered_pixels += pixel != 0;
             std::memcpy(upload + i, &pre, 4);
             std::memcpy(ui + i, &pixel, 4);
         }
+        if constexpr (neutral) matte_pixels+=covered_pixels;
         uint32_t bright{};
         for (uint32_t offset = 0; offset < bytes; offset += 256) {
             uint32_t pre{};
@@ -146,7 +192,9 @@ struct VulkanComponent {
         while (!f.stopped() && GetTickCount64() - start < timeout) {
             if (!f.take(LiveFrame::ready, LiveFrame::reading)) { Sleep(1); continue; }
             const auto frame = f.header;
+            const bool initial=factory_preview && !source;
             if ((f.tracking != LONG(tracking)) || !LiveFrame::supports(frame) ||
+                (factory_preview && (!upload || f.camera_test!=2 || f.camera_pid!=DWORD(owner) || f.gpu_ready)) ||
                 gpu_mode != (f.offer.size!=0) || (gpu_mode && (!tracking || f.serial!=last+1)) ||
                 !f.owner || !f.source || !f.generation || f.serial <= last ||
                 f.uuid[sizeof(uuid) - 1] || std::strspn(f.uuid, "0123456789abcdef") != sizeof(uuid) - 1 ||
@@ -162,7 +210,7 @@ struct VulkanComponent {
                 owner = f.owner;
                 offer = f.offer;
                 std::memcpy(uuid, f.uuid, sizeof(uuid));
-            } else if (f.owner != owner || f.generation != generation || f.source != source ||
+            } else if (f.owner != owner || f.generation != generation || (!initial && f.source != source) ||
                        (gpu_mode && (f.gpu_ready!=1 || f.offer.size!=offer.size ||
                         f.offer.alignment!=offer.alignment || f.offer.type!=offer.type ||
                         std::memcmp(f.offer.driver,offer.driver,VK_UUID_SIZE))) ||
@@ -189,7 +237,10 @@ struct VulkanComponent {
                     timestamp=f.timestamp;
                     return !f.stopped(); // Hold reading through return fence.
                 }
-                if (rgba_preview) prepare<true>(upload, f.pixels, frame.bytes());
+                if (factory_preview) {
+                    if (initial) source=f.source;
+                    prepare<true,true>(upload,f.pixels,frame.bytes());
+                } else if (rgba_preview) prepare<true>(upload, f.pixels, frame.bytes());
                 else prepare(upload, f.pixels, frame.bytes());
                 timestamp = f.timestamp;
             }
