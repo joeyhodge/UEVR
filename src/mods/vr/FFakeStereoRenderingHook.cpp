@@ -14190,6 +14190,73 @@ bool ue6_engine_ready(uintptr_t engine, uintptr_t member) {
 }
 }
 
+namespace {
+// Called once from UGameEngine::Tick. The stock factory itself selects
+// stereo vs. XR discovery; do not call it unless stereo is positively armed.
+bool ue6_set_stereo_request(const uevr::ue60::StereoRequest& request, bool enabled) noexcept {
+    using Setter = void(__fastcall*)(void*, const wchar_t*, const sdk::ue6::ConsoleSetContext*);
+    // ECVF_Set_SetOnly_Unsafe: no callbacks/sinks, default priority and empty
+    // tags. The registration and both original zero values were just checked.
+    const sdk::ue6::ConsoleSetContext context{0x00020000u};
+    __try {
+        reinterpret_cast<Setter>(request.setter)(reinterpret_cast<void*>(request.variable),
+            enabled ? L"1" : L"0", &context);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool ue6_call_stereo_initializer(uintptr_t entry, sdk::UEngine* engine) noexcept {
+    __try { return reinterpret_cast<bool(__fastcall*)(sdk::UEngine*)>(entry)(engine); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool ue6_create_stereo(sdk::UEngine* engine, const uevr::ue60::StockStereo& stock) {
+    using namespace uevr::ue60;
+    const auto address = reinterpret_cast<uintptr_t>(engine);
+    if (!stock.initializer || !stock.member || !ue6_engine_ready(address, stock.member)) {
+        SPDLOG_WARN("[UE6][Stereo] Automatic startup requires a recognized initializer, empty XR provider and live extensions");
+        return false;
+    }
+    const auto memory = sdk::discovery::process_memory();
+    const auto module = sdk::get_ue_module(L"Engine");
+    const auto range = get_runtime_function_range(stock.initializer);
+    if (!range || range->begin != stock.initializer || range->image_base != reinterpret_cast<uintptr_t>(module)) { return false; }
+    const auto request = stereo_request(memory, stock.initializer, range->size(), stock, GetCurrentThreadId());
+    if (!request || utility::get_module_within(request->registration) != module ||
+        utility::get_module_within(request->table) != module || utility::get_module_within(request->setter) != module) {
+        SPDLOG_WARN("[UE6][Stereo] Game thread or default emulation registration did not validate");
+        return false;
+    }
+    const auto ready = [&]() {
+        uintptr_t table{}, initializer{};
+        std::array<uintptr_t,4> fields{};
+        return sdk::UEngine::get() == engine && memory.load(address, table) &&
+            utility::get_module_within(table) == module &&
+            sdk::discovery::read_slot(memory, table, 133, initializer) && initializer == request->entry &&
+            memory.load(address + stock.member, fields) && fields == std::array<uintptr_t,4>{};
+    };
+    if (!ready()) {
+        SPDLOG_WARN("[UE6][Stereo] Engine virtual or empty stereo ownership did not validate");
+        return false;
+    }
+    const auto result = create_stock_device(
+        [&](int32_t expected) { return stereo_request_value(memory, *request, expected); },
+        [&](bool enable) { return ue6_set_stereo_request(*request, enable); },
+        [&] { return ready() && ue6_call_stereo_initializer(request->entry, engine); });
+    if (result == BootResult::restore_failed) {
+        SPDLOG_ERROR("[UE6][Stereo] Could not verify emulation setting restoration; stopping setup");
+        return false;
+    }
+    if (result != BootResult::created ||
+        !live_stereo(memory, address, stock.member, stock) || !ue6_engine_ready(address, stock.member)) {
+        SPDLOG_WARN("[UE6][Stereo] Request did not produce a verified device (result={})", static_cast<int>(result));
+        return false;
+    }
+    SPDLOG_INFO("[UE6][Stereo] Created stock device on the game thread; restored r.EnableStereoEmulation");
+    return true;
+}
+}
+
 // Scan through function instructions to detect usage of double
 // floating point precision instructions.
 bool is_using_double_precision(uintptr_t addr) {
@@ -14564,6 +14631,16 @@ std::string FFakeStereoRenderingHook::build_hook_provenance_json() {
             {"ue58_rtm_enabled", m_uses_ue58_rendertarget_manager},
             {"ue58_rtm_abi", ue58_abi_name},
         };
+        if (sdk::get_engine_version().major == 6) {
+            result["ue6_render_contract"] = {
+                {"source_checkpoint", sdk::UE6_REVIEWED_SOURCE},
+                {"version_profile_recognized", sdk::get_engine_version().is_validated_ue6()},
+                {"viewport_draw_observed", m_game_viewport_client_draw_observed.load(std::memory_order_acquire)},
+                {"standalone_redraw_verified", ue6_direct_redraw_ready()},
+                {"private_split_enabled", false},
+                {"native_fix_hold", "renderer_copy_retirement_not_proven"},
+            };
+        }
 
         {
             std::scoped_lock lock{m_pre57_slate_observation_mutex};
@@ -32574,12 +32651,18 @@ bool FFakeStereoRenderingHook::attempt_runtime_inject_stereo() {
             SPDLOG_ERROR("[UE6][Stereo] Unrecognized stock device layout; not installing stereo hooks");
             return false;
         }
-        if (!locate_active_stereo_rendering_device()) {
-            SPDLOG_ERROR("[UE6][Stereo] No verified engine-owned stereo device. Launch with -emulatestereo");
+        if (!sdk::UGameViewportClient::get_draw_function()) {
+            SPDLOG_ERROR("[UE6][Stereo] No verified viewport client, not requesting a device");
             return false;
         }
-        if (!ue6_engine_ready(reinterpret_cast<uintptr_t>(engine), s_stereo_rendering_device_offset) ||
-            !sdk::UGameViewportClient::get_draw_function()) {
+        if (!locate_active_stereo_rendering_device()) {
+            if (!m_in_engine_tick || !m_hooked_game_engine_tick ||
+                !ue6_create_stereo(engine, *ue6_stock_stereo()) || !locate_active_stereo_rendering_device()) {
+                SPDLOG_ERROR("[UE6][Stereo] No verified stock device; restart with -emulatestereo to try engine startup");
+                return false;
+            }
+        }
+        if (!ue6_engine_ready(reinterpret_cast<uintptr_t>(engine), s_stereo_rendering_device_offset)) {
             SPDLOG_ERROR("[UE6][Stereo] Could not verify XR ownership, extension registry or viewport client");
             return false;
         }
