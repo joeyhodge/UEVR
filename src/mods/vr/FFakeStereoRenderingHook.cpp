@@ -44,6 +44,7 @@
 #include <sdk/CVar.hpp>
 #include <sdk/MafiaDiscovery.hpp>
 #include <sdk/DiscoveryMemory.hpp>
+#include <sdk/UE6TextureMemory.hpp>
 #include <sdk/GearsEDayDiscovery.hpp>
 #include <sdk/TheSinkingCity2Native.hpp>
 #include "UE58NativeFix.hpp"
@@ -7484,12 +7485,13 @@ bool ue55_dx12_try_get_native_resource_direct(
 
     ID3D12Resource* selected_native{};
     D3D12_RESOURCE_DESC selected_desc{};
+    const bool ue60_code = sdk::get_engine_version().is_validated_ue6();
     for (size_t slot_index = 0; slot_index < direct_slot_count; ++slot_index) {
         const auto slot = direct_slots[slot_index];
         const auto fn = reinterpret_cast<uintptr_t>(vtable[slot]);
 
         if (fn == 0 ||
-            !is_executable_process_range(fn, 1) ||
+            !(ue60_code ? sdk::ue6::texture_memory().executable(nullptr, fn, 1) : is_executable_process_range(fn, 1)) ||
             !utility::get_module_within(reinterpret_cast<void*>(fn)).has_value())
         {
             continue;
@@ -43138,6 +43140,9 @@ struct VRRenderTargetManager_Base::UE58UITextureOwner {
     uevr::ue58_owned_ui::StableResource stability{};
     bool recognized_stock_layout{};
     bool rooted{};
+    uevr::ue58_owned_ui::Resource glory_identity{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> glory_native;
+    ID3D12Device* glory_device{};
     UE58UITextureOwner* next_retired{};
     std::optional<sdk::object_liveness::Identity> mib_root;
     uevr::ue58_owned_ui::Resource mib_hud_resource{};
@@ -43188,6 +43193,26 @@ struct VRRenderTargetManager_Base::UE58UITextureOwner {
         }
     }
 };
+
+bool VRRenderTargetManager_Base::try_get_ue60_slate_ui_native(
+    FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native) {
+    if (!glory_ue60_image()) { return false; }
+    // A cancelled generation is not permission to rediscover a native
+    // resource through the old FRHITexture. Keep the root through acquisition.
+    native.Reset();
+    const auto ticket = ue58_ui_initialization.try_retain_published(dedicated_ui_width, dedicated_ui_height);
+    if (!ticket || !ticket->owner || !texture || texture != get_dedicated_ui_target()) { return true; }
+    const auto& owner = *ticket->owner;
+    const auto& hook = g_framework->get_d3d12_hook();
+    if (!hook || !owner.glory_native || owner.glory_device != hook->get_device() || !owner.rooted ||
+        owner.glory_identity.rhi_texture != reinterpret_cast<uintptr_t>(texture) ||
+        !uevr::ue58_owned_ui::resource_matches(reinterpret_cast<uintptr_t>(owner.texture.get()),
+            owner.glory_identity, ticket->width, ticket->height,
+            [](uintptr_t address, auto& out) { return safe_read_value(address, out); }) ||
+        texture->get_native_resource() != owner.glory_native.Get()) { return true; }
+    native = owner.glory_native;
+    return true;
+}
 
 std::optional<VRRenderTargetManager_Base::MibHudTarget>
 VRRenderTargetManager_Base::try_retain_mib_hud_target(uint32_t width, uint32_t height, const char*& reason) try {
@@ -43424,6 +43449,12 @@ void VRRenderTargetManager_Base::service_ue58_ui_initialization(uevr::ue58_ui::S
                 }
                 set_dedicated_ui_target_unlocked(ready_texture, ticket->width, ticket->height);
                 get_fallback_ui_target_ref() = nullptr;
+                if (validated && validated->identity.shape == uevr::ue58_owned_ui::Shape::ue6_glory) {
+                    const auto& hook = g_framework->get_d3d12_hook();
+                    owner.glory_identity = validated->identity;
+                    owner.glory_native = validated->native;
+                    owner.glory_device = hook ? hook->get_device() : nullptr;
+                }
                 if (validated && owner.mib_root && g_framework->is_dx12()) {
                     const auto& hook = g_framework->get_d3d12_hook();
                     owner.mib_hud_resource = validated->identity;
@@ -43626,12 +43657,29 @@ void VRRenderTargetManager_Base::invalidate_resolution_dependent_targets() {
 
     ui_target = nullptr;
     if (ue58_ui_initialization_enabled.load(std::memory_order_acquire)) {
-        ue58_ui_initialization.cancel("resolution invalidated", [&]() {
+        // OpenXR eye scale does not change Glory's window-sized Slate
+        // surface. Its independent resize path still handles a real resize.
+        const bool glory = glory_ue60_image() != 0;
+        uint32_t width{}, height{};
+        if (glory) {
+            const auto size = g_framework->get_d3d12_rt_size();
+            width = static_cast<uint32_t>(size.x);
+            height = static_cast<uint32_t>(size.y);
+        }
+        const bool cancelled = ue58_ui_initialization.cancel_if([&] {
+            if (!glory) { return true; }
+            auto* target = get_dedicated_ui_target();
+            return !uevr::ue60::retain_window_slate(owned_dedicated_ui_target != nullptr,
+                target && target != get_render_target(), dedicated_ui_width, dedicated_ui_height, width, height);
+        }, "resolution invalidated", [&]() {
             owned_dedicated_ui_target.reset();
             dedicated_ui_target = nullptr;
             dedicated_ui_width = 0;
             dedicated_ui_height = 0;
         });
+        if (!cancelled) {
+            SPDLOG_INFO("[UE6][Glory][SlateUI] Retained separate window target [{}x{}] during eye resize", width, height);
+        }
         return;
     }
     destroy_dedicated_ui_target();
