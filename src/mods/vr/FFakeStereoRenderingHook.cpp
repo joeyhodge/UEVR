@@ -156,6 +156,11 @@
 #include "../../utility/BuildIdentity.hpp"
 
 #include "FFakeStereoRenderingHook.hpp"
+#include "UECompatibility.hpp"
+#include "UE60Slate.hpp"
+#include "UE60ViewExtension.hpp"
+#include "UE60Draw.hpp"
+#include "UE60Stereo.hpp"
 #include "CompatibilityPolicy.hpp"
 #include "BodycamTextureLayout.hpp"
 #include "HellraiserCaptureLayout.hpp"
@@ -5570,6 +5575,7 @@ std::optional<uintptr_t> windrose_resolve_hfsm_symbol(
 }
 
 bool is_ue_5_7_or_newer() {
+    if (sdk::get_engine_version().major == 6) { return uevr::compat::get().version.is_validated_ue6(); }
     static const auto disk_version = sdk::get_file_version_info();
     static const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
@@ -5675,6 +5681,7 @@ bool prospi_is_current_game() {
 }
 
 bool is_ue_5_8_or_newer() {
+    if (sdk::get_engine_version().major == 6) { return uevr::compat::get().version.is_validated_ue6(); }
     static const auto disk_version = sdk::get_file_version_info();
     static const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
@@ -5691,7 +5698,8 @@ bool is_ue_5_7_runtime() {
     return is_ue_5_7_or_newer() && !is_ue_5_8_or_newer();
 }
 
-bool is_ue_5_8() {
+bool uses_ue58_render_pipeline() {
+    if (sdk::get_engine_version().major == 6) { return uevr::compat::get().version.is_validated_ue6(); }
     static const auto disk_version = sdk::get_file_version_info();
     static const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
@@ -5702,9 +5710,13 @@ bool is_ue_5_8() {
     return disk_version.dwFileVersionMS == 0x50008;
 }
 
-// Shared contracts are reviewed separately for 5.9.0, not selected by a >= gate.
+bool is_ue_5_8() {
+    return sdk::get_engine_version().major != 6 && uses_ue58_render_pipeline();
+}
+
+// Shared contracts are reviewed separately, not selected by a >= version gate.
 bool uses_reviewed_modern_stereo_contract() {
-    return is_ue_5_8() || sdk::ue59::reviewed_runtime();
+    return uses_ue58_render_pipeline() || sdk::ue59::reviewed_runtime();
 }
 
 bool farfarwest_ue581_view_extension_layout_is_current_game() {
@@ -5719,6 +5731,7 @@ bool farfarwest_ue581_view_extension_layout_is_current_game() {
 
 
 bool is_ue_5_6_or_newer() {
+    if (sdk::get_engine_version().major == 6) { return uevr::compat::get().version.is_validated_ue6(); }
     static const auto disk_version = sdk::get_file_version_info();
     static const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
@@ -6362,10 +6375,11 @@ bool is_ue59_dx11_backend() {
 
 bool is_validated_ue58_slate_ui_runtime() {
     static const auto file_version = sdk::get_file_version_info();
-    return sdk::ue59::reviewed_runtime() || (is_ue_5_8() &&
-        uevr::vr_compatibility::is_validated_ue58_slate_source_version(
-            file_version.dwFileVersionMS,
-            file_version.dwFileVersionLS));
+    return sdk::ue59::reviewed_runtime() || uses_ue58_render_pipeline() &&
+        uevr::compat::has_reviewed_slate_ui_source(uevr::compat::get(),
+            uevr::vr_compatibility::is_validated_ue58_slate_source_version(
+                file_version.dwFileVersionMS,
+                file_version.dwFileVersionLS));
 }
 
 std::atomic<bool> g_ue58_pooled_ui_owned_resource_path{false};
@@ -6403,6 +6417,9 @@ bool sinking_city_2_native_view_layout() {
 }
 
 bool ue58_native_view_layout() {
+    // UE6 renderer creation now runs on the render thread and carries extra
+    // family owners. A UE5.8 byte fixture cannot authorize its copy/destructor.
+    if (sdk::get_engine_version().major == 6) { return false; }
     if (!uevr::ue59_native::dx11::admits_linked_view_proof(is_ue58_dx12_backend(),
             sdk::ue59::reviewed_runtime(), g_framework != nullptr && g_framework->is_dx11()) ||
         !g_hook || sinking_city_2_native_runtime()) { return false; }
@@ -6443,6 +6460,7 @@ bool ue58_native_view_layout() {
 }
 
 bool ue58_native_linked_runtime() {
+    if (sdk::get_engine_version().major == 6) { return true; }
     // Unknown UE5.9 layouts must never enter the legacy second-render path.
     if (sdk::ue59::is_runtime()) { return true; }
     if (!is_ue58_dx12_backend() || sinking_city_2_native_runtime()) { return false; }
@@ -6568,6 +6586,7 @@ bool pbz_ue574_dx12_runtime() {
 }
 
 bool uses_lazy_localplayer_viewstates() {
+    if (sdk::ue6::never_replay_viewstate_postinit(sdk::get_engine_version().major)) { return true; }
     // Reviewed UE5.9 allocates histories in CalcSceneViewInitOptions, too.
     // PostInitProperties replay is not an allocator and must not be used here.
     return sdk::ue59::lazy_viewstates(sdk::ue59::current_identity()) ||
@@ -9733,6 +9752,18 @@ std::optional<uint32_t> resolve_post_init_properties_index_from_uobject(uintptr_
         SPDLOG_WARN(
             "[PostInitProperties] SW Zero Company UE5.6 slot 10 did not validate; "
             "skipping LocalPlayer bootstrap for safety");
+        return std::nullopt;
+    }
+
+    if (sdk::get_engine_version().major == 6) {
+        if (!sdk::get_engine_version().is_validated_ue6()) { return std::nullopt; }
+        // October moves three destroy virtuals into UObjectBase. Constinit
+        // monolithic builds omit RegisterDependencies, reducing the slot by one.
+        for (const auto slot : {13U, 12U}) {
+            if (validate_source_informed_post_init_slot(object_vtable, localplayer_vtable,
+                    slot, "UE6.0 UObject::PostInitProperties", true, false)) { return slot; }
+        }
+        SPDLOG_WARN("[UE6.0][PostInitProperties] Source-informed slots did not validate; bootstrap unavailable");
         return std::nullopt;
     }
 
@@ -13925,6 +13956,66 @@ std::optional<FakeStereoConstructorLayout> locate_fake_stereo_constructor_layout
 }
 }
 
+namespace {
+std::optional<uevr::ue60::StockStereo> find_ue6_stock_stereo() {
+    const auto module = sdk::get_ue_module(L"Engine");
+    if (!module) { return {}; }
+    // Height is also referenced by SetFinalViewRect. Only accept a proven
+    // two-vptr constructor, never a first-LEA guess or the initialization entry.
+    const auto anchor = utility::find_function_from_string_ref(module, L"r.StereoEmulationFOV");
+    if (!anchor) { return {}; }
+    const auto range = get_runtime_function_range(*anchor);
+    if (!range || range->begin != *anchor || range->image_base != reinterpret_cast<uintptr_t>(module)) { return {}; }
+    const auto memory = sdk::discovery::process_memory();
+    auto proof = uevr::ue60::inlined_stereo(memory, *anchor, range->size());
+    if (!proof) {
+        const auto ctor = locate_fake_stereo_constructor_layout(*anchor);
+        if (!ctor) { return {}; }
+        proof = uevr::ue60::StockStereo{ctor->primary_vtable, ctor->secondary_vtable};
+    }
+    if (utility::get_module_within(proof->primary) != module ||
+        utility::get_module_within(proof->manager) != module ||
+        !looks_like_virtual_function_table(proof->primary) ||
+        !looks_like_virtual_function_table(proof->manager)) { return {}; }
+
+    // Confirm the modern layout before selecting slots. The two overloaded
+    // render methods are RDG (16) and the deprecated, empty RHI method (17).
+    std::array<uintptr_t, 20> slots{};
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!sdk::discovery::read_slot(memory, proof->primary, i, slots[i]) ||
+            utility::get_module_within(slots[i]) != module) { return {}; }
+    }
+    if (!sdk::is_vfunc_pattern(slots[1], "B0 01 C3") ||
+        !(sdk::is_vfunc_pattern(slots[4], "B8 01 00 00 00 84 D2 74 03 8B 41 ? C3") ||
+          sdk::is_vfunc_pattern(slots[4], "84 D2 74 04 8B 41 ? C3 B8 01")) ||
+        !sdk::is_vfunc_pattern(slots[17], "C3") ||
+        sdk::discovery::accessor(memory, slots[18]) != sdk::discovery::Accessor::this_plus_pointer) { return {}; }
+    for (const size_t i : {8, 11, 12, 16}) {
+        const auto body = get_runtime_function_range(slots[i]);
+        if (!body || body->begin != slots[i] || body->size() < 32 ||
+            std::count(slots.begin(), slots.end(), slots[i]) != 1) { return {}; }
+    }
+    return proof;
+}
+
+const std::optional<uevr::ue60::StockStereo>& ue6_stock_stereo() {
+    static const auto proof = find_ue6_stock_stereo();
+    return proof;
+}
+
+// Check the two shared fields adjacent to StereoRenderingDevice before any
+// hooks are installed. Never evict another XR provider or invent extensions.
+bool ue6_engine_ready(uintptr_t engine, uintptr_t member) {
+    const auto memory = sdk::discovery::process_memory();
+    std::array<uintptr_t, 4> fields{};
+    struct Registry { uintptr_t data; int32_t count; int32_t capacity; } registry{};
+    return engine && member && memory.load(engine + member + 16, fields) &&
+        !fields[0] && !fields[1] && fields[2] && fields[3] && memory.load(fields[2], registry) &&
+        registry.count >= 0 && registry.capacity >= registry.count && registry.capacity <= 4096 &&
+        (registry.capacity == 0 || (registry.data && is_readable_process_range(registry.data, registry.capacity * 16)));
+}
+}
+
 // Scan through function instructions to detect usage of double
 // floating point precision instructions.
 bool is_using_double_precision(uintptr_t addr) {
@@ -14294,6 +14385,7 @@ std::string FFakeStereoRenderingHook::build_hook_provenance_json() {
             {"exact_ue59", sdk::ue59::is_runtime()},
             {"ue59_compatibility", sdk::ue59::status(sdk::ue59::current_identity())},
             {"ue59_runtime_confirmed", false},
+            {"exact_ue60", uevr::compat::is_exact(6, 0)},
             {"ue58_or_newer_detected", is_ue_5_8_or_newer()},
             {"ue58_rtm_enabled", m_uses_ue58_rendertarget_manager},
             {"ue58_rtm_abi", ue58_abi_name},
@@ -15095,7 +15187,10 @@ void FFakeStereoRenderingHook::attempt_hooking() {
     }
 
     if (!m_injected_stereo_at_runtime) {
-        attempt_runtime_inject_stereo();
+        if (!attempt_runtime_inject_stereo() && sdk::get_engine_version().major == 6) {
+            m_tried_hooking = true;
+            return;
+        }
         m_injected_stereo_at_runtime = true;
     }
 
@@ -15220,7 +15315,7 @@ namespace detail{
 bool pre_find_engine_tick() {
     ZoneScopedN(__FUNCTION__);
     sdk::UGameEngine::get_tick_address(); // this takes a LONG time to find
-    sdk::UGameEngine::get_initialize_hmd_device_address();
+    if (sdk::get_engine_version().major != 6) { sdk::UGameEngine::get_initialize_hmd_device_address(); }
     return true;
 }
 }
@@ -15979,6 +16074,9 @@ void FFakeStereoRenderingHook::attempt_hook_stupid_never_dies_ui() {
 }
 
 void FFakeStereoRenderingHook::attempt_hook_ue57_slate_elements_pass() {
+    // UE6 inserts FinalVertices in these inputs. Only its reviewed DrawWindow
+    // and RegisterExternalTexture route is supported, never this UE5 adapter.
+    if (sdk::get_engine_version().major == 6) { return; }
     if (swgr_ue574_dx12_runtime()) { return; }
     if (!is_ue_5_7_or_newer() || !g_framework->is_dx12()) {
         return;
@@ -17992,6 +18090,10 @@ std::string FFakeStereoRenderingHook::get_dune_final_output_probe_status_text() 
 }
 
 bool FFakeStereoRenderingHook::hook() {
+    if (sdk::get_engine_version().is_unvalidated_ue6()) {
+        SPDLOG_ERROR("[UE6] Stereo injection refused for an unvalidated engine minor");
+        return false;
+    }
     if (sdk::ue59::current_identity() == sdk::ue59::Identity::Unreviewed) {
         SPDLOG_ERROR_ONCE("[UE5.9] Stereo installation refused: {}", sdk::ue59::status(sdk::ue59::current_identity()));
         return false;
@@ -18036,6 +18138,10 @@ bool FFakeStereoRenderingHook::hook() {
     // This happens if games have intentionally removed the stereo initialization functions and stereo emulation classes.
     // So we need to manually create the stereo device.
     if (!vtable) {
+        if (sdk::get_engine_version().major == 6) {
+            SPDLOG_ERROR("[UE6.0][Stereo] No validated stock stereo vtable; refusing legacy synthetic device layouts");
+            return false;
+        }
         if (sw_zero_company_ue56_is_current_game() && is_ue_5_6_dx12_backend()) {
             SPDLOG_ERROR("[SWZeroCompany][UE5.6][Stereo] No validated stereo vtable; refusing incompatible legacy synthetic device");
             return false;
@@ -18141,7 +18247,10 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
 
     SPDLOG_INFO("IsStereoEnabled Index: {}", is_stereo_enabled_index);
 
-    const auto stereo_view_offset_index = get_stereo_view_offset_index(vtable);
+    // The proven UE6 device has SetFinalViewRect before its view math.
+    // Its SIMD use can otherwise be misidentified as the eye offset.
+    const bool ue6_stock = sdk::get_engine_version().is_validated_ue6();
+    const auto stereo_view_offset_index = ue6_stock ? std::optional<uint32_t>{11} : get_stereo_view_offset_index(vtable);
 
     if (!stereo_view_offset_index) {
         SPDLOG_ERROR("Failed to locate Stereo View Offset Index");
@@ -18174,7 +18283,14 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
     uintptr_t stereo_view_offset_func{};
     if (!sdk::discovery::read_slot(memory, vtable, *stereo_view_offset_index, stereo_view_offset_func)) { return false; }
 
-    auto render_texture_render_thread_func = utility::find_virtual_function_from_string_ref(game, L"RenderTexture_RenderThread");
+    std::optional<uintptr_t> render_texture_render_thread_func{};
+    if (ue6_stock) {
+        uintptr_t rdg{};
+        if (!sdk::discovery::read_slot(memory, vtable, 16, rdg)) { return false; }
+        render_texture_render_thread_func = rdg;
+    } else {
+        render_texture_render_thread_func = utility::find_virtual_function_from_string_ref(game, L"RenderTexture_RenderThread");
+    }
 
     // Seems more robust than simply just checking the vtable index.
     m_uses_old_rendertarget_manager = *stereo_view_offset_index <= 11 && !render_texture_render_thread_func;
@@ -18241,6 +18357,12 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
             selection.reason, selection.examined);
         return false;
     }
+    if (ue6_stock && (rendertexture_fn_vtable_index != 16 || selection.index != 18 ||
+            selection.kind != sdk::discovery::Accessor::this_plus_pointer || selection.embedded)) {
+        diagnostic.accepted = false;
+        diagnostic.reason = "ue6_stock_rtm_mismatch";
+        return false;
+    }
     auto render_target_manager_vtable_index = selection.index;
     auto get_render_target_manager_func_ptr = &((uintptr_t*)vtable)[render_target_manager_vtable_index];
     const bool is_4_11 = selection.ue411;
@@ -18273,7 +18395,7 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
 
     // While generally most of the time the stereo projection matrix func is the next one after the stereo view offset func,
     // it's not always the case. We can scan for a call to the tanf function in one of the virtual functions to find it.
-    for (auto i = 0; i < 10; ++i) {
+    for (auto i = 0; !ue6_stock && i < 10; ++i) {
         const auto potential_func = ((uintptr_t*)vtable)[calculate_stereo_projection_matrix_index + i];
         if (potential_func == 0 || IsBadReadPtr((void*)potential_func, 1) || utility::is_stub_code((uint8_t*)potential_func)) {
             continue;
@@ -18370,6 +18492,11 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
 
     m_has_double_precision = is_using_double_precision(stereo_view_offset_func) || is_using_double_precision(calculate_stereo_projection_matrix_func);
 
+    if (!m_has_double_precision && sdk::get_engine_version().is_validated_ue6()) {
+        m_has_double_precision = true;
+        SPDLOG_INFO("[UE6.0] Using source-defined double-precision view math");
+    }
+
     if (!m_has_double_precision && is_ue_5_0_to_5_3_runtime()) {
         // Large World Coordinates changed UE5's view math to double precision.
         // Optimized game thunks can hide that from the instruction heuristic.
@@ -18446,7 +18573,11 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
             if (!uevr::nascar::is_target()) {
                 namespace p = uevr::paradoxdrive_rhi;
                 const auto file_version_ms = sdk::get_file_version_info().dwFileVersionMS;
-                if (file_version_ms == ((5u << 16) | 8u)) {
+                if (ue6_stock) {
+                    // The first argument is an FRDGBuilder, not an RHI command
+                    // list. Let the existing direct frame path handle poses.
+                    m_render_texture_command_input.store(p::Input::UnverifiedRDG, std::memory_order_release);
+                } else if (file_version_ms == ((5u << 16) | 8u)) {
                     const auto module = utility::get_executable();
                     const auto base = reinterpret_cast<uintptr_t>(module);
                     const auto size = utility::get_module_size(module).value_or(0);
@@ -18667,7 +18798,7 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
         SPDLOG_INFO("Searching for GetDesiredNumberOfViews function...");
         std::optional<uint32_t> get_desired_number_of_views_index{};
 
-        for (auto i = 1; i < 20; ++i) {
+        for (auto i = ue6_stock ? 4 : 1; i < (ue6_stock ? 5 : 20); ++i) {
             auto func_ptr = &((uintptr_t*)vtable)[i];
 
             if (IsBadReadPtr((void*)*func_ptr, sizeof(void*))) {
@@ -18759,6 +18890,10 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
     // and just overwrite the engine's (null) stereo device pointer with our fake one.
     // It is very rare that this should need to be done.
     if (!active_stereo_device) {
+        if (ue6_stock) {
+            SPDLOG_ERROR("[UE6][Stereo] Device ownership changed during setup; no synthetic replacement");
+            return false;
+        }
         if (uevr::nascar::is_target()) {
             SPDLOG_ERROR("[NASCAR][CodePreserving] Real stereo device was not initialized; refusing undersized synthetic object");
             return false;
@@ -18828,6 +18963,10 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
                 // instead of crashing while cloning a transient startup object.
                 SPDLOG_WARN("[StrikersClub] Stereo shadow vtable was not safely writable; keeping original vtable");
             }
+        } else if (ue6_stock) {
+            // Preserve both engine vptrs. The normal slot hooks are already
+            // installed; do not clone 100 entries from a much shorter table.
+            SPDLOG_INFO("[UE6][Stereo] Retaining original device and manager tables");
         } else {
             static std::vector<uintptr_t> shadow_vtable{};
             auto& vtable = *(uintptr_t**)*active_stereo_device;
@@ -18860,6 +18999,11 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
         m_nascar_synced_redraw_validated.store(synced_redraw_valid, std::memory_order_release);
         SPDLOG_INFO("[NASCAR][CodePreserving][Synced] Viewport Draw callable validation={}; no Draw inline/destructor hook", synced_redraw_valid);
         m_prefer_slate_thread_for_session = true;
+    } else if (ue6_stock) {
+        if (!setup_view_extensions() || !hook_game_viewport_client()) {
+            SPDLOG_ERROR("[UE6][Stereo] Required extension or client Draw unavailable");
+            return false;
+        }
     } else {
         setup_view_extensions();
         hook_game_viewport_client();
@@ -19196,11 +19340,11 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_27() {
     m_fallback_vtable[IS_STEREO_ENABLED_ON_NEXT_FRAME_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // IsStereoEnabledOnNextFrame
     m_fallback_vtable[ENABLE_STEREO_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // EnableStereo
 
-    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) { 
+    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
         return g_hook->adjust_view_rect(stereo, index, x, y, w, h);
     }; // AdjustViewRect
 
-    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] = 
+    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] =
     +[](FFakeStereoRendering* stereo, const int32_t view_index, Rotator<float>* view_rotation, const float world_to_meters, Vector3f* view_location) {
         return g_hook->calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location);
     }; // CalculateStereoViewOffset
@@ -19220,7 +19364,7 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_27() {
         return g_hook->calculate_stereo_projection_matrix(stereo, out, view_index);
     }; // CalculateStereoProjectionMatrix
 
-    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] = 
+    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] =
     +[](FFakeStereoRendering* stereo, FRHICommandListImmediate* rhi_command_list, FRHITexture2D* backbuffer, FRHITexture2D* src_texture, double window_size) {
         return g_hook->render_texture_render_thread(stereo, rhi_command_list, backbuffer, src_texture, window_size);
     };
@@ -19380,11 +19524,11 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_22() {
     m_fallback_vtable[IS_STEREO_ENABLED_ON_NEXT_FRAME_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // IsStereoEnabledOnNextFrame
     m_fallback_vtable[ENABLE_STEREO_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // EnableStereo
 
-    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) { 
+    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
         return g_hook->adjust_view_rect(stereo, index, x, y, w, h);
     }; // AdjustViewRect
 
-    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] = 
+    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] =
     +[](FFakeStereoRendering* stereo, const int32_t view_index, Rotator<float>* view_rotation, const float world_to_meters, Vector3f* view_location) {
         return g_hook->calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location);
     }; // CalculateStereoViewOffset
@@ -19404,7 +19548,7 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_22() {
         return g_hook->calculate_stereo_projection_matrix(stereo, out, view_index);
     }; // CalculateStereoProjectionMatrix
 
-    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] = 
+    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] =
     +[](FFakeStereoRendering* stereo, FRHICommandListImmediate* rhi_command_list, FRHITexture2D* backbuffer, FRHITexture2D* src_texture, double window_size) {
         return g_hook->render_texture_render_thread(stereo, rhi_command_list, backbuffer, src_texture, window_size);
     };
@@ -19517,11 +19661,11 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_18() {
     m_fallback_vtable[IS_STEREO_ENABLED_ON_NEXT_FRAME_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // IsStereoEnabledOnNextFrame
     m_fallback_vtable[ENABLE_STEREO_INDEX] = +[](FFakeStereoRendering* stereo) -> bool { return g_hook->is_stereo_enabled(stereo); }; // EnableStereo
 
-    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) { 
+    m_fallback_vtable[ADJUST_VIEW_RECT_INDEX] = +[](FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
         return g_hook->adjust_view_rect(stereo, index, x, y, w, h);
     }; // AdjustViewRect
 
-    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] = 
+    m_fallback_vtable[CALCULATE_STEREO_VIEW_OFFSET_INDEX] =
     +[](FFakeStereoRendering* stereo, const int32_t view_index, Rotator<float>* view_rotation, const float world_to_meters, Vector3f* view_location) {
         return g_hook->calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location);
     }; // CalculateStereoViewOffset
@@ -19541,7 +19685,7 @@ bool FFakeStereoRenderingHook::nonstandard_create_stereo_device_hook_4_18() {
         return g_hook->calculate_stereo_projection_matrix(stereo, out, view_index);
     }; // CalculateStereoProjectionMatrix
 
-    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] = 
+    m_fallback_vtable[RENDER_TEXTURE_RENDER_THREAD_INDEX] =
     +[](FFakeStereoRendering* stereo, FRHICommandListImmediate* rhi_command_list, FRHITexture2D* backbuffer, FRHITexture2D* src_texture, double window_size) {
         return g_hook->render_texture_render_thread(stereo, rhi_command_list, backbuffer, src_texture, window_size);
     };
@@ -19893,6 +20037,10 @@ void FFakeStereoRenderingHook::ue59_planar_reflection_setup_hook(const void* vie
 }
 
 bool FFakeStereoRenderingHook::hook_game_viewport_client() try {
+    if (sdk::get_engine_version().is_unvalidated_ue6()) {
+        SPDLOG_WARN_ONCE("[UE6][Draw] Unsupported engine layout; leaving viewport Draw untouched");
+        return false;
+    }
     if (uevr::nascar::is_target()) {
         if (m_nascar_draw.active()) { return true; }
         if (!uevr::nascar::is_validated_build()) { return false; }
@@ -20741,7 +20889,11 @@ void FFakeStereoRenderingHook::viewport_draw_hook(void* viewport, bool should_pr
 
     auto call_orig = [&]() {
         ZoneScopedN("FViewport::Draw");
-        g_hook->m_viewport_draw_hook.call(viewport, should_present);
+        if (sdk::get_engine_version().major == 6) {
+            g_hook->m_viewport_draw_hook.call(viewport);
+        } else {
+            g_hook->m_viewport_draw_hook.call(viewport, should_present);
+        }
     };
 
     if (!g_framework->is_game_data_intialized()) {
@@ -22271,8 +22423,36 @@ void FFakeStereoRenderingHook::mib_chase_draw_hud_hook(void* hud) {
         eye.width, eye.height, window.width, window.height);
 }
 
+namespace {
+bool ue6_viewport_owns_client(const void* viewport, const void* dispatch, const void* client) {
+    const auto field = sdk::discovery::relative_address(reinterpret_cast<uintptr_t>(viewport), uevr::ue60::client_member);
+    const auto* engine = sdk::UEngine::get();
+    const auto property = engine ? engine->get_property_data(L"GameViewport") : nullptr;
+    const void* owner{};
+    const void* live{};
+    return field && safe_read_value(*field, owner) && owner == dispatch &&
+        safe_read_value(reinterpret_cast<uintptr_t>(property), live) && live == client;
+}
+
+std::optional<uintptr_t> ue6_standalone_viewport_draw(uintptr_t site) {
+    using namespace uevr::ue60;
+    DWORD64 image{};
+    const auto entry = RtlLookupFunctionEntry(site, &image, nullptr);
+    if (!entry || image != reinterpret_cast<uintptr_t>(utility::get_executable()) ||
+        entry->EndAddress <= entry->BeginAddress || entry->EndAddress - entry->BeginAddress != direct_function_size ||
+        site != image + entry->BeginAddress + direct_return_offset) { return {}; }
+    DrawEvidence proof{};
+    if (!safe_read_value(image + entry->BeginAddress, proof.entry) || !safe_read_value(site - 24, proof.dispatch) ||
+        !owns_direct_draw(sdk::ue6::DrawLayout::direct, direct_function_size, direct_return_offset, proof)) { return {}; }
+    return image + entry->BeginAddress;
+}
+}
+
 void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewportClient* viewport_client, sdk::FViewport* viewport, sdk::FCanvas* canvas, void* a4) {
     ZoneScopedN(__FUNCTION__);
+    uintptr_t standalone_site{};
+    auto* const raw_viewport = viewport;
+    auto* const raw_canvas = canvas;
 
     if (uevr::nascar::is_target()) {
         const auto base = uevr::nascar::image_base();
@@ -22307,6 +22487,36 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             uobject_this_adjustment);
         g_hook->call_game_viewport_draw_original(draw_dispatch_this, viewport, canvas, a4);
         return;
+    }
+
+    if (sdk::get_engine_version().major == 6) {
+        ULONG_PTR low{}, high{};
+        GetCurrentThreadStackLimits(&low, &high);
+        const auto frame = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+        const auto decoded = frame >= low && frame < high && GameThreadWorker::get().is_same_thread()
+            ? sdk::ue6::decode_draw(reinterpret_cast<uintptr_t>(raw_viewport), reinterpret_cast<uintptr_t>(raw_canvas),
+                frame, high,
+                [](uintptr_t p, void* out, size_t size) { return sdk::discovery::read_process(nullptr, p, out, size); },
+                sdk::FViewport::matches_ue6_draw_viewport)
+            : std::nullopt;
+        sdk::UGameViewportClient* live_client{};
+        const auto* engine = decoded ? sdk::UEngine::get() : nullptr;
+        const auto viewport_property = engine ? engine->get_property_data(L"GameViewport") : nullptr;
+        if (!decoded || !safe_read_value(reinterpret_cast<uintptr_t>(viewport_property), live_client) ||
+            live_client != uobject_viewport_client) {
+            g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
+            return;
+        }
+        // Contexts belong to the current engine render frame. Do not cache
+        // one, replay it, or infer a standalone Draw from its client signature.
+        if (decoded->layout == sdk::ue6::DrawLayout::direct) {
+            standalone_site = reinterpret_cast<uintptr_t>(_ReturnAddress());
+        }
+        viewport = reinterpret_cast<sdk::FViewport*>(decoded->viewport);
+        canvas = reinterpret_cast<sdk::FCanvas*>(decoded->canvas);
+        SPDLOG_INFO_ONCE("[UE6][Draw] Verified live viewport/canvas while forwarding the original {} arguments",
+            decoded->layout == sdk::ue6::DrawLayout::direct ? "direct" :
+                decoded->layout == sdk::ue6::DrawLayout::frame_context ? "frame + viewport + canvas" : "viewport + canvas");
     }
 
     g_hook->m_game_viewport_client_draw_observed.store(true, std::memory_order_release);
@@ -22413,9 +22623,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 MibHudDraw draw{viewport, canvas};
                 auto* const previous = std::exchange(mib_hud_draw, &draw);
                 utility::ScopeGuard restore{[&] { mib_hud_draw = previous; }};
-                g_hook->call_game_viewport_draw_original(draw_dispatch_this, viewport, canvas, a4);
+                g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
             } else {
-                g_hook->call_game_viewport_draw_original(draw_dispatch_this, viewport, canvas, a4);
+                g_hook->call_game_viewport_draw_original(draw_dispatch_this, raw_viewport, raw_canvas, a4);
             }
         }
 
@@ -22544,8 +22754,31 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
         g_hook->queue_nascar_synced_redraw();
     }
 
+    const bool ue6_draw = sdk::get_engine_version().major == 6;
+    if (ue6_draw && in_engine_tick && vr->requests_synced_draw()) {
+        const auto accepted = g_hook->m_ue6_direct_return.load(std::memory_order_acquire);
+        if (accepted && standalone_site != accepted) {
+            g_hook->m_ue6_direct_return.store(0, std::memory_order_release);
+            g_hook->m_synced_draw_lifecycle_generation.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (standalone_site && !accepted && g_hook->m_hooked_game_engine_tick && !g_hook->m_viewport_draw_hook) {
+            static uintptr_t attempted_site{};
+            if (standalone_site != attempted_site && ue6_viewport_owns_client(viewport, draw_dispatch_this, uobject_viewport_client)) {
+                attempted_site = standalone_site;
+                if (const auto draw = ue6_standalone_viewport_draw(standalone_site)) {
+                    const auto direct = +[](void* self) { FFakeStereoRenderingHook::viewport_draw_hook(self, false); };
+                    g_hook->m_viewport_draw_hook = safetyhook::create_inline(reinterpret_cast<void*>(*draw), direct);
+                    if (g_hook->m_viewport_draw_hook) {
+                        g_hook->m_ue6_direct_return.store(standalone_site, std::memory_order_release);
+                        SPDLOG_INFO("[UE6][Synced] Verified standalone viewport redraw; no borrowed frame arguments");
+                    }
+                }
+            }
+        }
+    }
+
     // Perform synced eye rendering (synced AFR)
-    if (!uevr::nascar::is_target() && in_engine_tick && vr->is_using_synchronized_afr()) {
+    if (!ue6_draw && !uevr::nascar::is_target() && in_engine_tick && vr->is_using_synchronized_afr()) {
         static bool hooked_viewport_draw = false;
 
         // Hook for FViewport::Draw
@@ -22629,8 +22862,15 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
 
             // Ghost Fix validates its UObject ownership in the scene-view remap path.
             // It must not veto the synchronized second draw and defer one eye to a later game tick.
-            const auto viewport_draw = (void (*)(void*, bool))g_hook->m_viewport_draw_hook.target();
-            viewport_draw(viewport, true);
+            if (ue6_draw) {
+                if (!standalone_site || standalone_site != g_hook->m_ue6_direct_return.load(std::memory_order_acquire) ||
+                    !ue6_viewport_owns_client(viewport, draw_dispatch_this, uobject_viewport_client) ||
+                    !sdk::FViewport::matches_ue6_draw_viewport(reinterpret_cast<uintptr_t>(viewport))) { return; }
+                reinterpret_cast<void (*)(void*)>(g_hook->m_viewport_draw_hook.target())(viewport);
+            } else {
+                const auto viewport_draw = (void (*)(void*, bool))g_hook->m_viewport_draw_hook.target();
+                viewport_draw(viewport, true);
+            }
 
             const auto method = current_vr->get_synced_sequential_method();
 
@@ -23144,6 +23384,42 @@ struct SceneViewExtensionAnalyzer {
         return true;
     }
 
+    static std::optional<uevr::ue60::FamilyEvidence> observe_ue6_family(uintptr_t family, uint32_t frame_offset,
+        sdk::ue6::ExtensionLayout layout)
+    {
+        return uevr::ue60::read_family(family, frame_offset, layout,
+            [](uintptr_t p, void* out, size_t bytes) { return sdk::discovery::read_process(nullptr, p, out, bytes); },
+            [](uintptr_t p) {
+                uintptr_t table{}, function{};
+                return safe_read_value(p, table) && safe_read_value(table, function) &&
+                    utility::get_module_within(table).has_value() &&
+                    utility::get_module_within(function).has_value() && is_executable_process_range(function, 1);
+            });
+    }
+
+    static bool validate_ue6_family(uintptr_t family, uint32_t frame_offset) {
+        return observe_ue6_family(family, frame_offset, sdk::ue6::ExtensionLayout::november).has_value();
+    }
+
+    static void observe_december_ue6_family(uint32_t slot, uintptr_t family) {
+        using enum sdk::ue6::ExtensionLayout;
+        static uevr::ue60::DecemberFrameProof proof{};
+        const auto offset = proof.observe(slot == 4, [&](uint32_t candidate) {
+            return observe_ue6_family(family, candidate, december);
+        });
+        if (!offset || !sdk::ue6::extension_mapping(index_0_called, is_active_this_frame_index, 4, 8, *offset)) {
+            return;
+        }
+        has_found_begin_render_viewfamily = true;
+        begin_render_viewfamily_index = 4;
+        pre_render_viewfamily_renderthread_index = 8;
+        frame_count_offset = *offset;
+        sdk::FSceneViewFamily::set_frame_count_offset(frame_count_offset);
+        SPDLOG_INFO("[UE6][ViewExtension] Validated December render callbacks and matching scene/target, FrameNumber=0x{:x}",
+            frame_count_offset);
+        setup_view_extension_hook();
+    }
+
     template<int N>
     static bool analysis_dummy_stage1(ISceneViewExtension* extension, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
         if (ue59_discovery_rejected) { return false; }
@@ -23178,6 +23454,14 @@ struct SceneViewExtensionAnalyzer {
             }
 
             SPDLOG_INFO("[Stage 1] Found most called index to be {} with {} calls", max_index, max_count);
+
+            if (sdk::get_engine_version().major == 6 &&
+                (!sdk::get_engine_version().is_validated_ue6() ||
+                 sdk::ue6::extension_layout(max_index) == sdk::ue6::ExtensionLayout::unsupported)) {
+                ue59_discovery_rejected = true;
+                SPDLOG_ERROR("[UE6][ViewExtension] Unreviewed active slot {}; callbacks remain inactive", max_index);
+                return false;
+            }
 
             if (sdk::ue59::is_runtime() && (!sdk::ue59::reviewed_runtime() || max_index != sdk::ue59::extension_active_slot)) {
                 ue59_discovery_rejected = true;
@@ -23234,6 +23518,18 @@ struct SceneViewExtensionAnalyzer {
         }
 
         std::scoped_lock _{dummy_mutex};
+
+        if (sdk::get_engine_version().major == 6 &&
+            (sdk::ue6::extension_layout(is_active_this_frame_index) == sdk::ue6::ExtensionLayout::unsupported ||
+             (N != 4 && N != sdk::ue6::extension_pre_render(sdk::ue6::extension_layout(is_active_this_frame_index))))) {
+            return false;
+        }
+
+        if (sdk::get_engine_version().major == 6 &&
+            sdk::ue6::extension_layout(is_active_this_frame_index) == sdk::ue6::ExtensionLayout::december) {
+            if constexpr (N == 4 || N == 8) { observe_december_ue6_family(N, N == 4 ? a2 : a3); }
+            return false;
+        }
 
         if constexpr (N == uevr::ue521::view_extension::begin_slot) {
             observe_ue521_source_family(a2, reinterpret_cast<uintptr_t>(_ReturnAddress()),
@@ -23308,6 +23604,7 @@ struct SceneViewExtensionAnalyzer {
                     const auto b = *(uint32_t*)&((uint8_t*)view_family_a2)[i];
 
                     if (b == a + 1 && a >= 10) { // rule out really low frame counts (this could be something else)
+                        if (sdk::get_engine_version().major == 6 && !validate_ue6_family(view_family_a2, i)) { continue; }
                         if (func.frame_count_a2 + 1 == b) {
                             SPDLOG_DEBUG("[A2] Function index {} Found frame count offset at {:x}, ({})", N, i, b);
 
@@ -23334,6 +23631,8 @@ struct SceneViewExtensionAnalyzer {
                                 if (func.times_frame_count_correct_a2 >= 50 && 
                                     func_next->times_frame_count_correct_a3 >= 50 && 
                                     func.frame_count_offset_a2 == func_next->frame_count_offset_a3 &&
+                                    (sdk::get_engine_version().major != 6 || sdk::ue6::extension_mapping(index_0_called,
+                                        is_active_this_frame_index, N, next_index, i)) &&
                                     std::abs((int32_t)func.frame_count_a2 - (int32_t)func_next->frame_count_a3) <= 3) // In some games, the frame delta is really high but the same offset (so, it's wrong)
                                 {
                                     SPDLOG_INFO("Found final frame count offset at {:x}", i);
@@ -23368,6 +23667,7 @@ struct SceneViewExtensionAnalyzer {
                     const auto b = *(uint32_t*)&((uint8_t*)view_family_a3)[i];
 
                     if (b == a + 1 && a >= 10) { // rule out really low frame counts (this could be something else)
+                        if (sdk::get_engine_version().major == 6 && !validate_ue6_family(view_family_a3, i)) { continue; }
                         if (func.frame_count_a3 + 1 == b) {
                             SPDLOG_DEBUG("[A3] Function index {} Found frame count offset at {:x} ({})", N, i, b);
                             ++func.times_frame_count_correct_a3;
@@ -23821,6 +24121,9 @@ bool SceneViewExtensionAnalyzer::validate_cached_discovery(void** original_vtabl
 }
 
 bool SceneViewExtensionAnalyzer::try_apply_cached_discovery(void** original_vtable) {
+    // Same-version main snapshots changed callback order. Re-prove the live
+    // callback/family relationship rather than trusting an October cache.
+    if (sdk::get_engine_version().major == 6) { return false; }
     if (!is_ue_5_7_or_newer()) {
         return false;
     }
@@ -24525,6 +24828,13 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
     }
 
     update_init_offsets();
+
+    // A 6.0.0 label alone cannot select a writable initializer. A capture or
+    // mono view can arrive before a primary stereo view proves the layout.
+    if (sdk::get_engine_version().major == 6 &&
+        !sdk::FSceneViewInitOptionsBase::get_layout_snapshot()->stereo_pass) {
+        return g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
+    }
 
     // Days Gone reports a non-engine file version, so the generic UESDK
     // version fallback selects the UE4.20+ tail for this customized UE4.11
@@ -27775,11 +28085,15 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
             view_family->set_render_target(original_target);
             g_hook->invalidate_native_stereo_frame_packet(NativeStereoFixState::FailedClosed, reason);
             SPDLOG_WARNING_EVERY_N_SEC(2,
-                "[{}][NativeStereoFix] Keeping the original packed eye pair: {}", sdk::ue59::is_runtime() ? "UE5.9" : "UE5.8", reason);
+                "[{}][NativeStereoFix] Keeping the original packed eye pair: {}",
+                sdk::get_engine_version().major == 6 ? "UE6" : sdk::ue59::is_runtime() ? "UE5.9" : "UE5.8", reason);
             call_original();
         };
         const auto memory = sdk::discovery::process_memory();
         const auto layout = sdk::FSceneViewFamily::get_layout_snapshot();
+        if (sdk::get_engine_version().major == 6) {
+            fail_closed("UE6 render-thread family copy/ownership needs matching binary validation"); return;
+        }
         static const bool renderer_proven = sdk::ue59::reviewed_runtime()
             ? g_hook->m_render_module_begin_render_viewfamily_hook.original_bytes().size() <= 0x2a &&
                 uevr::ue59_native::renderer_layout(memory, g_hook->m_render_module_begin_render_viewfamily_hook.target_address())
@@ -28920,7 +29234,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
 
     // NASCAR uses its validated heap-object renderer adapter. Do not repeatedly
     // attempt an image hook that its code-preserving protection rejects.
-    const bool needs_begin_rendering_viewfamilies_hook = uevr::nascar::needs_generic_renderer_hook(
+    const bool needs_begin_rendering_viewfamilies_hook =
+        sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major) && uevr::nascar::needs_generic_renderer_hook(
         uevr::nascar::is_target(), vr->is_native_stereo_fix_enabled(),
         false, vr->is_splitscreen_compatibility_enabled());
 
@@ -30248,7 +30563,11 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
     // Usually this isn't an issue, but some games can leave a valid HMDDevice or XRSystem laying around for whatever reason
     // If this isn't cleaned up, the game will crash because it tries to gather view extensions from the existing device
     // and the view extensions it gathered will cause a crash when calling them. also the HMD device itself can cause a crash, it's not actually initialized.
-    if (*(void**)potential_hmd_device != nullptr) {
+    const bool ue6_stock = sdk::get_engine_version().is_validated_ue6();
+    if (ue6_stock && !ue6_engine_ready(reinterpret_cast<uintptr_t>(engine), s_stereo_rendering_device_offset)) {
+        return false;
+    }
+    if (!ue6_stock && *(void**)potential_hmd_device != nullptr) {
         // Double check that we're actually replacing a pointer and not an integer or something
         if (!IsBadReadPtr(*(void**)potential_hmd_device, sizeof(void*))) {
             SPDLOG_INFO("Found an existing HMDDevice or XRSystem, nullifying it...");
@@ -30273,7 +30592,7 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
 
     // Add a vectored exception handler that catches attempted dereferences of a null XRSystem or HMDDevice
     // The exception handler will then patch out the instructions causing the crash and continue execution
-    AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS exception) -> LONG {
+    if (!ue6_stock) AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS exception) -> LONG {
         if (uevr::nascar::is_target()) { return EXCEPTION_CONTINUE_SEARCH; }
         static std::vector<Patch::Ptr> xrsystem_patches{};
         static std::unordered_set<uintptr_t> ignored_addresses{};
@@ -31034,6 +31353,7 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
     // so the view extensions are a TArray and not a TWeakPtr<TArray>
     if (!m_rendertarget_manager_embedded_in_stereo_device) {
         if (view_extensions_tweakptr.reference == nullptr) {
+            if (ue6_stock) { return false; }
             view_extensions_tweakptr.allocate_naive(use_game_allocator);
         }
     }
@@ -31303,6 +31623,12 @@ std::optional<uintptr_t> avowed_engine_owned_stereo_table(uintptr_t constructor)
 }
 
 std::optional<uintptr_t> FFakeStereoRenderingHook::locate_fake_stereo_rendering_vtable() {
+    if (sdk::get_engine_version().major == 6) {
+        if (!sdk::get_engine_version().is_validated_ue6()) { return {}; }
+        const auto& proof = ue6_stock_stereo();
+        if (!proof) { return {}; }
+        return proof->primary;
+    }
     static std::optional<uintptr_t> cached_result{};
 
     if (cached_result) {
@@ -31442,6 +31768,30 @@ std::optional<uintptr_t> FFakeStereoRenderingHook::locate_active_stereo_renderin
     if (!fake_stereo_device_vtable) {
         SPDLOG_ERROR("Failed to locate fake stereo rendering device vtable, cannot verify stereo rendering device is setup.");
         return std::nullopt;
+    }
+
+    if (sdk::get_engine_version().major == 6) {
+        const auto& proof = ue6_stock_stereo();
+        if (!proof || proof->primary != *fake_stereo_device_vtable) { return {}; }
+        const auto memory = sdk::discovery::process_memory();
+        const auto fixed = proof->member ? proof->member : s_stereo_rendering_device_offset;
+        if (fixed) {
+            const auto device = uevr::ue60::live_stereo(memory, engine, fixed, *proof);
+            if (device) { s_stereo_rendering_device_offset = fixed; }
+            return device;
+        }
+        // Only the separate constructor needs a bounded, one-time search.
+        std::optional<uintptr_t> found{};
+        uintptr_t member{};
+        for (uintptr_t i = 0x100; i <= 0x1ff0; i += sizeof(void*)) {
+            if (const auto device = uevr::ue60::live_stereo(memory, engine, i, *proof)) {
+                if (found) { return {}; }
+                found = device;
+                member = i;
+            }
+        }
+        if (found) { s_stereo_rendering_device_offset = member; }
+        return found;
     }
 
     if (s_stereo_rendering_device_offset != 0) {
@@ -31624,6 +31974,25 @@ bool FFakeStereoRenderingHook::attempt_runtime_inject_stereo() {
     if (engine == nullptr) {
         SPDLOG_ERROR("Failed to locate GEngine, cannot inject stereo rendering device at runtime.");
         return false;
+    }
+
+    if (sdk::get_engine_version().major == 6) {
+        if (!sdk::get_engine_version().is_validated_ue6() || !ue6_stock_stereo()) {
+            SPDLOG_ERROR("[UE6][Stereo] Unrecognized stock device layout; not installing stereo hooks");
+            return false;
+        }
+        if (!locate_active_stereo_rendering_device()) {
+            SPDLOG_ERROR("[UE6][Stereo] No verified engine-owned stereo device. Launch with -emulatestereo");
+            return false;
+        }
+        if (!ue6_engine_ready(reinterpret_cast<uintptr_t>(engine), s_stereo_rendering_device_offset) ||
+            !sdk::UGameViewportClient::get_draw_function()) {
+            SPDLOG_ERROR("[UE6][Stereo] Could not verify XR ownership, extension registry or viewport client");
+            return false;
+        }
+        SPDLOG_INFO("[UE6][Stereo] Engine-owned {} stereo device at member +0x{:x}",
+            ue6_stock_stereo()->member ? "inlined" : "standalone", s_stereo_rendering_device_offset);
+        return true;
     }
 
     if (everwind_is_current_game()) {
@@ -32637,7 +33006,7 @@ __forceinline void FFakeStereoRenderingHook::render_texture_render_thread(FFakeS
         if (rhi_command_list) {
             SPDLOG_INFO_ONCE("[UE5.8][RHICommandList] Unwrapped RenderTexture RDG +0xc0; retaining live Root +0x28 ownership validation");
         } else {
-            SPDLOG_WARN_ONCE("[UE5.8][RHICommandList] RDG command list unverified/unavailable; using direct frame assignment and retrying next callback");
+            SPDLOG_WARN_ONCE("[RenderTexture][RHICommandList] RDG command list unverified/unavailable; using direct frame assignment and retrying next callback");
         }
     }
     g_hook->get_slate_thread_worker()->execute(rhi_command_list);
@@ -34024,7 +34393,21 @@ bool ue56_promote_source_matched_slate_scene_output(
     return true;
 }
 
+std::optional<uevr::ue60::DecodedInput> read_ue6_slate_input(void* candidate, void* renderer) {
+    std::array<uint8_t, sizeof(uevr::ue60::SlateInputPrefix)> bytes{};
+    if (!sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(candidate), bytes.data(), bytes.size())) { return {}; }
+    return uevr::ue60::decode_sdr_input(bytes, renderer);
+}
+
 bool try_read_ue55_slate_draw_inputs(void* candidate, void* renderer, UE55SlateDrawWindowPassInputsHead& out) {
+    if (uevr::compat::get().slate_input_layout == uevr::compat::SlateInputLayout::UE60) {
+        const auto decoded = read_ue6_slate_input(candidate, renderer);
+        if (!decoded) { return false; }
+        const auto& input = decoded->prefix;
+        if (!is_readable_process_range(reinterpret_cast<uintptr_t>(input.window), sizeof(void*))) { return false; }
+        out = {input.renderer, input.window_element_list, input.window, static_cast<sdk::FViewportInfo*>(input.viewport_info)};
+        return true;
+    }
     if (!is_readable_process_range((uintptr_t)candidate, sizeof(UE55SlateDrawWindowPassInputsHead))) {
         return false;
     }
@@ -34041,6 +34424,24 @@ bool try_read_ue55_slate_draw_inputs(void* candidate, void* renderer, UE55SlateD
 bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out,
     uevr::ue59_slate::InputLayout ue59_layout = uevr::ue59_slate::InputLayout::unobserved)
 {
+    if (uevr::compat::get().slate_input_layout == uevr::compat::SlateInputLayout::UE60) {
+        const auto decoded = read_ue6_slate_input(candidate, renderer);
+        if (!decoded) { return false; }
+        const auto& input = decoded->prefix;
+        if (!is_readable_process_range(reinterpret_cast<uintptr_t>(input.window), sizeof(void*)) ||
+            !is_readable_process_range(reinterpret_cast<uintptr_t>(input.viewport_info), sizeof(void*))) { return false; }
+        out = {};
+        out.renderer = input.renderer;
+        out.window_element_list = input.window_element_list;
+        out.window = input.window;
+        out.viewport_info = static_cast<sdk::FViewportInfo*>(input.viewport_info);
+        out.cursor_position = {input.cursor.x, input.cursor.y};
+        out.scene_view_rect = {{input.scene_rect.min.x, input.scene_rect.min.y}, {input.scene_rect.max.x, input.scene_rect.max.y}};
+        out.viewport_scale_ui = input.ui_scale;
+        SPDLOG_INFO_ONCE("[UE6.0][SlateUI] Validated unique {} SDR input prefix; HDR/screenshot ownership is unchanged",
+            decoded->layout == uevr::ue60::InputLayout::november ? "November screenshot-aware" : "October");
+        return true;
+    }
     if (sdk::ue59::is_runtime()) {
         if (!sdk::ue59::reviewed_runtime()) { return false; }
         const auto size = uevr::ue59_slate::prefix_size(ue59_layout);
@@ -38788,6 +39189,37 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     sdk::ISlateViewport* slate_viewport = nullptr; // UE5.5+
     UE55SlateDrawWindowPassInputsHead ue55_inputs{};
     UE55SlateDrawWindowPassInputs ue55_inputs_full{};
+
+    if (sdk::get_engine_version().major == 6) {
+        // Stock UE6 returns outputs via RDX, with GraphBuilder in R8 and Inputs
+        // in R9. Neither the graph nor sret storage is an RHI command list.
+        const auto previous_inside = g_hook->m_inside_slate_draw_window;
+        const auto previous_thread = g_hook->m_slate_draw_window_thread_id;
+        utility::ScopeGuard restore{[&] {
+            g_hook->m_inside_slate_draw_window = previous_inside;
+            g_hook->m_slate_draw_window_thread_id = previous_thread;
+        }};
+        g_hook->m_inside_slate_draw_window = false;
+        if (uevr::compat::get().slate_input_layout != uevr::compat::SlateInputLayout::UE60 ||
+            !try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full)) {
+            SPDLOG_WARNING_EVERY_N_SEC(10, "[UE6.0][SlateUI] Input/HDR profile not validated; preserving the original draw");
+            return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+        }
+        const auto vr = VR::get();
+        auto* rtm = g_hook->get_render_target_manager();
+        const auto extent = ue55_get_slate_expected_extent(ue55_inputs_full);
+        const bool redirect = is_validated_ue58_slate_ui_runtime() && vr && vr->is_hmd_active() &&
+            !vr->is_stereo_emulation_enabled() && rtm && extent;
+        if (redirect) {
+            g_hook->note_stable_slate_draw();
+            g_hook->attempt_hook_ue58_slate_output_texture_register();
+            rtm->request_dedicated_ui_target(extent->width, extent->height);
+            rtm->ensure_dedicated_ui_target(0);
+            g_hook->m_inside_slate_draw_window = true;
+            g_hook->m_slate_draw_window_thread_id = GetCurrentThreadId();
+        }
+        return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
+    }
 
     if (stupid_never_dies_dx12_runtime()) {
         // Never feed this title's RDG builder or input packet into the legacy

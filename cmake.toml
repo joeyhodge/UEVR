@@ -356,6 +356,18 @@ add_test(NAME input-hook-installation-tests COMMAND input-hook-installation-test
 set_tests_properties(input-hook-installation-tests PROPERTIES TIMEOUT 60)
 """
 
+[target.ue6-source-profile-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/UE6SourceProfileTests.cpp"]
+include-directories = ["src/", "dependencies/submodules/UESDK/src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["bddisasm"]
+cmake-after = """
+add_test(NAME ue6-source-profile-tests COMMAND ue6-source-profile-tests)
+add_test(NAME ue6-snapshot-tests COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/tests/UE6SnapshotTests.ps1")
+"""
+
 [target.ue59-native-d3d11-tests]
 condition = "compatibility-policy-tests"
 type = "executable"

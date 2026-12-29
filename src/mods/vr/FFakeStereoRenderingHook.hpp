@@ -1163,6 +1163,10 @@ public:
 
     bool is_in_viewport_client_draw() const;
 
+    bool ue6_direct_redraw_ready() const {
+        return m_ue6_direct_return.load(std::memory_order_acquire) != 0;
+    }
+
     bool is_ignoring_next_viewport_draw() const {
         return m_ignore_next_viewport_draw;
     }
@@ -1943,6 +1947,7 @@ private:
     bool m_wants_texture_recreation{false};
     bool m_has_view_extension_hook{false};
     bool m_has_game_viewport_client_draw_hook{false};
+    std::atomic_uintptr_t m_ue6_direct_return{0};
     std::atomic_bool m_game_viewport_client_draw_observed{false};
     std::atomic_bool m_bodycam_scene_target_rebuild_requested{false};
     bool m_attempted_hook_bodycam_scene_viewport_init_rhi{false};

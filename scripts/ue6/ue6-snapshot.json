@@ -1,0 +1,1650 @@
+{
+  "schemaVersion": 3,
+  "reviewedOn": "2026-12-28",
+  "target": {
+    "name": "UE6 main December 28 refresh",
+    "archiveCommit": "5a9b364d7d6477a8c5bddd1b4ce4767d3d19f47a",
+    "archiveSha256": "7A4E895B3F8A6D7B61A5ACC75DFB3788816DD198B9957917C8EF3FF3456C817A",
+    "version": {
+      "major": 6,
+      "minor": 0,
+      "patch": 0
+    }
+  },
+  "baseline": {
+    "name": "UE6 main December refresh",
+    "archiveCommit": "ffd3351f15f1415fcb2b995d59004a8ec727193a",
+    "archiveSha256": "F79909C21E67A490A5635E992587800EF94183814DEC45DFAE9CE2D9E64DFFB2",
+    "version": {
+      "major": 6,
+      "minor": 0,
+      "patch": 0
+    }
+  },
+  "historicalUE5Baseline": {
+    "archiveCommit": "dcc331c30ec045ba3ba7e25f36490a0b988649f5",
+    "version": {
+      "major": 5,
+      "minor": 8,
+      "patch": 1
+    }
+  },
+  "control": {
+    "name": "UE5.9 release branch source control",
+    "archiveCommit": "60fc3e4e6a170c6e354de3f23caf760f6816511f",
+    "archiveSha256": "5C99B669CA951382BC19C283568B33B2BCA265CF5619729BB54BFEEB6382E949",
+    "version": {
+      "major": 5,
+      "minor": 9,
+      "patch": 0
+    }
+  },
+  "verification": {
+    "packagedRuntimeVerified": false,
+    "hmdVerified": false,
+    "nativeFixPrivateRendererAuthorized": false
+  },
+  "files": [
+    {
+      "severity": "critical",
+      "area": "engine-version-boundary",
+      "path": "Engine/Build/Build.version",
+      "targetSha256": "fca02d910724985fd1d51015ca0f27947fcb86a3facd50679db2763a2c9120af",
+      "baselineSha256": "fca02d910724985fd1d51015ca0f27947fcb86a3facd50679db2763a2c9120af"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-xrbase",
+      "path": "Engine/Plugins/Runtime/XRBase/Source/XRBase/Public/XRTrackingSystemBase.h",
+      "targetSha256": "6e94cc9fb3ef1ad9c80c0b94d6f93b2521ca733da8f7019f52e2a980e3283457",
+      "baselineSha256": "ec431db45dcb8f8309c68f0088b94609a07b9884c6b88893c7630b764d50313b"
+    },
+    {
+      "severity": "support",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Shaders/Shared/ViewDefinitions.h",
+      "targetSha256": "70873b04a256de3f4ec8d492b7c17dfc1d8ce01a20e5413c67dfa9248c7b863e",
+      "baselineSha256": "076d22980213a5b20e677ad57eb765048adce4433810ca2ba8e679a6197fe0a5"
+    },
+    {
+      "severity": "critical",
+      "area": "consolemanager",
+      "path": "Engine/Source/Runtime/Core/Private/HAL/ConsoleManager.cpp",
+      "targetSha256": "8f6decd4e5ce26223b0bed3638205ac41c5c3687cec1008199c20cc8cad67fdf",
+      "baselineSha256": "8ffd6255be2c6ebd280a83d761dd4ae49f5f22ec05fcb0029ba4b71f865c06c0"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Private/HAL/ConsoleManager.h",
+      "targetSha256": "0230625db6ad82a4ff271eee768a63d50cdf005274f6c005ed11b8857a53e294",
+      "baselineSha256": "ad2f23b09778106016092feb10417160fad6599d532a9f3fed41f5283fafffe3"
+    },
+    {
+      "severity": "critical",
+      "area": "unrealnames",
+      "path": "Engine/Source/Runtime/Core/Private/UObject/UnrealNames.cpp",
+      "targetSha256": "efaf260abec4cbaf6c2709b7a56de38b958e6ff503cbad013dcb41777f2956b8",
+      "baselineSha256": "42a7659b8430d136843ecd03e14f18f97244c6ef480e77b4c4870266a5a3413b"
+    },
+    {
+      "severity": "critical",
+      "area": "colorspace",
+      "path": "Engine/Source/Runtime/Core/Public/ColorManagement/ColorSpace.h",
+      "targetSha256": "1113fd7180b5a1d74f3f06c422e99e94349cc71b69feb36ac7ef9c02b5683953",
+      "baselineSha256": "f802682c49fa2559dbe724c12208bf6f785175903e7fa954a6159bee2c4240fb"
+    },
+    {
+      "severity": "critical",
+      "area": "modular-show-flags",
+      "path": "Engine/Source/Runtime/Core/Public/Containers/BitArray.h",
+      "targetSha256": "b22993101e94d449d65d127ad52b118221dcb90ce2bb43a20f16824749d99770",
+      "baselineSha256": "1ea6e0fa990939b70fde77d2e16697fb5cd1658db44b56a659be0c82e7775e86"
+    },
+    {
+      "severity": "critical",
+      "area": "modular-show-flags",
+      "path": "Engine/Source/Runtime/Core/Public/Containers/ContainerAllocationPolicies.h",
+      "targetSha256": "5c20283f3df150af600d52b6097c743e30f95fe001ef9837d6b6b580facee121",
+      "baselineSha256": "688f4df9dd09cb6d783f9aed87c7bafb49aa30127042b9600b07a607c882de6b"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/GenericPlatform/GenericPlatform.h",
+      "targetSha256": "b60937a74592c807a5e739d2e6f3fd39b49eb23aa5dc774f81c5c515a17e294a",
+      "baselineSha256": "dd929ba2a337424120b04daf97bc8772a8584389fcafe35614bdb674204defa9"
+    },
+    {
+      "severity": "critical",
+      "area": "genericplatformmisc",
+      "path": "Engine/Source/Runtime/Core/Public/GenericPlatform/GenericPlatformMisc.h",
+      "targetSha256": "669ebdccabb1ceef1f1a5330aebfb5141a5be51868a573fa5918ccaaec71adfb",
+      "baselineSha256": "ef20e378d778e7468a0661700466dac3323ba3107d019c60ae65b8260a36251d"
+    },
+    {
+      "severity": "critical",
+      "area": "console-variable-vtable",
+      "path": "Engine/Source/Runtime/Core/Public/HAL/IConsoleManager.h",
+      "targetSha256": "d3335a04dfe3bf25faec2ecca8c50ad0283334a602ebcf9cbbc621ed032808ca",
+      "baselineSha256": "d91ee67191afc579ba5938e7309aeb66a00cf5cad6c2530a9221ffedea0dab39"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/HAL/PlatformAtomics.h",
+      "targetSha256": "f856d34c5c631439841dd4940f69a34e3b41573f7b2c5c7ac5fa281889f8beef",
+      "baselineSha256": "8986994047cb1ab1a532fabd02431beecc50afeb8e8e88e803cf654ecd451fb0"
+    },
+    {
+      "severity": "support",
+      "area": "color-types",
+      "path": "Engine/Source/Runtime/Core/Public/Math/Color.h",
+      "targetSha256": "2f156a172557f258a70ade2c5cbb90995d34de6714f71e28238180aad43eabe1",
+      "baselineSha256": "425424df1ecc792f4ad2cb0787dfc46c78b1b4cf5b05af30b24ab6786a64e82c"
+    },
+    {
+      "severity": "critical",
+      "area": "int-point-return-abi",
+      "path": "Engine/Source/Runtime/Core/Public/Math/IntPoint.h",
+      "targetSha256": "be7098219d45142d994bc04f4e892042c04e5fb730c0da247ce355a707049eb5",
+      "baselineSha256": "ddc3d2b62a045c35cc45e1aebdaf7b87eea9a9d1e97ca7a9890aad5197e8b29a"
+    },
+    {
+      "severity": "critical",
+      "area": "view-math-precision",
+      "path": "Engine/Source/Runtime/Core/Public/Math/Matrix.h",
+      "targetSha256": "66569a2dcf8300b0adbb72e38be11367a744230d21d10ae86cdac7e5b0efc39d",
+      "baselineSha256": "7b27537ced7512abcbbd25dee25aafd1f08321b2e785ab3b4cf02a9fa0f2b03c"
+    },
+    {
+      "severity": "critical",
+      "area": "view-math-precision",
+      "path": "Engine/Source/Runtime/Core/Public/Math/Vector.h",
+      "targetSha256": "b80112dd1abdaf64846f5ceb00cafde53ac2e897f283d22a04b001a95e6839c5",
+      "baselineSha256": "54b589d2d0d6062dcfb3d0f00d7d89aed8bec40758711e60e51b7e5fee559d5d"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/Build.h",
+      "targetSha256": "c1f31bc0fb2ab8adee740b6a6f25c34ec4ce299a8501d572f9db6ca086e4c39f",
+      "baselineSha256": "235f348365815d1d8b82ef8609409b57c56c208a2048201ef16e8aa384b0c0c3"
+    },
+    {
+      "severity": "critical",
+      "area": "engine-version-encoding",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/EngineVersion.h",
+      "targetSha256": "3e5a902ff96f94e57047eed7b001cff751b8ae4791e14c46e23628876e51ef35",
+      "baselineSha256": "b42317b4daa119cde85ab0b77f6de551d8c77765d359f44bddde0af080941408"
+    },
+    {
+      "severity": "critical",
+      "area": "view-math-types",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/LargeWorldCoordinates.h",
+      "targetSha256": "61df494f512aae3f0a0b535308bf8ecd9d6e62410506903b44834ed0874e6df6",
+      "baselineSha256": "b6632e332b7f497e9833cfa68d45daf1e48d9b226bbf80b39081647f9dfe3892"
+    },
+    {
+      "severity": "critical",
+      "area": "memstack",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/MemStack.h",
+      "targetSha256": "3e3fad16b72e1781003c2bb9356e49c06a2167a1ec1d3baa2338853ce2cf1afd",
+      "baselineSha256": "8db356b6b9e5c9728f9c07d24dd6018037b1407ac3b6dec0450f66f1d15960b8"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/MemStackBase.h",
+      "targetSha256": "13b6a1a9b9cad6af48f2070a960d6770e9f189223338fa4d912ad7e161b74502",
+      "baselineSha256": "a3bc0d6d77f6b5fc5c6c259da344067657afd2d58b4f3139d6edc046f20f734e"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/Optional.h",
+      "targetSha256": "745267726621927da265e35d0952cd709fa4aa0e468ac15675c1bde08d3f6ac7",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Core/Public/Misc/PageAllocator.h",
+      "targetSha256": "73dd799ba893be5fd9a59da2b2675b0cd1d296f72f7b77e59fdfe46c7f6cf0aa",
+      "baselineSha256": "e284011497c96ba5825b7a6dbdfaa731e84d743598c801a217558343990bc03d"
+    },
+    {
+      "severity": "critical",
+      "area": "pixel-format-enum",
+      "path": "Engine/Source/Runtime/Core/Public/PixelFormat.h",
+      "targetSha256": "fc508c478599d9836b187fb0764d531861ad1b17fcfb1fcbc2b9c70f206eac15",
+      "baselineSha256": "e31146589788f71db8caf1fc285593acbf4aeb51536376f9767e28bd029256f2"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/Serialization/MemoryLayout.h",
+      "targetSha256": "528ec0d0ca287bfa4d4e7ae6ef09b39a231db81d07179cd4ff2ec1b90f08456a",
+      "baselineSha256": "a218a355503089c94765867e2e55a8b1ad2aff99ee105b8bdac7fbeeb4e36559"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/Templates/RefCounting.h",
+      "targetSha256": "eb7eaf42055f5f725ab8bbcf794748c426a8fe95310d6b7de67802141640d4ba",
+      "baselineSha256": "1bbbce5157973d9e5112289d5d75ec8eb6db2ae99576a71d838ba0226efd8b9c"
+    },
+    {
+      "severity": "critical",
+      "area": "fname-layout",
+      "path": "Engine/Source/Runtime/Core/Public/UObject/NameTypes.h",
+      "targetSha256": "9f82a86e99c4f9e73412a269646d73bed46a0c028a0a02c9c39ff2531af3ca2e",
+      "baselineSha256": "a1f87582c9cf423e1f729fc74757054fdddb58f5fc226ba7e42eb306f3d95c6b"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/UObject/StrongObjectPtrTemplates.h",
+      "targetSha256": "3ef05d59b1996622fafda80d4331fee59d206ff670097dbb40247ae48adabff6",
+      "baselineSha256": "87163a759b21020b1bd931443268616987965c8cb95acc7b6308d9127ab5f3e8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/Windows/WindowsPlatform.h",
+      "targetSha256": "c248e621c590692a2c171ab9d1f68538a617d64665b1996ccbadaac7d75da5a8",
+      "baselineSha256": "1efc44d84b2bc0853a4b0f0b129cc593e20d04b05e18c4a7afd3c8d201550a52"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Public/Windows/WindowsPlatformCompilerSetup.h",
+      "targetSha256": "bdc5dd17d117adc9a1513096ac811bd09fd851f07519a417c0bbc527f073d528",
+      "baselineSha256": "dd3d6468df9dc6c51a963982b3698f86ee793b451d59da6ce10ae0525cb5802c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-core",
+      "path": "Engine/Source/Runtime/Core/Tests/HAL/ConsoleManagerTest.cpp",
+      "targetSha256": "74a4c9cf156dc7220fb088dec5457df24a8aa2e9c465666c63cfb2e6565f6b37",
+      "baselineSha256": "4ef2a3c85cf1165cc26b61d594606d9027fd694cc515633de16d26bcb5f14f4a"
+    },
+    {
+      "severity": "critical",
+      "area": "garbagecollection",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/GarbageCollection.cpp",
+      "targetSha256": "f4118dcc46049395ed2676ccfd1b446c64f2c67ffff22f3d0a3657496140b8eb",
+      "baselineSha256": "c5b51a06935ee985448a8e64281043f0375c49a36381a93d91c09d18864d10c5"
+    },
+    {
+      "severity": "critical",
+      "area": "obj",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/Obj.cpp",
+      "targetSha256": "12d3b4f5789b438cbbf80cddb61c7dd3c4a8051a2f239fb70f3f6b6930aa17d3",
+      "baselineSha256": "741ee96d533a06303e17c7a9b16876c615e50ec1774dbbdf5318084b8c8342c1"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/ObjectHandleIndex.cpp",
+      "targetSha256": "525f78ef454d57c96ab066785b7bea2a7d0b3d2fa777bca9e7d40119271a4e96",
+      "baselineSha256": "5a64fba500fce5dc9100d36f8ac48562e6a4c75cad0ea8ed46351d0fa9187f3b"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/ObjectHandlePrivate.h",
+      "targetSha256": "98630c219a7690d133d9b8e4f07de78346e99b8cbf5ef25f5980065ca8d4cdaf",
+      "baselineSha256": "0a70fcb9af0d7894836534c5fc2c2ec07ffae88154eb67df149c0ceb3cfc3349"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/ObjectHandleTracking.cpp",
+      "targetSha256": "f87297feb21d58bfc5843a6d3395223ba28a499dffe921122a2467b322addefc",
+      "baselineSha256": "7b07f327dce22b9ddcce71ce2fa9527d093456f30e150e13a667491f9603fb51"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/ScriptCore.cpp",
+      "targetSha256": "f9ffb88c66942048d722085246e84357cd5c5796084d9cde1a14e66d362b0483",
+      "baselineSha256": "642c4387811c17c99092a5d9993abcdfe145b23d22b0a80d29e0118cfa517519"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/UObjectArray.cpp",
+      "targetSha256": "4976cc7100b06d73f5e3e5e42b787f55daba6de249adec60ef068aeb91c2a652",
+      "baselineSha256": "0683b050d1d06bce4f66af48f0845f79c08cea44a1c21efbb736cda615347cac"
+    },
+    {
+      "severity": "critical",
+      "area": "uobjectbase",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/UObjectBase.cpp",
+      "targetSha256": "7ebeba586d5de101dec3321d3ecc5d5a5a4bcd17f155de330e528f7aa38ff385",
+      "baselineSha256": "b5a2c4bff3d31726049df5f3c1de5e5ed3ae335ec6a3c053ffdeff2c379ef77c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/UObjectGlobals.cpp",
+      "targetSha256": "11745e9c127d2816d8e2ddd308d61f667c4a5421bf58a73d3fb7d9b63364d4ac",
+      "baselineSha256": "a4a9795349ac43aae2b14d0d44a9d9735a822e6451620bae582eb0abe8b2c6c5"
+    },
+    {
+      "severity": "critical",
+      "area": "reflected-property-layout",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/UnrealType.cpp",
+      "targetSha256": "ed3bfe395f872e1b6ca39afb3677181a36ee29b91f8bb330b2eecc7ed1bfb4bc",
+      "baselineSha256": "54725b6ebc1ffe693eb6929a2393c4191d5b749b233718430425056a1e7e2b65"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Private/UObject/WeakObjectPtr.cpp",
+      "targetSha256": "59a04602bb4a9ecff665b6d8028a48ed7bcf40bc973a72b67511458edd441aef",
+      "baselineSha256": "1bd980081e4e24310677434ddb4aa2474b072520cf79b7d90b74942865a10f11"
+    },
+    {
+      "severity": "critical",
+      "area": "class",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/Class.h",
+      "targetSha256": "e9a05ba5e5ffe914c9ff924a13ee9102872beee140c7512fda322a8f83b6d0c3",
+      "baselineSha256": "f9c0b431db75e83601d7de124031eef461aa0898fbe2f0576fbcf9ebd68ab329"
+    },
+    {
+      "severity": "critical",
+      "area": "ffield-layout",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/Field.h",
+      "targetSha256": "5c8c6ef25080d2bde32e3590f64c6850f95c14b1fff96b35399f6af996eccaba",
+      "baselineSha256": "27518ecddada0b795bd7f097303a8e30dc12199d7642262ac8c6e7f00a5c5882"
+    },
+    {
+      "severity": "critical",
+      "area": "object",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/Object.h",
+      "targetSha256": "acfab7890795af3bd67c985121358b38bd8526f6577bdcf5a2a830866b5202df",
+      "baselineSha256": "e3bc04fd7b18ba67f5a17bf8e164b0876030091183c5dcec623a947e8bd077b7"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectHandle.h",
+      "targetSha256": "cd1f58dd818b5d27e22d4cbaa0ed5f2264a5edd93d93ccb7204d13e9d71ec687",
+      "baselineSha256": "7c2d5e77831b2b5215258c1fe1753f02f8727d2f86a25b6211474978999a382d"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectHandleTracking.h",
+      "targetSha256": "593980a87288baf4d555f8854f2f42e2623e83771b019639a6ac1cb0f2fc5241",
+      "baselineSha256": "569d7ed4557f254b016e56d45c8975751769ef7caf6f92feb5798355a1b1edec"
+    },
+    {
+      "severity": "critical",
+      "area": "objectmacros",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectMacros.h",
+      "targetSha256": "9f7a47cebc1c7e8979887de0208a73793b24874ac55b47d95b031be5662c71bc",
+      "baselineSha256": "c71e20b49aa24c6ed6a9154ea2eea1d825387e4029073e606668fac9f12e7bac"
+    },
+    {
+      "severity": "critical",
+      "area": "objectptr",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectPtr.h",
+      "targetSha256": "14f61ee241a55fe9cca11b83da9a3c45fcb9d0f35de870a040eb83adf2d36bd8",
+      "baselineSha256": "5a8bff3e116307196d60a89faa368bed8ff012701ec4dfe4eef4d9bcfff2cee3"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/Script.h",
+      "targetSha256": "e0c23e09b930f254983ef2658f07bedd9408dc22e3943dd74f8eea983a303f8f",
+      "baselineSha256": "08611b79eaa370de72ca1877295cbfd82914e466c6c9c080aefa7d52471f3a66"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/StrongObjectPtr.h",
+      "targetSha256": "d91390e24af8f4fbdcd114f8a81947fe3958d4ea8ec42b56afad08b4fe7612ba",
+      "baselineSha256": "46af06b6b4a4f589fbc1997018b88668c406232f2dea36247b6630e8b3cb3ffa"
+    },
+    {
+      "severity": "critical",
+      "area": "uobject-array-layout",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/UObjectArray.h",
+      "targetSha256": "120684fcab57f65c35e745ed381a075e268b30e1cae7ea74e5d37be31716e2fe",
+      "baselineSha256": "7487e7959f4c355dd0640bef6e8baf42f30335e590ba16ee95da436b685a8fb8"
+    },
+    {
+      "severity": "critical",
+      "area": "uobjectbase",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/UObjectBase.h",
+      "targetSha256": "d7f2f0077e13287f5046d49a18814ff09c0bd5407a697205b6ad07e5ce4e4cbf",
+      "baselineSha256": "fe0d33f5059a116875d9f8215323879849428be9340394a369eaa84b8a7bf7ab"
+    },
+    {
+      "severity": "critical",
+      "area": "uobjectbaseutility",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/UObjectBaseUtility.h",
+      "targetSha256": "289197f592c15cd94da8ea0806b86725faed5860b5e419a1294f22513ee6b0ce",
+      "baselineSha256": "d7ae8f025d2e9e6a89674c1d637e6b5a438cb776c02a7e7aedae3df418e8b4d9"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/UObjectGlobals.h",
+      "targetSha256": "76b8f67cc7aacf0c3b1f9bfca54f0396ebea89af766f082c915d76d7ef234b48",
+      "baselineSha256": "30654bedb6d2cccb2f8c724304a1122601f463eceabee81e5dd2a8b521843580"
+    },
+    {
+      "severity": "critical",
+      "area": "fproperty-layout",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/UnrealType.h",
+      "targetSha256": "cf2ac030f062f8fdf06c874f2549c1b5b5fb508442c31c61b3bd457b9c69f0f4",
+      "baselineSha256": "5f1e4b24286044dd102420bcd9fbc3d4bacb149d56d7d968fc1de1dafab88720"
+    },
+    {
+      "severity": "critical",
+      "area": "weakobjectptr",
+      "path": "Engine/Source/Runtime/CoreUObject/Public/UObject/WeakObjectPtr.h",
+      "targetSha256": "b70883333fa13ed2b444834a64079a7ef17209d8606cf9e2f3dd6ecedf606fe9",
+      "baselineSha256": "c788ef6c9a14a26af08efa6004f7ac06f3260ec199df88fa65fe7f02c4fda1ec"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Tests/ObjectHandleTest.cpp",
+      "targetSha256": "53eac0cbb72eafa5705a55ce6ced2a5928fd6df71f8b94b781df8588986ebb46",
+      "baselineSha256": "fc00ba36d31f1ae2fc388f42bf63846d61a6b674a748b7897f226481d69668a6"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-coreuobject",
+      "path": "Engine/Source/Runtime/CoreUObject/Tests/Serialization/ArchiveUObjectObjectPtrTest.cpp",
+      "targetSha256": "ed4713c71980d9cc0521269c06931854ca6af8af086a720cce94cae2afcd76cc",
+      "baselineSha256": "9f5e222dce7ae5423851d23792e70b77119db7001d7daa916fce1afe1788ec2c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-d3d12rhi",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12RHIDefinitions.h",
+      "targetSha256": "3e07792a399f23b443c052f94c1ad6a93cb1009742ba7ef972b5f80111410f59",
+      "baselineSha256": "266105a2697aec1a9d7482819a1560124f2e686aaf89b9ebdd991002c43aa82d"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-d3d12rhi",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12Resources.cpp",
+      "targetSha256": "ab667b38550c35dbf37fefb79abdac92acb2920b737daf69260d4648d59f4390",
+      "baselineSha256": "0182b4040db8b96c591a9793a8f60ba01301ec784f0c4ce5efe17bb20396ad8a"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-d3d12rhi",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12Resources.h",
+      "targetSha256": "f6dabc303f523b9e7860a487d06effeb5fa22f9fe4728b3176145dcc4e86cc25",
+      "baselineSha256": "82754de9b9bbe8334d69e5fdb235159b1fbcfbe8997186f2f6064c6e90986584"
+    },
+    {
+      "severity": "critical",
+      "area": "d3d12texture",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12Texture.cpp",
+      "targetSha256": "a174e0957d38a4bb76fb2437601df20e269aa51b056fcc1756d718b4e0534a34",
+      "baselineSha256": "bb3486992a0c5bd2e950a0a25f11d500df0e395d8f4df34fc13c0e04adf52cd5"
+    },
+    {
+      "severity": "critical",
+      "area": "native-texture-vtable",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12Texture.h",
+      "targetSha256": "042aac6432d4cd56aee1127344374c954aac38b0f0592ac76de8befffab7571f",
+      "baselineSha256": "5c376f102871a9e9b607ebe821202ca1a471e3dbd8ab33d6ca2f4dd9ab9f869e"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-d3d12rhi",
+      "path": "Engine/Source/Runtime/D3D12RHI/Private/D3D12Viewport.cpp",
+      "targetSha256": "22fc704cad6a72cef608458ba77e4060c737a2773d3e18ee0cc77e575e871a74",
+      "baselineSha256": "d5c43301d97a4f325e815a1e0004ca654b6b17be562447e955659a065f651574"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/Components/SceneCaptureComponent.h",
+      "targetSha256": "980317b2434496f1e736cf65b61d7bbafa372a483fdaf804b8637c5526e72c64",
+      "baselineSha256": "8601a724c47ca4f9440bc261259b18f232ac8d26367313b1e66339cd5630d322"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/Components/SceneCaptureComponent2D.h",
+      "targetSha256": "6142dd52fe26d635b6c93af5b251e6da7afed204cc4b203304f34d1057341709",
+      "baselineSha256": "7cd1fdbfe154c4401753f4ebf5e80bc8806312c1e12f4f2c9fe34a1d6ecf2f5b"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/Engine/Engine.h",
+      "targetSha256": "de2e43a92a97a996d5ac05834aa1d091f1ac87eeee8b4e04da64f6a75426e2b0",
+      "baselineSha256": "f8e97d0a9c6ec43e59771908cf139b3b6a4d6b340733c8c41179003f6883d837"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/Engine/GameEngine.h",
+      "targetSha256": "bbf645fd82b21e7cc96b7c8d815e8f9204a488f7719a0eea6cf40f40c8ec5ccd",
+      "baselineSha256": "1f60031973a1cd7c1b71a435ad0f0e3e66ac7e73e90c20b93d90525d2f3a9d74"
+    },
+    {
+      "severity": "critical",
+      "area": "gameviewportclient",
+      "path": "Engine/Source/Runtime/Engine/Classes/Engine/GameViewportClient.h",
+      "targetSha256": "bf1e8813d60977038c3e28057c8a7fdb6f48d24e41939553b19f87b157d448b2",
+      "baselineSha256": "4adf0cdc91f0fd1b15f598a9727be4e99fddb221b5b1e09afd11256b0eb75e06"
+    },
+    {
+      "severity": "critical",
+      "area": "eye-viewstate-setup",
+      "path": "Engine/Source/Runtime/Engine/Classes/Engine/LocalPlayer.h",
+      "targetSha256": "08b27f3cac378b58402606aa5b975adb50e47712fc12577b4a1fe87f0eddf850",
+      "baselineSha256": "a7e961d47042182d8916f0d00bde4c803b7b123ab3395eb0224809dce1a9ce60"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/Engine/TextureRenderTarget2D.h",
+      "targetSha256": "fc556a65f36414db0536291f8d074df57b1894ce4abc6c5756cc75f11675612b",
+      "baselineSha256": "d0f35ca5977390fb29488d893961e703d67549943a23c4c2d501a77a158f20f8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Classes/GameFramework/PlayerController.h",
+      "targetSha256": "70bcbb65150790bdba8e53cfa92efebd452144ef09967e7a5ff9f76cbaff53f2",
+      "baselineSha256": "b5147f4fa3e05b98f6f2d0f2237fde0dd04ac5787d451ece66dc8511a57c2cc9"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/Components/SceneCaptureComponent.cpp",
+      "targetSha256": "73434997d6888008c78868754894bf3582ea7d01bde36cf68b3164198212ca7c",
+      "baselineSha256": "33cd78e63e41e4b57dc6c46e0951866c3ec579448d561f96a76318883d302abc"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/GameEngine.cpp",
+      "targetSha256": "2008c8aa25fa6aa88d8582915d1894a82a784c43113c15bf87110106d9b1172e",
+      "baselineSha256": "af0723daa3efe3779aec3174f7cdc3135e35b2c008841566a38e928351ed55f8"
+    },
+    {
+      "severity": "critical",
+      "area": "gameviewportclient",
+      "path": "Engine/Source/Runtime/Engine/Private/GameViewportClient.cpp",
+      "targetSha256": "67e501efacad01585d20feda74157a790bf04305c9fe9048ff0da20d779456a8",
+      "baselineSha256": "8766419cbc9095de1f37cb6ad7e7d9206e78c24a8ded85fbd1c868e760e3365d"
+    },
+    {
+      "severity": "critical",
+      "area": "localplayer-world-bound-eye-states",
+      "path": "Engine/Source/Runtime/Engine/Private/LocalPlayer.cpp",
+      "targetSha256": "c5fb7721aa0048f66e53507e0d51c654d4a380bf08151f46902167e1558510e4",
+      "baselineSha256": "3ea2f66a9f1dc2debe5777098c323eb6259ba5833849c9ba1dab677657f8d205"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/PlayerController.cpp",
+      "targetSha256": "df835e1ee122a7b709629f6cda88102fd936e9a09687917f849056951194d8b0",
+      "baselineSha256": "be2d05aaba1b459391fe0ec02a5513324c4f47109f4911579c64ffe36e44eafb"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/SceneView.cpp",
+      "targetSha256": "e17f0aa54b3ef4e65c552be49ea3cdc7a1f68f687c332ee8ba52e26b20a74f61",
+      "baselineSha256": "f696c19d27f98ef2cb65390686f932018ff9568ae28c0845e1daf2f7bdd7c699"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/SceneViewExtension.cpp",
+      "targetSha256": "e8ae23207115296c345195b71c34b25119dd13ea86a95db2469bd4ff641406d2",
+      "baselineSha256": "43a97d1def3e8c80f5c450816563c62228cb02dfe2a8ec1851fa3f75c060d808"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/SceneViewExtensionContext.cpp",
+      "targetSha256": "0b1468e92c9cad9436425cfa48177050f844ca083e72e3135eea171a27e87e5e",
+      "baselineSha256": "bb545b12cb5079fbefb9fdc89c86822cf573e4ff4eecf0a03f2e5535216c83f9"
+    },
+    {
+      "severity": "critical",
+      "area": "localplayer-world-bound-eye-states",
+      "path": "Engine/Source/Runtime/Engine/Private/SceneViewStateReference.cpp",
+      "targetSha256": "e0a24e95df63204044eb1f892116e4aa50879c01480e61587f0f396c08d41bba",
+      "baselineSha256": "44786aa23674ff12a2224230f25d7afa8e12a8264d9cba4a759a953eb44a7dc5"
+    },
+    {
+      "severity": "support",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Engine/Private/ShowFlags.cpp",
+      "targetSha256": null,
+      "baselineSha256": "412b9d9b3133f6f47199b8b63e1ce2558f192f2b67be77b46aa9ab8df1ce1f6a"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/Slate/SceneViewport.cpp",
+      "targetSha256": "5c84678964d0a408e1334f0553af23109d4f453410b57a2c89d162160b87c9ff",
+      "baselineSha256": "14a8bf9f7925031f1d64852eeef03a645387d931a635f48480e827fc1439a0ed"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/StateStream/Annotation/AnnotationEntity.cpp",
+      "targetSha256": "fa01e6a27272834983443de79871474b5322554f24ee1d6eab7c542d98718b66",
+      "baselineSha256": "c0fd4953d45a8e4bace0d11d9c63c9d9f76faa3392a912d3a028297b430122ee"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/StateStream/StateStreamStatRenderer.cpp",
+      "targetSha256": "28958975eea286266608dd7fb2710a55e4dad09841bc4d4f889fe4eebc185608",
+      "baselineSha256": "f271843452fc2ca741d8f01393bc0357e85b97f7b97d22530cd0e88e4394fc28"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/StateStream/StateStreamSubsystem.cpp",
+      "targetSha256": "e4d3699665652e8a2553bb43373140c10538b8562455e53438fd259750c979af",
+      "baselineSha256": "ee1d9058473f44366a3594d0a9a94dcb5fc069f5171803cb30b5c29850b3c320"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/TextureRenderTarget2D.cpp",
+      "targetSha256": "9cc78b24a937a55729bc5e2162a5ee5623ee065f42237919b22b6043e6febca7",
+      "baselineSha256": "97376171bc4eb939b8f61e0014eb351749e5a778710f32d49ce25866d02c95b8"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-draw-abi",
+      "path": "Engine/Source/Runtime/Engine/Private/UnrealClient.cpp",
+      "targetSha256": "d2679c7a63cf074265f888767b1a16db24fe5ede67f81b5e6ff88b9fa4338255",
+      "baselineSha256": "a4b92dc2cb216eb895cf50c8b2b3041fb7d953c44389120c790b477aa9747b02"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Private/UnrealEngine.cpp",
+      "targetSha256": "64a1971957c9e4a4b52fa66d72b2d37c49c368015461acebc27cf3424ec4b657",
+      "baselineSha256": "ef77f9f3ba80d2caae14c8234f1c8d9ac45d137d0c1c57e0ed1acf97f9de15fd"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/CanvasTypes.h",
+      "targetSha256": "3f357675623fe780442749e57a879d40ff9aa65503edf084039f91e04c6be78b",
+      "baselineSha256": "b525740658e5eec1f45ec4bb90cbed163f3542ad76312f1193a0400eec4a6331"
+    },
+    {
+      "severity": "critical",
+      "area": "view-family-frame-layout",
+      "path": "Engine/Source/Runtime/Engine/Public/GameTime.h",
+      "targetSha256": "20e431432894fe6ff5e6295fcd44f6514b3f2a6226b6fd13b0dd56001b01d3e0",
+      "baselineSha256": "59b5e4f1bf65fd92497390be9a0bf5d1196b8738e86b6174b6119122dc17e23a"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneInterface.h",
+      "targetSha256": "44af47b639e7b11a99bd8ef0b2923845ee4787b809d5c9bb875d11e3c017ee9b",
+      "baselineSha256": "5a21a00fbaf884b8019f6d51f4a688cea170aa9391b897025f557b7d25311ac2"
+    },
+    {
+      "severity": "critical",
+      "area": "scene-view-layout",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneView.h",
+      "targetSha256": "a61d3c6784f22fb96ab4c9f7528048d8814abb6a134efcaa9887d14a1f435e93",
+      "baselineSha256": "e47465372c8e48eec76e23af6420887238eb6ade34a1e21d9b3681ef9d61e11f"
+    },
+    {
+      "severity": "critical",
+      "area": "scene-view-extension-vtable",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneViewExtension.h",
+      "targetSha256": "1193fad298b2aff4689aa8763e14505bdcab8c9e61a14f4461545aa7130cedae",
+      "baselineSha256": "095665bb2a840668947f8f9d784a698acfd80972afc632173bce7de84134ef67"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneViewExtensionContext.h",
+      "targetSha256": "dc7da1cf4d47d64918ded759df618dd82e611bc642d1f346f2874e49643a2e26",
+      "baselineSha256": "990243dd74700d5957307efc17a42fcde89df34dbf636bc559af6316a1c496d2"
+    },
+    {
+      "severity": "support",
+      "area": "scene-view-owner",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneViewOwner.h",
+      "targetSha256": null,
+      "baselineSha256": "8fcfa61c2d6c6e93fcb5952e1bfe26aa668770dd9793b5eefa3415c67ccde3c0"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneViewProjectionData.h",
+      "targetSha256": null,
+      "baselineSha256": "5fcc4b7aee1269740f0dbf68fe967fcd76e2616708e8b22b5b55d3c34c66cb78"
+    },
+    {
+      "severity": "critical",
+      "area": "localplayer-world-bound-eye-states",
+      "path": "Engine/Source/Runtime/Engine/Public/SceneViewStateReference.h",
+      "targetSha256": "ccd73c809b3967d1b2e03c45018edef10bef1e79fbec21db1d6c0931fa7f163d",
+      "baselineSha256": "5ea4008d5e38a66ea02bc7eac5d002010cb9a73956aec268dc9aae64c189bb26"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Engine/Public/ShowFlags.h",
+      "targetSha256": null,
+      "baselineSha256": "8d4682a18ee5915bda47e18a8b6d3fcb7a92a2d6fc16e08a903ba28c524aa0d8"
+    },
+    {
+      "severity": "critical",
+      "area": "sceneviewport",
+      "path": "Engine/Source/Runtime/Engine/Public/Slate/SceneViewport.h",
+      "targetSha256": "bae3c05c47cdf0bbdc21c5f3bfa50a4152b2169a1e7c25958d6bff17876d61ab",
+      "baselineSha256": "40f12d641d3738334c931837bc661a90ee6f26ae9b97257b7d4fad5b10798cf3"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/Annotation/AnnotationComponents.h",
+      "targetSha256": "7620b423c76c4b85a315519fd78b4f0b22a0e169ce433d1561d8a1e4fc3674b5",
+      "baselineSha256": "b1694ccc1520979d2832ecb0e13d2b9ae0146c214a4cf63d45e7655d0d9c2896"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/Annotation/AnnotationEntity.h",
+      "targetSha256": "2f1a25f2f0353d218a4c09df10d83349bf2ab81219854527fe1d1c6cba53b8fa",
+      "baselineSha256": "248b349256bc0bc7eec0af4ae191ba9db39629480ffd7c431b920df722802388"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/SkyAtmosphereStateStream.h",
+      "targetSha256": null,
+      "baselineSha256": "811d219b0feb5418f0e3a92519079f189823486992834e649a80961945662f01"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/StateStreamGameInterface.h",
+      "targetSha256": "1f23fab665f330aee7f73718095e644dff9f7b7b908ca758405063c08ea3115c",
+      "baselineSha256": "ada8cf36c32b2a0117b2bf5e5296d151553e45c715ffca0b0e21f6b040ce2f03"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/StateStreamStatRenderer.h",
+      "targetSha256": "3955ce2976596b66ad3d4738610e6050987b752279bdda5687d3d0933e91a208",
+      "baselineSha256": "471b4cfee58c260e60d64b7600566b5de89853dcd4b3faed316d3d87bdd317ef"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/StateStreamSubsystem.h",
+      "targetSha256": "86b2a7658d02dcaed1d9df4009340ed9a2dca0c7deef5868607d0bb748b9c790",
+      "baselineSha256": "baa99f11c7dccd8ca953d6a6d944051eed1bc2dc1d14bfc3bc45c4b016ee2ed2"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-engine",
+      "path": "Engine/Source/Runtime/Engine/Public/StateStream/StateStreamTypes.h",
+      "targetSha256": null,
+      "baselineSha256": "00acd62d54c5fe7621919d26dfff7b3befbcecc58d04390d59ef47e359d8f246"
+    },
+    {
+      "severity": "critical",
+      "area": "render-target-manager-vtable",
+      "path": "Engine/Source/Runtime/Engine/Public/StereoRenderTargetManager.h",
+      "targetSha256": "35d2163fd700ffb88515cf89e1415291f3a03260beddb7d8c75dcfb9199ac37a",
+      "baselineSha256": "591867c821ff718bb1a5ee7a5e93543e595bb7e3d8d4cd854e4c2dd0e3cd4249"
+    },
+    {
+      "severity": "critical",
+      "area": "stereo-rendering-vtable",
+      "path": "Engine/Source/Runtime/Engine/Public/StereoRendering.h",
+      "targetSha256": "672aa9fc525f5eb85c33c2cd15cd961ea2f4984cc724e9e2bdf0bebe0f865c41",
+      "baselineSha256": "6f323fe3824a0aebe548ce08f52e0b2e95c93a921d319e2e75a5a37ccc42df22"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-render-target-vtables",
+      "path": "Engine/Source/Runtime/Engine/Public/UnrealClient.h",
+      "targetSha256": "f76b241a28f86d26c93c371495479affc4b2629241939456a7a7b70d260c9c6c",
+      "baselineSha256": "96487ac72b1c63eb399342847f1937152f48dbb541302e6e28b875975bf1b15f"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-draw-abi",
+      "path": "Engine/Source/Runtime/Engine/Public/ViewportClient.h",
+      "targetSha256": "376ad96a815795785266e27f6c282c451c49f3cb9acd35af510493ee0c3f84b4",
+      "baselineSha256": "1af8689a62a1a40a7907833db3ff73abf9f11cac333e65501313da3501a3cc05"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-headmounteddisplay",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Private/HeadMountedDisplayModule.cpp",
+      "targetSha256": "82916adf20edc607dfd599444fb9b67361e05bbcc3320cb34c1f87b15bf799ae",
+      "baselineSha256": "a89c3e1bfcac24c462937b4cd51999aae9092e20012fce90372ba9314265d1e3"
+    },
+    {
+      "severity": "support",
+      "area": "stereo-pass-types",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/HeadMountedDisplayTypes.h",
+      "targetSha256": "d4a1c7e9099371f9d909094dc09b90ce4d43b98e3c9118064db891bbb3e8c9cb",
+      "baselineSha256": "fae3497be40cd7d800620792d9de8d618c59a9dc4cdd449ad7390012a0da6a6d"
+    },
+    {
+      "severity": "critical",
+      "area": "hmd-vtable",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/IHeadMountedDisplay.h",
+      "targetSha256": "1f107d1ca0502a08c32600eafa2309ca594878220c9c6ee5f9f16474be91ff50",
+      "baselineSha256": "059bb77ae45b4a821c44ec68e0837457322154c681ff722f410b62628ce27cb3"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-headmounteddisplay",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/IIdentifiableXRDevice.h",
+      "targetSha256": "0947459502e89a85b297d87555f0a7d8d00bcacde33f6bef06292216aa8a4d42",
+      "baselineSha256": "0365f2fac0eb19d9be7068ae3e2efee72cd3f6e077091f610012c8484b28f205"
+    },
+    {
+      "severity": "critical",
+      "area": "ixrcamera",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/IXRCamera.h",
+      "targetSha256": "f855ef815bccd514cbb497f46f64ac126383fa17e60fd83a7c7c30dd57c69c72",
+      "baselineSha256": "43e2cae4add6bf711928fd96dac9a683fb9fe251e60b44109a6eb51c2f432919"
+    },
+    {
+      "severity": "critical",
+      "area": "xr-tracking-vtable",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/IXRTrackingSystem.h",
+      "targetSha256": "7755bc3434b6f51dd4e4a2fcbccd4d03425a46b499dcec12d5410ff06a8b4cd1",
+      "baselineSha256": "0ba3cd81cd236e5dc4dc4d422d7ce17dfab10877b7b48fb5fb96d0b48126cb89"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-headmounteddisplay",
+      "path": "Engine/Source/Runtime/HeadMountedDisplay/Public/MotionControllerComponent.h",
+      "targetSha256": "722d4622477af9e0a08de9e0ce421e584e5df801933f9fdda5c135babbf2c242",
+      "baselineSha256": "2c6d699b8931afe611ca2fb45a319a75ad698ceff34a353b36643d7e25531995"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rhi",
+      "path": "Engine/Source/Runtime/RHI/Private/DynamicRHI.cpp",
+      "targetSha256": "43dc5458eee755e7140bf4f78cfaaffd74fc24adaeff12af96cfb523f40ac6f3",
+      "baselineSha256": "dc499e8297273680321e0e5bea724385bdf93854907cb29f06fd819eaf84c03d"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rhi",
+      "path": "Engine/Source/Runtime/RHI/Private/RHICommandList.cpp",
+      "targetSha256": "d762f745d909b5ad30f5f0388a9ed03089d3d65d2d84ec80300d3994e1ed1105",
+      "baselineSha256": "bea91f80a13a76a9b97993da529ea77f5dc0352d376377ab4cf5705eaf86cc11"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-resource-ownership",
+      "path": "Engine/Source/Runtime/RHI/Private/RHIResources.cpp",
+      "targetSha256": "976d19468d47d43871f2429a7cb72a806c740185416422686de5964d77377f6d",
+      "baselineSha256": "2d692ffe926c8ccd7f27502b89d97d91aeb066292db3ba4cf5c59c11dade1264"
+    },
+    {
+      "severity": "critical",
+      "area": "dynamicrhi",
+      "path": "Engine/Source/Runtime/RHI/Public/DynamicRHI.h",
+      "targetSha256": "2f7285394a643b5bd30de0b06f4f161b2bc825b79c169e2bb822804fa178a560",
+      "baselineSha256": "f32068c6bdc906e62d2597d03f65f6d917e45c553a7997d04846a35320b4e0a9"
+    },
+    {
+      "severity": "critical",
+      "area": "gpu-mask-storage",
+      "path": "Engine/Source/Runtime/RHI/Public/MultiGPU.h",
+      "targetSha256": "3f7d87fc711731b7f5721ab3a4441ac54b6293d68c4deb4e6c56f974e9de8e30",
+      "baselineSha256": "74077d30c97162febcf7c404a1bea6c558d2128b2ca227de955b50cda89ad452"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rhi",
+      "path": "Engine/Source/Runtime/RHI/Public/RHIAccess.h",
+      "targetSha256": "e1724236936e4636337f6ce733aba1fc5f39587ac5f26e98574ab2ea6d6196c3",
+      "baselineSha256": "a50a2df5edd58244c9db623a92cd474e21ee43ea65e0c8ba9c39c96cc84a36c4"
+    },
+    {
+      "severity": "critical",
+      "area": "rhi-command-list-layout",
+      "path": "Engine/Source/Runtime/RHI/Public/RHICommandList.h",
+      "targetSha256": "87144314162b205006b9741c86f1c0a5bcfc69c1efc1f774b049eedae4ded7dd",
+      "baselineSha256": "c92575858f77b35d84fb07872d2b58e9a9e6f1ffe164dfbb0f703e7eaf0b33e3"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rhi",
+      "path": "Engine/Source/Runtime/RHI/Public/RHICommandListCommandExecutes.inl",
+      "targetSha256": "6d3c5b04b406b4ae58c992ddd105dc8ddcb1a986c7b577d7a7b19cc46140bd02",
+      "baselineSha256": "e59b1beec8737773d210a01bbd1c65c4d7477e7990dc4c53b3c9c5e480b5f9b9"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rhi",
+      "path": "Engine/Source/Runtime/RHI/Public/RHIContext.h",
+      "targetSha256": "14903d9a5ffd58da5a511031544dd5f3a0b3ac4f8de5247630965b4afd4b7fcc",
+      "baselineSha256": "d508fad33dc2ffaf38e44b42598055bcf4b5211175009e8b854fb26abe6bdd9e"
+    },
+    {
+      "severity": "critical",
+      "area": "rhidefinitions",
+      "path": "Engine/Source/Runtime/RHI/Public/RHIDefinitions.h",
+      "targetSha256": "7660dbb1c9be78f29aafdf15efd9d4e7de2b2979668ec860159e889eda704ffc",
+      "baselineSha256": "1127a927f13383e65170be238df340ac574d9cca84c8179fde5787f64fbfec34"
+    },
+    {
+      "severity": "support",
+      "area": "gpu-readback",
+      "path": "Engine/Source/Runtime/RHI/Public/RHIGPUReadback.h",
+      "targetSha256": "c3e417537eddbe808ba95c753ee9637a898b7a789f38d9ee5f15a2c577c9b2cb",
+      "baselineSha256": "ab9191580332841728de251b5f58e01d2248bfa1b955ac66a85f8551ed28f24d"
+    },
+    {
+      "severity": "critical",
+      "area": "rhiresources",
+      "path": "Engine/Source/Runtime/RHI/Public/RHIResources.h",
+      "targetSha256": "db9014882b1bbfc23c51638efcaea1767d50a6ca005a8679dd986606074a45c0",
+      "baselineSha256": "7bc510013c197c6f728c276b35986389e03f9263af49e3e1b66849e2ac51fc3f"
+    },
+    {
+      "severity": "critical",
+      "area": "view-family-render-requests",
+      "path": "Engine/Source/Runtime/RenderCore/Internal/RenderRequest.h",
+      "targetSha256": "93b383fcd8dc6fbf468f9894a076b2ba38392e200b4da71add229f303daefea1",
+      "baselineSha256": "cd67bc08d8dad7901113cabfe70ddeb7c7c3b6611727d4252ef821493c6df2f7"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RHIThread.cpp",
+      "targetSha256": "941123ac796ee501d6be6ef34bcef05a6c2526bcb57baac22972bd0f0e6ff803",
+      "baselineSha256": "932ebee5eec49ac70e90a8d6e77d43b2eba426e9b47aa2c0d32f237845889757"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderCommandList.cpp",
+      "targetSha256": "113f50a667e7b7c76d56ab027b9d967caa5e72de5a243d10c100522cbe38dab1",
+      "baselineSha256": "68d8a2701be5dfed10e40d803c88a5d11d635b7f30dc4cc828b8ee40121474f9"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderFrame.cpp",
+      "targetSha256": "db9558b05262a38a6a7df1c0a03cde2096f75afd5614b37cf61d18da94ad8b1c",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-graph-ownership",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphBuilder.cpp",
+      "targetSha256": "41a10cccb1cf23a161ba8e33ac651560b4c8a024da3808f61319a43256f6106c",
+      "baselineSha256": "42ab448dcf89748b36ac78231f2b1ff5a04fccfb2c44973160f7a25a46d3b05e"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphPass.cpp",
+      "targetSha256": "00b379e41912117a40909c39db7200a837c07c7da0ae2ddff5dbc9bf4f71d9a0",
+      "baselineSha256": "b7790bd721b6df3afc91e87dac842e1ba11dcd659e4f08e7f4c4eb36aa6917ff"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphPrivate.cpp",
+      "targetSha256": "e0315efdb8930b1a5d63185655e189e9bc079854830ae5fda8b63774eced1a7f",
+      "baselineSha256": "652bbd19ecc2bdf4a1aa2a145002145b5192e8f82db7ba3db0069860c5fc3dd8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphPrivate.h",
+      "targetSha256": "38524c8a36a340bdd3e4e5263e4aaa21087392ead13cb69325fc9df607277f6e",
+      "baselineSha256": "59e4e7d3c8c564cbf644af53e821d936fe2f60000cda13c3f9129728bc86a4a4"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphResourcePool.cpp",
+      "targetSha256": "ef2b4865c367506d45659f0a9c10e6e3cde82ce9c09dfd59a0ce31bbe94e60cb",
+      "baselineSha256": "967fcf7a1a1a4663f5f68723d06a7840b1746ead6e0ccb14fbaf0ebd0d138d76"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphResourcePool.h",
+      "targetSha256": "3fbdb6f0f7b5e454969f67833f89848708b622ddb20d517cded63a199fd6d14c",
+      "baselineSha256": "0c35e270827e50edbe1b0c7f4aa4aefdd5ff2b35d6cb06021562f98f42ea9cb4"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphResources.cpp",
+      "targetSha256": "63439f50779d352c7df58fe384d613436d488219f876ae5e149b2cefa4655ae7",
+      "baselineSha256": "79d24459b7ebc0f344a4015991ea15542c89b2fb96ec7629c96f29e1b465a265"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphTrace.cpp",
+      "targetSha256": "281727356a9ef371fad237d3306ee797ce00ce5410fbd549c234c731059a62dc",
+      "baselineSha256": "264b4109afac218faff60bd5619171d8bcdbdaec1ebd138135fbb2372a87cd6e"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphUtils.cpp",
+      "targetSha256": "a4ce1bbe78e3dd779c61478aaa600292402d061208a11f56aa4fb9f48ce742ef",
+      "baselineSha256": "f59904f30bb07cf5186cbcb9fad73d68818aeedd6ce57f5ab6a81b9850a587b2"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderGraphValidation.cpp",
+      "targetSha256": "35f9ec1e07003c3273dda3ff780008a51f54c0373d23a1bb0acdf12f3ecd2278",
+      "baselineSha256": "13f9018f0ae9cf00a13fe8ebadb615bd30567aad57bf33afb5f375e88216cf0d"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-render-target-vtables",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderTarget.cpp",
+      "targetSha256": "41403b443d8bc9b909080eab6ae29dfbed7d0d7f248814cbee617d849da4d51e",
+      "baselineSha256": "d8a9d520c733705d502053e38c0e7bf3d1c2d255948130ae461630568fde8d85"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderTargetPool.cpp",
+      "targetSha256": "4596bba624c0dfcdb8bbe8ba5309e556e7d1922be0146b7d89964e83208ece22",
+      "baselineSha256": "91c58eb9af41f3d0e132665a02de0b15414f6b9be3098263babe33662db413bc"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/RenderingThread.cpp",
+      "targetSha256": "d92603a7b9ac8d52e29bd5299334fe773843b32384f7517ca7e0afbd51f35ce9",
+      "baselineSha256": "552227012552b09641e8c925fe709c8a6d2652f6ea48f2f8baa28110b57a41da"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/Tests/RenderGraphCopyBufferTests.cpp",
+      "targetSha256": "b560cfa748db7f0f58a4d11ad01607e60d458882276490ccf976e71640f5f65c",
+      "baselineSha256": "b085cdc977328bb306b566bd5f341a1a0715765015e375859d9fd38c3014b087"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/Tests/RenderGraphEarlyAsyncComputeTests.cpp",
+      "targetSha256": "20258e099c1848bc7049dc7a494b8cc9f56625488e7b7807daadc1d39f33f6ba",
+      "baselineSha256": "b28ec641197079d986371fbf666ffa1bde752d0dc45e9043a1c41502c582da64"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/Tests/RenderGraphExternalAccessTests.cpp",
+      "targetSha256": "9afe6a009868e1ae44d0922addfc6076ec8b036d57efdf4e79ddb652f0f49c3e",
+      "baselineSha256": "811f78bc2c21e7a515a7bb0fdd9d1f5d59bdfd2c9fdf7725a8fa357233c6aba1"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/Tests/RenderGraphProducedTests.cpp",
+      "targetSha256": "0f23d83f2b8c4acdf8a44a82a89fcfefa18878fe52d59d58dc53b63300030540",
+      "baselineSha256": "f6739877bf23947c03a1c64353fabe5607bb30906380bc08dd94118fe42a7a67"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Private/Tests/RenderGraphReservedBufferTests.cpp",
+      "targetSha256": "1a3de55d73e79aeeca1f7d4eab3057f4c13062775bd9e39cf701959db42780b9",
+      "baselineSha256": "4a3e914e184b1cdf84424f52a41fe0dcc3cc291cdcb7f07da2252e39ed387c48"
+    },
+    {
+      "severity": "critical",
+      "area": "hdrhelper",
+      "path": "Engine/Source/Runtime/RenderCore/Public/HDRHelper.h",
+      "targetSha256": "a64c421f6aaff1bf34cdab8caabad3676cb9410848510539cb9878ee12e381a5",
+      "baselineSha256": "7424ba03b7720366edfde266476adac9d5d8b42beb486fa33e18b461c036741f"
+    },
+    {
+      "severity": "critical",
+      "area": "frame-orchestration",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderFrame.h",
+      "targetSha256": "9ba51840e93554f418bb6894295fdc1bc50e57dcbaf07ade178477024a3285e5",
+      "baselineSha256": "ad857a09d97e8a400cc6d320f55dd511ecb5501116eed1632ff6772c755fb17b"
+    },
+    {
+      "severity": "support",
+      "area": "render-graph-builder-layout",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphBuilder.h",
+      "targetSha256": "c662c477270c0f793529ad7c3361456d3655ee3027070db97d85800f5b4f3b87",
+      "baselineSha256": "a1f2af5feb73456e6f692dce6c66ad6ced732ee5c12ca582f2981c8c83121c1e"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphBuilder.inl",
+      "targetSha256": "56922d9ad64f356ae9039b0e066b2f604ac7b6f8457b0e965e8db2114dd7f95b",
+      "baselineSha256": "9db6c2feacfaebd6bba4318b9097e120e7371eda3f8183725168eb5b708b57eb"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphDefinitions.h",
+      "targetSha256": "de4f4c07ffc668ecacce45ead11a40f6cc51838a65ac500d1a3552d6c3dcb07b",
+      "baselineSha256": "40e84be36f36997afe682492bada3cdd471922eee996cd10f1ee0e9e7bb46ffb"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphEvent.h",
+      "targetSha256": "3d7ab4833831a65bb006c3b9f84d7786fd80dc950690cce9105b7464a161881e",
+      "baselineSha256": "e6e11fbb722d255b3b5d27406607de3e02466f02ffd9b46076d68f1b2ca8d9ef"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphFwd.h",
+      "targetSha256": "bb011ec06e0d12976136b8a41c1e425efb81cd4790df1ac9e5e7d899bd78a79b",
+      "baselineSha256": "0f0392d5b4b9d6a0bd997930221f1ac645e0124bcd5d1fc258b0ce431ef79815"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphObserver.h",
+      "targetSha256": "005d926845f256291f45f9096d62e2bbaabc4e908cbcbd878f17697615590e2c",
+      "baselineSha256": "3272457da760ae6b1ccd12b6f588f0c8f2b70bb876371bb19a6c6cca7764f88e"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphParameter.h",
+      "targetSha256": "ba370bf44890e6187c6a169a1938bbf781cb1209170f91c4fe5aed36ddeb72a8",
+      "baselineSha256": "e4eea92e34d97e32c3ae2c6a5a53b7d6e029c3f6b12f91e90bde0306948779bf"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphParameters.inl",
+      "targetSha256": "70315c54c82145383e80897f3ec5cdfcd7dbf675db1f378c324146d2235cefae",
+      "baselineSha256": "16df9b6b805b59005090950a160e0cdddcd4ffa426a9360c045c266052bcd2c6"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphPass.h",
+      "targetSha256": "a94ad6f9a9533ad1e6d0f0ae570aa4ac76e4cd57dbe937979c7e443bb833e400",
+      "baselineSha256": "7fe8d4c3cc3277389301264003106f49647f0dd9593dda39bfdba5c8f9eff0cd"
+    },
+    {
+      "severity": "critical",
+      "area": "rendergraphresources",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphResources.h",
+      "targetSha256": "a5fbae6e3e4d824ca6c19eb69c00931fab0cc2c620f2cb46ca64d020eb2a9333",
+      "baselineSha256": "6e431fdf869a7c33ba67516914966abe967a621983d8e7c935826be279e21627"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphUtils.h",
+      "targetSha256": "0cbc193427b8dad5bca25f2ad853cc7523785e5c9205ba0805588b0aa7bfe28c",
+      "baselineSha256": "4602f6b4f47afa16779416967435ea08cfa4a35de7bd1745531404b614a9af26"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderGraphValidation.h",
+      "targetSha256": "f9a497e575b46f4281f22ce44cee058e7fe6b7f9a79eae9db6e84d4752a83cfc",
+      "baselineSha256": "3c6c903158da4fa9b1328f06b2d61de6cbb776998e664959de6bd12a814e71a0"
+    },
+    {
+      "severity": "critical",
+      "area": "renderresource",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderResource.h",
+      "targetSha256": "9fa47818b08dc2f37846df091655fe22f8377d6fdb8f7c427d564d275a79dd6a",
+      "baselineSha256": "ad361f88dff820ddaefad98afccd98747119e8dbf29de532534c2ff68d8b871d"
+    },
+    {
+      "severity": "critical",
+      "area": "viewport-render-target-vtables",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderTarget.h",
+      "targetSha256": "912342665bfac044811df3f0915b19b88cbe7b7554bbcd224914fc4719cc8ed5",
+      "baselineSha256": "1832843fddff469143d21701263afb42f54268e2b7ef42fc4d055cdf1794495b"
+    },
+    {
+      "severity": "critical",
+      "area": "rendertargetpool",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderTargetPool.h",
+      "targetSha256": "48d13ac100936581ac336f428914483c0f63ce2d75cb94ff1f8395277a894b80",
+      "baselineSha256": "148c09db691a6ac6d7dbfeb50267180a479b3495581af1556b67f3c5cb977c9d"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderUtils.h",
+      "targetSha256": "e7577a664f0eda77fcc8738e7be78783925c0a154c1ce316f95316cefc7cbec1",
+      "baselineSha256": "e158488c7d64ca9f597af7ca7a038070c5ff84d93e26bf63dc2699fd49d123d6"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RendererInterface.h",
+      "targetSha256": "6587c87e19eeb7a75e5e970688c81fe65676f554029576276acb3ebdb3df39fb",
+      "baselineSha256": "1598fabdfd0a9b9cd0e8edf4569a10d0523023019b7e7526650e6f78851ca899"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-rendercore",
+      "path": "Engine/Source/Runtime/RenderCore/Public/RenderingThread.h",
+      "targetSha256": "3f34fc27c47f326b359609510f1d1fad750806e9d46372488f6704f9ddb4cdb5",
+      "baselineSha256": "7196610117704997e60642da04caa0de69258be26bcec1e2a1cfebe339906510"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Private/ShowFlags.cpp",
+      "targetSha256": "a4e089fc05b3218d0aa02c1a3c014439c8a5617dcb98b3b7261f970157e4e94a",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Private/ViewMatrices.cpp",
+      "targetSha256": "324db53d4fa5af576c9587ad44c129742f6f81226249d23afdb14adda2e289f2",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/Engine/SceneViewTypes.h",
+      "targetSha256": "184d60bfad42afe1d7e046d06f302de2a1d450fee97e0a43e57458853df6663e",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "modular-show-flags",
+      "path": "Engine/Source/Runtime/RenderScene/Public/EngineShowFlags.h",
+      "targetSha256": "4fe495f1c7e76cec5b5c72695f7f31ae9135b278bfcca9b08ca93e721a2a1606",
+      "baselineSha256": "fa1a7b3564495342cdbcca3c191e0366768665e60e2ffab2704d831fc4f429dc"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/SceneViewOwner.h",
+      "targetSha256": "17ff30c3a02544db0275defd134afdc6a600cdccbc746ec640c0b71520ed9a14",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/SceneViewProjectionData.h",
+      "targetSha256": "e851d5bf4189f7aee802cc840152778d0256a14750e16157913ac00e5bc7e08d",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/ShowFlags.h",
+      "targetSha256": "e624e6c3c89e0ab39f2e5a05f4ea1c1429b849af7d6922c8b583e2c93c117351",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/SplitScreenDebug.h",
+      "targetSha256": "20263e57c0c25237d970ad05e923d5a981dcc7af7937d81f1d94e6b316d87e4d",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/StateStream/SkyAtmosphereStateStream.h",
+      "targetSha256": "2018e04107ad11299fe33d0b9dad4ac6bc9e75f72549df997d33357962087d83",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/StateStream/StateStreamTypes.h",
+      "targetSha256": "8379c3296f9431f6c9fef15b65589bc6aaec28e3eb23ec510521a752360ee1a2",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "stereo-enum-relocation",
+      "path": "Engine/Source/Runtime/RenderScene/Public/StereoscopicPass.h",
+      "targetSha256": "c22b0a563bf86c6bd8dddbfdbb49b67198878a71ecb71e289463287bfcb4fbe7",
+      "baselineSha256": "6633aee7f50ff9218c7a453a678bd8d72b3d3e1ddf2d5afc4cb0d1addc63b830"
+    },
+    {
+      "severity": "critical",
+      "area": "render-frame-and-moved-headers",
+      "path": "Engine/Source/Runtime/RenderScene/Public/ViewMatrices.h",
+      "targetSha256": "e17d91c2f13f09096d34793b935b3fe2d3a657183de5dbd38d6d3355856268c1",
+      "baselineSha256": null,
+      "baselineCoverage": "unrecorded"
+    },
+    {
+      "severity": "critical",
+      "area": "view-uniform-relocation",
+      "path": "Engine/Source/Runtime/RenderScene/Public/ViewUniformShaderParameters.h",
+      "targetSha256": "51d0c705ebdf1bb7fd90de57a164874f243b488680e2ff8943e64aa6e317650f",
+      "baselineSha256": "88bb5fa59f326ebaac74bd34d42a7fc95313b305ad6a7f1eddaf8610a1d91fe8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessEyeAdaptation.cpp",
+      "targetSha256": "2e067535f41c5fabd220b00f45933aab353d3fb47fefdece75928d8a85302efb",
+      "baselineSha256": "ccea656961389c7c9849d213d7e59b8e85654bffda3bc1e16f16dbe278921204"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessing.cpp",
+      "targetSha256": "e8359ce78f81a7741d2ca0fa6b9a5668c1213d320df6e4c9b7e309aaa09e7c6d",
+      "baselineSha256": "84f27999d5b51dd5c58c6f165e88e83225db4c3a138439c81afe4240bbe93862"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/PostProcess/TemporalAA.cpp",
+      "targetSha256": "5b73872601e3987c553014e5c08ded0b4be89ec38ff255d724204e2b939dac06",
+      "baselineSha256": "525f3af8153cddbc9a6dd62b9888773b35edcca885041b3b3622360ee2fd7f79"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/PostProcess/TemporalSuperResolution.cpp",
+      "targetSha256": "16403b2fdea77158861783cbc3797c02cf194628ac31040cbdf1adc63bb87cef",
+      "baselineSha256": "a6278cd863ceb003c349bd85ed8727efd697304aca2ad888d479d3c7435c3b95"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneCaptureRendering.cpp",
+      "targetSha256": "047ddd4897f6405e9e4b3d956188000426364ea3d186363fab79b06f11dc36fc",
+      "baselineSha256": "6ed62c4251442f728e87ce32796968c1bfc92dfc867083257288039d2f1187f1"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/ScenePrivate.h",
+      "targetSha256": "25faf6ae567a99feb370be25a964d4fcea2925372f66c36bc9fc8f75469b879a",
+      "baselineSha256": "e586859aab3ade79bc2cd9db7bdac90c5377e16b3566d8f360826c85a9a7b8af"
+    },
+    {
+      "severity": "critical",
+      "area": "frame-orchestration",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneRenderBuilder.cpp",
+      "targetSha256": "5eac665c1c656926c59cb7883f148d3a068b7af590f67912a57ebb64babc3ec9",
+      "baselineSha256": "92c473bf8dc00cd7d1b4ac1c890e2497ba6088efb90c6a9d873a783c789dc5d2"
+    },
+    {
+      "severity": "critical",
+      "area": "frame-orchestration",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneRenderBuilder.h",
+      "targetSha256": "f0f797954b46c2463f81a59eede780a5afe297cf0fa48562fc4052c7daa99b79",
+      "baselineSha256": "ec502c50f53196f09be3262931bec75172fb7b012804f603b31af47ad1c9b4af"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneRendering.cpp",
+      "targetSha256": "bbaa69034c27c81dcf21b6a72d97282422bbb3181fadbb071fd34909345932b4",
+      "baselineSha256": "efc29aca2ac5c7b81ae03b7f68b5d3d109a148e2af3ad7e940cd212670377822"
+    },
+    {
+      "severity": "critical",
+      "area": "split-headers-and-dependent-layouts",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneRendering.h",
+      "targetSha256": "b7211dbc1f599aa4a24f5fad7431933a33fee773660414676590528fa5a1b24c",
+      "baselineSha256": "9a54ac75d26f68d7d6ba04fcf829edd3cbe672ed8cbbaada45ab55d31850e62b"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneViewGameState.cpp",
+      "targetSha256": "a5e18430a4b0990df53e25d99c437048a5cdb2f365ce2bdc1a692d054a4eb388",
+      "baselineSha256": "3ffa28421d8c1da674cf6eb0fb5734c279662e94b74b084ac8253282406dcda9"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneViewOcclusionHistory.h",
+      "targetSha256": "516e5b74da42309192ec54a101467916de18dd7cfc8599c72c2d847c76bfc6e1",
+      "baselineSha256": "441d6165e393c1c923a85358b3d7775ffff968029179009689c562a41ab660c9"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneViewState.cpp",
+      "targetSha256": "c82e5ccda95b3029c348184951ffc0dc401d132f4cf801c6a415aa92148ec054",
+      "baselineSha256": "81b6fc43ea88da8980e8150e71a9e41a432f90809385e3c36938bf241775cc47"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneViewState.h",
+      "targetSha256": "6fd667a9224da4ca63fa5afb633c12b2a22235be700e93ef76359db68976fd64",
+      "baselineSha256": "01157166e9c3d13eab55b45308dc27556b1d4c54ce0ae4949fbeb89b7805a790"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/SceneViewStateData.h",
+      "targetSha256": "0be015cd367b1d700a7d9d73051e9edbb59630a51734a01c9d3b761b573a2418",
+      "baselineSha256": "0057966be4680fd12678e24c81d7bff095ced745591e1a4b329471775b71cdb4"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/StateStream/RenderStateStreamConsumer.cpp",
+      "targetSha256": "acb381e0346195c3a6d8560d7a6cea620dd526f10f80a574ad9e518e49f7a7ad",
+      "baselineSha256": "0bc19d94956e2fea82bc8e56411124705e34987d29cdb7a939df520c03aac669"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/StateStream/RenderStateStreamConsumer.h",
+      "targetSha256": "2328d27a373bd122ecf28d4c920c03e37d498dc6006a71ea673879ee02780729",
+      "baselineSha256": "2913616536ce957d721553a291042dcf9c342f0042fef8cb6945252a85d34573"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/StateStream/StateStreamRenderInterface.h",
+      "targetSha256": "fce82d28703b01937f835478f22c6e96f489641db3e9cd23c030cf93d9740f21",
+      "baselineSha256": "95c718e5c4aa41b2b19a4c437faf71505cfe76257fe62d8c6658e622edd8ffc8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/StateStream/StateStreamSceneExtension.cpp",
+      "targetSha256": "7deab23fb7b7fa03d817a71d221cac0c5d14f8ca9befffc881ad1af5d1279fdf",
+      "baselineSha256": "c9634076db6d3cbf80da016ef7c9559fd3405eab619b889a6cebfb6227ee435a"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Private/StateStream/StateStreamSceneExtension.h",
+      "targetSha256": "b1c05f303966bb05ceac57b0f96c5d0dcc4ff5d5dca8f6fdbb924338d15416a1",
+      "baselineSha256": "766181275c2f0592679397f8056c582548f304b14af88263e78529e1bcff23d8"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-renderer",
+      "path": "Engine/Source/Runtime/Renderer/Public/SceneRendererInterface.h",
+      "targetSha256": "0a82232fc754ccabd06ac205603ba26bd60376e37d0eddaafcc8f24ffd9df4e1",
+      "baselineSha256": "ae47828691fdbb736a0ae40086c981c49acf91d9817c58b19c80bdeaab264f32"
+    },
+    {
+      "severity": "critical",
+      "area": "runtime-slate",
+      "path": "Engine/Source/Runtime/Slate/Private/Framework/Application/SlateApplication.cpp",
+      "targetSha256": "ab237ddf370e836b5df17c2d8e4783d9b2242b12f0dd0825ada5b3b613b4b7c1",
+      "baselineSha256": "40f51f09a1d259d51275f2b83cd0dfd037c5116debf65db01c9a869f380ab98c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slatecore",
+      "path": "Engine/Source/Runtime/SlateCore/Public/Rendering/DrawElements.h",
+      "targetSha256": "051786a4dba934a088997fe7ba4e2c84dd66b45d590a6c3be10d05337747330b",
+      "baselineSha256": "3447d5ee544c8fba47d86edd3338c6a19d179db515c5c6db8e61f4962474142c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slatecore",
+      "path": "Engine/Source/Runtime/SlateCore/Public/Rendering/SlateDrawBuffer.h",
+      "targetSha256": "a695456e6fe6924a0730e0ba8980f5dfccaa2e477b1b483ae9a507ce74a38087",
+      "baselineSha256": "83e2fdb90b5e66b702e056c14cd5a2317761556e82ca977a8c33c76e5ffeb990"
+    },
+    {
+      "severity": "critical",
+      "area": "slate-composite-ownership",
+      "path": "Engine/Source/Runtime/SlateCore/Public/Rendering/SlateRenderer.h",
+      "targetSha256": "5db395c782d5efbf4a5d6abf3384ba306e6535de1e49cfad90525cf09b14fdad",
+      "baselineSha256": "d93e45861891cd5ed56f0f70d37d81a140de4e9f2c618f6a2f556c6c51d047c5"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/Slate3DRenderer.cpp",
+      "targetSha256": "3529b9173f502deac23a209784f8f78c209006f6ee96adfb8699798fb15d41a2",
+      "baselineSha256": "5dc4fa18e752b3b6cab50e066093555237fa9e71f0d50ad996f67791aa36238c"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateElementVertexBuffer.h",
+      "targetSha256": "e35c995d251751be87049f950d57bbd393eba5b59c78cce7dbe2684ee4e927ef",
+      "baselineSha256": "7a3aa9c74b416287840ee1a45e2d9584901fd8da45490847a14ab53b49371b28"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateMaterialShader.cpp",
+      "targetSha256": "288cfaa968183f3f90582332237b69f19a50f47d0c9377c3c03e322abd3dbe3b",
+      "baselineSha256": "cf8513967cc46f4fdafab4383436e75fe7238916e95ea28b9edfabed71020446"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateMaterialShader.h",
+      "targetSha256": "b90fbdcb4f9f636a8687699fab5e8503b996a933ba6533be788cd864c3789b00",
+      "baselineSha256": "f76e06ab9efa7e3443e11ca0ec2b16b471a0fbbab6bc035fafeb8b088f60ad00"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlatePostProcessor.cpp",
+      "targetSha256": "9a2097997452e6eb7039f72d29ee146872786b8a9f3605b67c86ee7a87b0b75b",
+      "baselineSha256": "f9f35a8aa76ef55fc5a82bb7e902d75a65730743ac28d2fbdb1956d1355e3fa1"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlatePostProcessor.h",
+      "targetSha256": "6bf6527d01cf67cd1c357a5ad6f59b8d96c942f45b2de7b15a6d54a6d2aa20dc",
+      "baselineSha256": "ef3b4b049b4a55bbc40d4e6aff98c25d96d8a53dca2f9cc2de407797e7cf637b"
+    },
+    {
+      "severity": "critical",
+      "area": "slate-draw-input-layout",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHIRenderer.cpp",
+      "targetSha256": "391aa2701f021410006769c8231a1cdb249cd25663fd1b1fe05ad0b2a7a39a3c",
+      "baselineSha256": "3e56569fac7cffdfe901355c2b633a7cb289c52e750cb3fe385df7921e97614d"
+    },
+    {
+      "severity": "critical",
+      "area": "slate-renderer-vtable",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHIRenderer.h",
+      "targetSha256": "ca37fb464d94c0eeac900afd24bfe253a23281f45f8e45e2de862b97cd7613d3",
+      "baselineSha256": "663ff2c13bc92f8b65d4c35c73722d8849fe2853f955de0862f81e6f4f6803ef"
+    },
+    {
+      "severity": "critical",
+      "area": "slaterhirenderingpolicy",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHIRenderingPolicy.cpp",
+      "targetSha256": "a12a720e38f0c2f33b0d9847618ac404cfc8eee4a25ee9894a9003aaec4dd3c5",
+      "baselineSha256": "1e166e5b8f709f5b74c6e041dea2017107c576520fd53781b233ba582f355078"
+    },
+    {
+      "severity": "critical",
+      "area": "slaterhirenderingpolicy",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHIRenderingPolicy.h",
+      "targetSha256": "d7bf50e302cb5d012cbe13ccbc00ec3d6398d4dd9e83f8b62906e91837c07373",
+      "baselineSha256": "c199c38b037af9f68872895806c72ca91d5021f3c5fc79b382836d44d1208608"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHIResourceManager.cpp",
+      "targetSha256": "78ddcc067203a2fc48555ff34f80ac30debc9613bca31934b63c2fd6a589abec",
+      "baselineSha256": "50d479b1858a771bf255aa15625da4c515e817fdb1378fd0ce44bb10cc2c7146"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateRHITextureAtlas.h",
+      "targetSha256": "31851c06646fd1ddd65e0d7708c7b7987493726eff967cf60534436627e24273",
+      "baselineSha256": "7a94aca155bd3c86b7c5a1bbdd94a34b5744e473beb4fe13a1f2f44ba4dc6836"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateShaders.h",
+      "targetSha256": "de6d8543ee408aa4cfb5bbe33399463257b257ae1b6a16d4e37f38e2d140dc92",
+      "baselineSha256": "d346a661b72b87f6d20f2291577567e374649c4873425563a8774521a51304a7"
+    },
+    {
+      "severity": "support",
+      "area": "runtime-slaterhirenderer",
+      "path": "Engine/Source/Runtime/SlateRHIRenderer/Private/SlateUTextureResource.h",
+      "targetSha256": "e848a15130bdc20c701e87f632347974a3cbdf8887c946c86030821511e6c2bf",
+      "baselineSha256": "1e2178536edeaf31c0f27614d8eb97fd74ac0ab56ce895766c0ed9c400406fd9"
+    },
+    {
+      "severity": "critical",
+      "area": "d3d11resources",
+      "path": "Engine/Source/Runtime/Windows/D3D11RHI/Public/D3D11Resources.h",
+      "targetSha256": "8d2d8d3ac47c47998b7a6c08a8f539769dc275d604178a02afa8fd4adcf22deb",
+      "baselineSha256": "296735dccc7aed4cd62d519873331447e331f1140a6a76eb09392be2e3669693"
+    }
+  ]
+}

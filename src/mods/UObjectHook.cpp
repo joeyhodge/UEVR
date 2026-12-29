@@ -1,4 +1,5 @@
 #include <sdk/ReflectedNameCall.hpp>
+#include <sdk/EngineVersion.hpp>
 #include "utility/NascarHookCompatibility.hpp"
 #include <atomic>
 #include <algorithm>
@@ -368,6 +369,7 @@ bool is_everwind_uobjecthook_guard_enabled() {
 }
 
 bool is_ue_5_5_or_newer_uobjecthook() {
+    if (sdk::get_engine_version().major == 6) { return sdk::get_engine_version().is_validated_ue6(); }
     static const auto disk_version = sdk::get_file_version_info();
     static const auto found_version = sdk::search_for_version(utility::get_executable());
 
