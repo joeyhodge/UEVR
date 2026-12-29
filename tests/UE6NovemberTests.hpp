@@ -97,6 +97,41 @@ void run(Expect&& expect) {
             expect(!live(), "device retired during discovery");
         }
     }
+{
+        int32_t value{};
+        bool permit = true, setter_ok = true, reset_ok = true;
+        int calls{}, writes{};
+        auto run = [&](bool creates) {
+            return create_stock_device(
+                [&](int32_t expected) { return permit && value == expected; },
+                [&](bool enable) {
+                    ++writes;
+                    if (!enable && !reset_ok) { return false; }
+                    value = enable;
+                    return setter_ok;
+                },
+                [&] { ++calls; return value == 1 && creates; });
+        };
+        expect(run(true) == BootResult::created && !value && calls == 1 && writes == 2,
+            "stock engine owns creation; scoped request restored");
+        expect(run(false) == BootResult::rejected && !value && calls == 2 && writes == 4,
+            "failed creation also restores request without a second call");
+        value = 1;
+        expect(run(true) == BootResult::unavailable && value == 1 && writes == 4,
+            "existing non-default request is untouched");
+        permit = false;
+        value = 0;
+        expect(run(true) == BootResult::unavailable && !value && calls == 2 && writes == 4,
+            "unverified request does nothing");
+        permit = true;
+        setter_ok = false;
+        expect(run(true) == BootResult::restore_failed && !value && calls == 2,
+            "setter failure does not authorize the factory");
+        setter_ok = true;
+        reset_ok = false;
+        expect(run(true) == BootResult::restore_failed && calls == 3,
+            "restore failure blocks installation");
+    }
     DrawEvidence proof{};
     const uint8_t spill[]{0x49,0x89,0xcc};
     const uint8_t client[]{0x4c,0x8b,0x69,0x48,0x49,0x8b,0x45,0,0x4c,0x89,0xe9,0xff,0x50,0x30};
