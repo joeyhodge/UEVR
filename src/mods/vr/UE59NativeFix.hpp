@@ -120,19 +120,28 @@ class FamilyClone {
 public:
     bool initialize(const sdk::discovery::Memory& memory,uintptr_t source,uintptr_t vtable,
         const ue58_native::FamilyFunctions& functions,const char*& reason) {
-        if (m_stock || m_wide) { reason="family transaction was already initialized"; return false; }
+        if (m_stock || m_wide || m_glory) { reason="family transaction was already initialized"; return false; }
+        if (functions.glory_layout) {
+            if (functions.development_layout) { reason="ambiguous family layout"; return false; }
+            return m_glory.emplace().initialize(memory,source,vtable,functions,reason);
+        }
         if (functions.development_layout) {
             return m_wide.emplace().initialize(memory,source,vtable,functions,reason);
         }
         return m_stock.emplace().initialize(memory,source,vtable,functions,reason);
     }
-    uintptr_t address() { return m_stock ? m_stock->address() : m_wide ? m_wide->address() : 0; }
-    bool original_render_safe() const { return m_stock ? m_stock->original_render_safe() : !m_wide || m_wide->original_render_safe(); }
+    uintptr_t address() { return m_stock ? m_stock->address() : m_wide ? m_wide->address() : m_glory ? m_glory->address() : 0; }
+    bool original_render_safe() const {
+        if (m_glory) { return m_glory->original_render_safe(); }
+        return m_stock ? m_stock->original_render_safe() : !m_wide || m_wide->original_render_safe();
+    }
     bool finish(const sdk::discovery::Memory& memory,uintptr_t source) {
+        if (m_glory) { return m_glory->finish(memory,source); }
         return m_stock ? m_stock->finish(memory,source) : m_wide && m_wide->finish(memory,source);
     }
 private:
     std::optional<ue58_native::FamilyClone> m_stock;
     std::optional<ue58_native::FamilyCloneStorage<0x1b8,0x178>> m_wide;
+    std::optional<ue58_native::FamilyCloneStorage<0x1c0,0x180,0xd0,0xd6>> m_glory;
 };
 } // namespace uevr::ue59_native

@@ -11,6 +11,7 @@
 #include "mods/vr/UECompatibility.hpp"
 #include "mods/vr/UE60Slate.hpp"
 #include "mods/vr/UE60Glory.hpp"
+#include "mods/vr/UE59NativeFix.hpp"
 #include "mods/vr/UE58OwnedUITexture.hpp"
 #include "UE6NovemberTests.hpp"
 
@@ -33,6 +34,61 @@ struct Code {
         }};
     }
 };
+void test_glory_family() {
+    namespace g = uevr::ue60::glory;
+    constexpr uintptr_t base = 0x140000000;
+    constexpr uintptr_t context = base + g::context_table;
+    constexpr uintptr_t table = base + g::family_table;
+    Code source{std::vector<uint8_t>(0x1c0)};
+    auto put = [&](size_t offset, uintptr_t value) { std::memcpy(source.bytes.data() + offset, &value, 8); };
+    put(0,context); put(0x30,0x50000); put(0x60,0x60000); put(0x180,0x70000);
+    source.bytes[0xd6] = 1;
+    expect(g::viewport_family(source.memory(), base, 0x1000), "Glory fresh viewport family");
+    for (size_t offset : {0x38,0x40,0x48,0x178,0x188,0x190,0x198,0x1a0}) {
+        put(offset, 1);
+        expect(!g::viewport_family(source.memory(), base, 0x1000), "reject depth, requests, renderer or late interfaces");
+        put(offset, 0);
+    }
+    for (size_t offset : {0xd0,0xd6,0xd7}) {
+        source.bytes[offset] ^= 1;
+        expect(!g::viewport_family(source.memory(), base, 0x1000), "reject additional, non-first or consumed family");
+        source.bytes[offset] ^= 1;
+    }
+    static std::array<uintptr_t, 2> views{0x80000,0x90000}, copied{};
+    static bool destroyed{};
+    destroyed = false;
+    put(8,reinterpret_cast<uintptr_t>(views.data())); put(0x10,0x200000002ull);
+    source.bytes[0xb0] = 9;
+    source.bytes[0xb7] = 9;
+    const auto copy = +[](void* data, const void* family) -> void* {
+        std::memcpy(data, family, 0x1c0);
+        copied = views;
+        uintptr_t header[]{0x140000000ull + g::family_table, reinterpret_cast<uintptr_t>(copied.data())};
+        std::memcpy(data, header, sizeof(header));
+        return data;
+    };
+    const auto destroy = +[](void* data) {
+        uintptr_t first{};
+        std::memcpy(&first, static_cast<uint8_t*>(data) + 0x180, 8);
+        destroyed = !first;
+    };
+    const sdk::discovery::Memory memory{nullptr, [](void*,uintptr_t address,void* out,size_t size) {
+        std::memcpy(out, reinterpret_cast<const void*>(address), size); return true;
+    }};
+    const auto address = reinterpret_cast<uintptr_t>(source.bytes.data());
+    const auto original = source.bytes;
+    {
+        uevr::ue59_native::FamilyClone clone;
+        const char* reason{};
+        expect(clone.initialize(memory, address, context, {reinterpret_cast<uintptr_t>(copy),
+            reinterpret_cast<uintptr_t>(destroy), table, false, true}, reason), "UE6 independent family copy");
+        auto bytes = reinterpret_cast<const uint8_t*>(clone.address());
+        expect(bytes && bytes[0xd0] == 1 && !bytes[0xd6] && bytes[0xb0] == 9 && bytes[0xb7] == 9,
+            "only UE6 multiple-family flags change");
+        expect(clone.finish(memory, address), "UE6 borrowed screen percentage tracked");
+    }
+    expect(destroyed && source.bytes == original, "clone releases no borrowed owner and leaves original intact");
+}
 void test_glory() {
     namespace g = uevr::ue60::glory;
     namespace rt = uevr::ue58_owned_ui;
@@ -168,4 +224,4 @@ void test_texture() {
     expect(sdk::ue6::valid_texture_desc(desc), "explicit 2D array accepted");
 }
 }
-int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); test_glory(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
+int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); test_glory(); test_glory_family(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
