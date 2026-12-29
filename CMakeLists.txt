@@ -2528,6 +2528,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/d3d12/DIBRPreview.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
 	"src/mods/vr/d3d12/TextureContext.hpp"
+	"src/mods/vr/d3d12/UE60SlateAlpha.hpp"
 	"src/mods/vr/runtimes/OpenVR.hpp"
 	"src/mods/vr/runtimes/OpenXR.hpp"
 	"src/mods/vr/runtimes/VRRuntime.hpp"
