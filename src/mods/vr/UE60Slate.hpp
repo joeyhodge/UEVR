@@ -79,6 +79,7 @@ enum class InputLayout : uint8_t { october, november };
 struct DecodedInput {
     SlateInputPrefixOctober prefix;
     InputLayout layout;
+    bool has_screenshot{};
 };
 // Both snapshots report 6.0.0. The version alone must not choose offsets.
 // Screenshot state is copied as opaque bytes, never dereferenced or modified.
@@ -95,7 +96,8 @@ inline std::optional<DecodedInput> decode_sdr_input(std::span<const uint8_t> byt
         if (valid_sdr_input(november, renderer)) {
             if (decoded) { return {}; }
             decoded = {{november.renderer, november.window_element_list, november.window, november.window_viewport,
-                november.viewport_info, november.hdr, november.cursor, november.scene_rect, november.ui_scale}, InputLayout::november};
+                november.viewport_info, november.hdr, november.cursor, november.scene_rect, november.ui_scale}, InputLayout::november,
+                november.screenshot.viewport || november.screenshot.colors || november.screenshot.hdr_colors};
         }
     }
     return decoded;
