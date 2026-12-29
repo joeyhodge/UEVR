@@ -57,16 +57,22 @@ struct LiveFrame {
     uint64_t transfer_serial{};
     // A long-running host must negotiate on both sides and renew its
     // lease. The original short exercises leave these fields at zero.
-    static constexpr LONG openxr_version=0x31525856; // VXR1
+    // A VXR1-4 peer would interpret microseconds as uptime milliseconds.
+    static constexpr LONG openxr_version=0x35525856; // VXR5
     volatile LONG client_version{}, backend_version{};
     alignas(8) volatile LONG64 heartbeat{};
-    // Append only. VXR1 clients do not request or assert renderer evidence.
-    static constexpr LONG receipt_version=0x32525856; // VXR2
+    // Append only. VXR5 clients do not request or assert renderer evidence.
+    static constexpr LONG receipt_version=0x36525856; // VXR6
     volatile LONG verified_draws{}, refused_draws{}, last_refusal{};
     // Split modes are separate contracts, not a bit on an ordinary pose.
     // Never fall back to accepting a packed unsplit draw on an older peer.
-    static constexpr LONG linked_version=0x33525856, sequential_version=0x34525856;
+    static constexpr LONG linked_version=0x37525856, sequential_version=0x38525856;
     volatile LONG split_draws{}, renderer_calls{};
+    volatile LONG timing{};
+    // One writer under mailbox ownership. Never a source of display authority.
+    struct Timing {
+        uint64_t staged{}, submit{}, published{}, export_ns{};
+    } times{};
     static constexpr bool split(LONG v) noexcept {
         return v==linked_version || v==sequential_version;
     }
@@ -91,9 +97,9 @@ struct LiveFrame {
     bool negotiate(bool requested,bool gpu) noexcept {
         if (backend_version || stopped()) return false;
         const auto version=InterlockedCompareExchange(&client_version,0,0);
-        if (!requested) return !version;
+        if (!requested) return !version && !timing;
         if (!gpu || (version!=openxr_version && !receipts(version)) ||
-            !alive(GetTickCount64()) ||
+            !alive(GetTickCount64()) || !FrameClock::now() || (timing!=0 && timing!=1) ||
             verified_draws || refused_draws || last_refusal || split_draws || renderer_calls) return false;
         if (split(version)) {
             wchar_t value[2]{};

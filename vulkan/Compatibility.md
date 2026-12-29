@@ -78,7 +78,7 @@ return to center, ImGui and camera restoration.
   GPU, API and dimensions, not game pixels. Neither Native Fix nor
   Synchronized Sequential can be inferred from successful copies.
 
-### Main viewport verification (VXR2)
+### Main viewport verification (VXR6)
 
 The optional simulator check observes the exact main viewport call on
 both builds and verifies both sides of the renderer transaction. These
@@ -108,8 +108,8 @@ or acceptable physical-headset latency.
 ### Split-view tests
 
 The simulator can request two independent singleton families using the
-same game-owned packed viewport. VXR3 (NativeFix) calls the renderer once
-with both families. VXR4 (Synced) calls it twice in one viewport draw,
+same game-owned packed viewport. VXR7 (NativeFix) calls the renderer once
+with both families. VXR8 (Synced) calls it twice in one viewport draw,
 before the next world tick. This is not a second engine tick, repeated
 HUD draw, AFR or a separate captured right-eye texture. It does not
 exercise DirectX-specific game fixes. Both preserve the logical right
@@ -184,6 +184,35 @@ per gameplay sample and none in the three opaque-alpha menu samples.
 Maximum absolute linear recomposition error was below 0.005. Recomposition
 at the original position does not prove exact widget alpha over a new
 background.
+
+### Reading the timing report
+
+Use the simulator-only `-Timing` switch. The external host saves one row
+per rendering decision, up to 16,384, after the session. A gap still fails
+the test. The old uptime clock is sampled for comparison only. The 90 ms
+hold and 150 ms pose cutoffs use the same QPC domain in both processes.
+Neither clock replaces the runtime's predicted display time.
+
+* Match rows by sequence and game frame. A held row keeps the original
+  projection and quad. A gap means neither was submitted. Mailbox values
+  0/1/2/3 mean available, writing, ready and reading at decision time.
+  Verified draws is a running count, not a fence or a frame identifier.
+* For fresh pairs, CPU intervals in microseconds cover pose issuance to
+  pre-Slate capture recording, staging, waiting for an export opportunity,
+  submission to observed completion and publication, host pickup and
+  release of the three images. Development stages directly at Present.
+  These intervals include scheduling and queue delays, not GPU draw cost.
+  XR wait, XR end and host retirement are reported separately.
+* GPU intervals in nanoseconds cover the private export, host conversion
+  and HUD matte, image copies and ImGui. Each endpoint uses its own
+  graphics queue, query pool and timestamp period. No subtraction across
+  devices or queues. These intervals can include overlap and dependencies.
+  They do **not** time Unreal's passes or measure motion-to-photon latency.
+  Zero means not measured, unavailable or below resolution.
+* Each endpoint has one transfer in flight. Query commands are outside
+  render passes in UEVR-owned command buffers. Read once after the normal
+  completion fence, without a query wait. No support on a queue means no
+  GPU data there. No extra rendering passes, submissions or pixel readbacks.
 
 ### Earlier checks
 

@@ -586,6 +586,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
                             trace.write("event=backend_tracking owner=UEVRBackend pid=%lu active=%u\n",
                                         GetCurrentProcessId(), unsigned(live->tracking));
 #endif
+                            d->slate->retain_parallel=live->continuous && live->tracking;
                             d->live = std::move(live);
                         } else trace.write("event=live_unavailable device=%llu gpu=%u\n",d->probe.id,unsigned(LiveGpu::requested()));
                     }
@@ -729,6 +730,9 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCal
                 d->probe.id, s.acquired, s.recorded, s.submitted, s.presented, s.linked);
         }
         if (const auto* s = d->slate.get()) {
+            if (s->retain_parallel)
+                trace.write("event=slate_slots collisions=%llu retained_eyes=%llu retained_frames=%llu exhausted=%llu\n",
+                            s->collisions,s->retained_eyes,s->retained_labels,s->exhausted);
             trace.write("event=slate_summary device=%llu tone_labels=%llu tone_scopes=%llu slate_scopes=%llu "
                         "tone_attachments=%llu slate_attachments=%llu shared_presentations=%llu\n",
                         d->probe.id, s->tone_labels, s->tone_scopes, s->slate_scopes,
@@ -1277,7 +1281,10 @@ VKAPI_ATTR VkResult VKAPI_CALL begin_command(VkCommandBuffer cmd, const VkComman
         const auto usage=result==VK_SUCCESS ? flags : 0u;
         d->transfers->begin(cmd,usage);
         if (d->classic) d->classic->recording(cmd,usage);
-        if (d->slate) d->slate->begin(cmd,usage);
+        if (d->slate) {
+            d->slate->begin(cmd,usage);
+            if (d->live && d->slate->exhausted) d->live->stop();
+        }
     }
     return result;
 }
@@ -1714,7 +1721,7 @@ void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f,bool restored)
                     f.combined_eyes.load(),f.recycled_eye.load(),f.recycled_hud.load());
         trace.write("event=host_timing measured=%u early_exports=%u pose_to_record_sum_ms=%llu "
                     "record_to_stage_sum_ms=%llu stage_to_publish_sum_ms=%llu after_submit=%u before_present=%u\n",
-                    f.timed,f.early_exports,f.pose_to_record,f.record_to_stage,f.stage_to_publish,
+                    f.timed,f.early_exports,f.pose_to_record/1000,f.record_to_stage/1000,f.stage_to_publish/1000,
                     f.after_submit,f.before_present);
         const auto n=f.samples.load(std::memory_order_acquire);
         for (unsigned i=0;i<n;++i) {

@@ -11,6 +11,7 @@ param(
     [ValidateRange(30,1800)][int]$Frames=300,
     [switch]$OpenMenu,
     [switch]$ColorMatte,
+    [switch]$Timing,
     [switch]$ExerciseTracking,
     [switch]$VerifyDraw,
     [ValidateSet('Native','NativeFix','Synced',IgnoreCase=$false)][string]$RenderMode='Native',
@@ -20,7 +21,7 @@ $ErrorActionPreference='Stop'
 if ($RenderMode -ne 'Native') { $VerifyDraw=$true }
 if (!$IsWindows -or ![Environment]::Is64BitProcess -or
     $Headset.IsPresent -eq [bool]$Simulator -or
-    ($Headset -and ($ExerciseTracking -or $PSBoundParameters.ContainsKey('Frames') -or $Validation -or $VerifyDraw))) {
+    ($Headset -and ($ExerciseTracking -or $PSBoundParameters.ContainsKey('Frames') -or $Validation -or $VerifyDraw -or $Timing))) {
     throw 'Select exactly one: -Headset, or -Simulator <portable manifest> for a bounded check.'
 }
 if ($env:XR_RUNTIME_JSON -or $env:VK_INSTANCE_LAYERS -or (Get-ChildItem Env:UEVR_VULKAN_*) -or
@@ -76,6 +77,7 @@ if ($Headset) {
     }
     $m['XR_RUNTIME_JSON']=$manifest.FullName
     $m['SIMXR_DATA_DIR']=$dir
+    if ($Timing) { $m['UEVR_VULKAN_TIMING']='1' }
     if ($VerifyDraw) { $m['UEVR_VULKAN_VERIFY_DRAW']='1' }
     if ($RenderMode -ne 'Native') { $m['UEVR_VULKAN_SPLIT']=$RenderMode }
     if ($Validation) {
@@ -146,6 +148,10 @@ try {
     if ($Validation -and ($err.Result -notmatch 'Inserted device layer "VK_LAYER_KHRONOS_validation"' -or
         ($out+$err.Result) -match 'Validation (Error|Warning)|VUID-')) {throw "Vulkan validation failed: $dir"}
     if ($Simulator) {
+        if ($Timing -and ($out -notmatch '(?m)^OpenXR timing rows=[1-9]\d* dropped=0 ' -or
+            !(Test-Path -LiteralPath "$dir\timing.csv" -PathType Leaf))) {
+            throw "Missing or truncated timing report: $dir"
+        }
         $scene=Get-Content -LiteralPath "$dir\flicker_status.json" -Raw | ConvertFrom-Json
         $hud=Get-Content -LiteralPath "$dir\ui_flicker_status.json" -Raw | ConvertFrom-Json
         if ($scene.pid -ne $child.Id -or $hud.pid -ne $child.Id -or

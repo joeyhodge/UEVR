@@ -1,5 +1,6 @@
 #pragma once
 #include "LiveGpu.hpp"
+#include "GpuTiming.hpp"
 #include "Probe.hpp"
 #include <vulkan/vk_layer.h>
 #include <span>
@@ -9,6 +10,7 @@ namespace uevr::vkprobe {
 // presentation can copy the two planes to the separate export allocation.
 struct GpuPublisher {
     LiveGpu link{};
+    GpuTiming timing{};
     VkCommandPool pool{};
     VkDevice owner{};
     uint32_t graphics{UINT32_MAX};
@@ -94,10 +96,12 @@ struct GpuPublisher {
         for (auto cmd:commands) {
             VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             if (begin(cmd,&start)!=VK_SUCCESS) return false;
+            timing.begin(cmd);
             if (cmd==commands[1]) link.ownership(cmd,true,true);
             VkBufferCopy region{0,0,size};
             copy(cmd,src,link.buffer,1,&region);
             link.ownership(cmd,true,false);
+            timing.mark(cmd,1);
             if (end(cmd)!=VK_SUCCESS) return false;
         }
         locked_size=size;
@@ -109,6 +113,7 @@ struct GpuPublisher {
     }
     void release() noexcept {
         if (pool) destroy(owner,pool,nullptr);
+        timing.release();
         link.release();
         pool={};
     }

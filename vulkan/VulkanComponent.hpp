@@ -52,7 +52,7 @@ struct VulkanComponent {
     unsigned rejected{};
     bool send(TrackingSample& s,bool reset_origin=false) noexcept {
         s.sequence = poses.sequence + 1;
-        s.tick = GetTickCount64();
+        s.tick = FrameClock::now(channel.frame->streaming_version());
         if (poses.sequence && !reset_origin) {
             std::memcpy(s.origin, poses.latest().origin, sizeof(s.origin));
         } else {
@@ -240,14 +240,14 @@ struct VulkanComponent {
             }
             last = f.serial;
             if (gpu_mode) transfer_serial=factory_preview ? f.transfer_serial : last;
-            const auto now = GetTickCount64();
-            if (now - f.timestamp > 250 || (receiving && tracking && !poses.accept(f.rendered, now))) {
+            const auto now = FrameClock::now(f.streaming_version());
+            if (!FrameClock::within(f.timestamp,now,250) || (receiving && tracking && !poses.accept(f.rendered, now))) {
                 if (tracking && ++rejected <= 6) std::fprintf(stderr,
                     "Discard serial=%llu game=%llu pose=%llu image_ms=%llu pose_ms=%llu\n",
-                    f.serial, f.rendered.frame, f.rendered.sample.sequence, now - f.timestamp,
-                    f.rendered.sample.tick ? now - f.rendered.sample.tick : 0);
-                if (streaming && f.timestamp && f.timestamp<=now &&
-                    f.rendered.sample.tick && f.rendered.sample.tick<=now &&
+                    f.serial, f.rendered.frame, f.rendered.sample.sequence, FrameClock::ms(f.timestamp,now),
+                    FrameClock::ms(f.rendered.sample.tick,now));
+                if (streaming && FrameClock::ordered(f.timestamp,now) &&
+                    FrameClock::ordered(f.rendered.sample.tick,now) &&
                     !fresh_pose(f.rendered.sample.tick,now)) {
                     discard_only=true;
                     return true;

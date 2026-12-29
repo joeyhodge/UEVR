@@ -138,7 +138,8 @@ struct FactoryFrames {
         if (!device || !observations || frame.factory_gpu!=unsigned(output.enabled())) return false;
         window=snapshot();
         if (!window.handle || !init(window.frame)) return false;
-        if (output.enabled() && !output.prepare(frame.offer,gpu.physical,gpu.gdpa,gpu.buffer,bytes,lease))
+        if (output.enabled() && !output.prepare(frame.offer,gpu.physical,gpu.gdpa,gpu.buffer,bytes,lease,
+                                               continuous && frame.timing==1))
             return false;
         // No observation lock across driver calls. Reject a resize while allocating.
         const auto check=snapshot();
@@ -181,7 +182,7 @@ struct FactoryFrames {
     Copy plan(ClassicTrace& trace, ImageNames& names, Transfer& transfer, DeviceProbe& probe,
               VkCommandBuffer cmd, const ClassicTrace::Pass* pass) noexcept {
         if (!armed.load() || failed.load() || warm<3 || probe.lost || probe.serial!=window.generation ||
-            !fresh_pose(NativeTracking::get().last_pair_tick.load(),GetTickCount64()))
+            !fresh_pose(NativeTracking::get().last_pair_tick.load(),FrameClock::now(continuous)))
             return {};
         auto* d=trace.dynamic.find(cmd);
         if (!d || !d->used || d->overflow) return {};
@@ -212,7 +213,7 @@ struct FactoryFrames {
             e.ticket=p.token=(++serial)*slots*2+i;
             p.cmd=cmd;
             p.image=image;
-            p.tick=GetTickCount64();
+            p.tick=FrameClock::now(continuous);
             if (pass) {
                 if (!direct) ++scene_collisions;
                 ++recorded;
@@ -356,6 +357,10 @@ struct FactoryFrames {
         frame.rendered=pair;
         last_frame=pair.frame;
         frame.timestamp=planes[i].tick;
+        if (continuous && frame.timing==1) {
+            const auto transfer=output.publisher.timing.completed();
+            frame.times={staged_at,output.submit_tick,FrameClock::now(),transfer.ns[0]};
+        }
         if (output.enabled()) frame.transfer_serial=output.serial;
         else {
             const auto* data=static_cast<const unsigned char*>(gpu.mapped);
@@ -371,7 +376,7 @@ struct FactoryFrames {
         if (continuous) {
             after_submit+=output.at==FactoryGpu::Boundary::submitted;
             before_present+=output.at==FactoryGpu::Boundary::present;
-            const auto now=GetTickCount64();
+            const auto now=FrameClock::now();
             const auto recorded=planes[i].tick;
             if (pair.sample.tick<=recorded && recorded<=staged_at && staged_at<=now) {
                 ++timed;
@@ -464,7 +469,7 @@ struct FactoryFrames {
                 release_planes(i);
                 continue;
             }
-            const auto now=GetTickCount64();
+            const auto now=FrameClock::now(continuous);
             const auto tick=planes[i].tick;
             auto& journal=FactoryMarkers::timeline;
             PresentTimeline::Stamp tail{};

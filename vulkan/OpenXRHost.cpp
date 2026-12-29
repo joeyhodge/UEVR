@@ -5,7 +5,9 @@
 #include "VulkanXrDevice.hpp"
 #include "VulkanOverlay.hpp"
 #include "HeadsetPolicy.hpp"
+#include "SessionTiming.hpp"
 #include <chrono>
+#include <memory>
 
 using namespace uevr::vkprobe;
 namespace {
@@ -110,8 +112,8 @@ struct Panel {
         if (!open) return;
         NEED(overlay.begin(cmd,index));
         auto& io=ImGui::GetIO();
-        auto now=GetTickCount64();
-        io.DeltaTime=std::clamp(float(now-last)*.001f,.001f,.2f);
+        const auto now=FrameClock::now();
+        io.DeltaTime=last && now>=last ? std::clamp(float(now-last)*.000001f,.001f,.2f) : 1.f/60;
         last=now;
         ImGui_ImplVulkan_NewFrame();
         ImGui::NewFrame();
@@ -124,7 +126,7 @@ struct Panel {
         const char* mode=split_version==LiveFrame::linked_version ? "Native Fix" :
                          split_version==LiveFrame::sequential_version ? "Synced" : "Native Stereo";
         ImGui::TextColored({.25f,.84f,.65f,1.f},"UEVR  /  Vulkan     %s",mode);
-        ImGui::Text("Game frame %llu  |  pose age %llu ms",pair.frame,now-pair.sample.tick);
+        ImGui::Text("Game frame %llu  |  pose age %llu ms",pair.frame,FrameClock::ms(pair.sample.tick,now));
         ImGui::Separator();
         ImGui::Text("F5         Recenter");
         ImGui::Text("F6         HUD: %s",hud==Hud::neutral ? "Neutral alpha" :
@@ -145,6 +147,8 @@ struct Host {
     Surface surfaces[3];
     Panel panel;
     HeadsetPolicy policy;
+    std::unique_ptr<SessionTiming> timing;
+    GpuTiming gpu_times;
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkFence fence{};
@@ -182,6 +186,8 @@ struct Host {
             InterlockedExchange(&f.camera_test,2);
         }
         const LONG version=split_version ? split_version : verify_draw ? LiveFrame::receipt_version : LiveFrame::openxr_version;
+        NEED(FrameClock::now() && !f.timing);
+        if (timing) InterlockedExchange(&f.timing,1);
         InterlockedExchange(&f.client_version,version);
         std::puts("UEVR OpenXR mailbox ready");
         client.tracking=true;
@@ -263,6 +269,7 @@ struct Host {
         XR_OK(vkAllocateCommandBuffers(xr.device,&ci,&cmd));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         XR_OK(vkCreateFence(xr.device,&fi,nullptr,&fence));
+        if (timing) gpu_times.init(xr.instance,xr.gpu,xr.device,xr.family,vkGetInstanceProcAddr,vkGetDeviceProcAddr,4);
         NEED(!f.stopped() && InterlockedCompareExchange(&f.gpu_ready,1,0)==0);
     }
 
@@ -304,7 +311,10 @@ struct Host {
             const auto& f=v.fov;
             sample.eyes[i]={p.x,p.y,p.z,q.x,q.y,q.z,q.w,f.angleLeft,f.angleRight,f.angleUp,f.angleDown};
         }
-        return client.send(sample,policy.minimum>client.poses.sequence);
+        const auto coarse=timing ? GetTickCount64() : 0;
+        if (!client.send(sample,policy.minimum>client.poses.sequence)) return false;
+        if (timing) timing->issued_pose(sample.sequence,coarse);
+        return true;
     }
 
     void copy() {
@@ -325,7 +335,9 @@ struct Host {
         }
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              0,0,nullptr,0,nullptr,3,barriers);
+        gpu_times.mark(cmd,2);
         panel.record(cmd,surfaces[2].index,client.poses.last);
+        gpu_times.mark(cmd,3);
     }
 
     bool receive(bool& render,const XrFrameState& state) {
@@ -352,7 +364,8 @@ struct Host {
     bool consume(bool& can_display,const XrFrameState& state) {
         if (!receive(can_display,state)) return false;
         const auto& pair=client.poses.last;
-        bool show=can_display && !client.discard_only && policy.eligible(pair,GetTickCount64());
+        const auto acquired=FrameClock::now();
+        bool show=can_display && !client.discard_only && policy.eligible(pair,acquired);
         if (show) for (auto& s:surfaces) s.acquire();
         XR_OK(vkResetCommandPool(xr.device,pool,0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -361,7 +374,9 @@ struct Host {
         if (show) {
             receiver.neutral=panel.hud!=Panel::Hud::opaque;
             receiver.color_matte=panel.hud==Panel::Hud::tinted;
+            gpu_times.begin(cmd);
             receiver.prepare(cmd,VK_NULL_HANDLE,client.header.width,false);
+            gpu_times.mark(cmd,1);
             copy();
         } else {
             // Complete the timeline handoff even on loss of tracking or
@@ -374,7 +389,7 @@ struct Host {
         pending=true;
         if (!show) { ++retired; return false; }
         for (auto& s:surfaces) s.release();
-        const auto released=GetTickCount64();
+        const auto released=FrameClock::now();
         if (!policy.eligible(pair,released) || channel().stopped()) {
             // The released images have changed. Never label them with an
             // older projection even if its original pose is still fresh.
@@ -386,11 +401,12 @@ struct Host {
         last_frame=pair.frame;
         policy.visible=pair;
         policy.released=released;
+        if (timing) timing->received(channel(),acquired,released,GetTickCount64());
         // Host-side receipt age, not GPU time or motion-to-photon latency.
         const uint64_t age=released-pair.sample.tick;
         fresh_age_sum+=age;
         fresh_age_max=std::max(fresh_age_max,age);
-        fresh_over_100ms+=unsigned(age>100);
+        fresh_over_100ms+=unsigned(age>100000);
         ++frames;
         const auto& l=pair.sample.eyes[0];
         const float dx=(l.x+pair.sample.eyes[1].x)*.5f-pair.sample.origin[0];
@@ -399,12 +415,18 @@ struct Host {
         return true;
     }
 
-    void retire() {
+    void retire(bool fresh) {
         if (!pending) return;
         // Never wait on an unsignaled consumer value on the game queue.
         // This is only the host's own command, after xrEndFrame.
         XR_OK(vkWaitForFences(xr.device,1,&fence,VK_TRUE,2000000000ull));
         pending=false;
+        if (timing && fresh) {
+            const auto result=gpu_times.completed();
+            timing->current.gpu_prepare=result.ns[0];
+            timing->current.gpu_copy=result.ns[1];
+            timing->current.gpu_panel=panel.open ? result.ns[2] : 0;
+        }
         XR_OK(vkResetFences(xr.device,1,&fence));
         NEED(channel().take(LiveFrame::reading,LiveFrame::available));
     }
@@ -412,9 +434,14 @@ struct Host {
     void frame(bool exiting) {
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState state{XR_TYPE_FRAME_STATE};
+        const auto waiting=timing ? FrameClock::now() : 0;
         XR_OK(xrWaitFrame(xr.session,&wait,&state));
-        const auto now=GetTickCount64();
-        const auto interval=last_begin ? now-last_begin : 0;
+        const auto now=FrameClock::now();
+        const auto interval=SessionTiming::us(last_begin,now);
+        if (timing) {
+            timing->current.refresh=interval;
+            timing->current.wait=SessionTiming::us(waiting,now);
+        }
         last_begin=now;
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
         const auto began=xrBeginFrame(xr.session,&begin);
@@ -436,7 +463,14 @@ struct Host {
         bool render=!exiting && state.shouldRender && !channel().stopped() && predict(time);
         if (!render) policy.invalidate(client.poses.sequence);
         const bool fresh=!exiting && !channel().stopped() && consume(render,state);
-        if (render && !channel().stopped() && (fresh || policy.hold(GetTickCount64()))) {
+        const auto decision=FrameClock::now();
+        const bool show=render && !channel().stopped() && policy.hold(decision);
+        if (timing && render) {
+            timing->decide(policy,fresh,show,decision,GetTickCount64(),
+                           InterlockedCompareExchange(&channel().state,0,0));
+            timing->current.verified=InterlockedCompareExchange(&channel().verified_draws,0,0);
+        }
+        if (show) {
             for (unsigned i=0;i<2;++i) {
                 const auto& e=policy.visible.sample.eyes[i];
                 eyes[i].pose={{e.qx,e.qy,e.qz,e.qw},{e.x,e.y,e.z}};
@@ -460,19 +494,25 @@ struct Host {
         } else if (render) {
             ++missed;
             if (gap_reports++<6) {
-                const auto tick=GetTickCount64();
-                std::printf("OpenXR gap refresh=%llu game=%llu pose_ms=%llu released_ms=%llu "
-                            "refresh_ms=%llu mailbox=%ld retired=%u rejected=%u\n",
+                std::printf("OpenXR gap refresh=%llu game=%llu pose_ms=%.3f released_ms=%.3f "
+                            "refresh_ms=%.3f mailbox=%ld retired=%u rejected=%u\n",
                             uint64_t(submitted)+missed,policy.visible.frame,
-                            policy.visible.frame ? tick-policy.visible.sample.tick : 0,
-                            policy.released ? tick-policy.released : 0,interval,
+                            SessionTiming::us(policy.visible.sample.tick,decision)/1000.,
+                            SessionTiming::us(policy.released,decision)/1000.,interval/1000.,
                             InterlockedCompareExchange(&channel().state,0,0),retired,client.rejected);
             }
         }
         if (fresh || !render) last_render=GetTickCount64();
         begun=false;
+        const auto before_end=timing ? FrameClock::now() : 0;
         XR_OK(xrEndFrame(xr.session,&end));
-        retire();
+        const auto after_end=timing ? FrameClock::now() : 0;
+        retire(fresh);
+        if (timing && render) {
+            timing->current.end=SessionTiming::us(before_end,after_end);
+            timing->current.retire=SessionTiming::us(after_end,FrameClock::now());
+            timing->finish();
+        }
     }
 
     bool events() {
@@ -555,13 +595,14 @@ struct Host {
         }
         if (frames) {
             report_optics(client.poses.last.sample,client.header.width/2,client.header.height);
-            std::printf("OpenXR fresh pose to release: mean_ms=%.2f max_ms=%llu over_100ms=%u samples=%u\n",
-                        double(fresh_age_sum)/frames,fresh_age_max,fresh_over_100ms,frames);
+            std::printf("OpenXR fresh pose to release: mean_ms=%.2f max_ms=%.3f over_100ms=%u samples=%u\n",
+                        double(fresh_age_sum)/(1000.*frames),fresh_age_max/1000.,fresh_over_100ms,frames);
         }
         std::printf("OpenXR teardown tracking=%ld exited=%u timeout=%u\n",status,unsigned(exited),unsigned(timeout));
         std::printf("OpenXR finished fresh=%u submitted=%u held=%u empty=%u retired=%u rejected=%u "
                     "moved=%u returned=%u overlay=%u verification_bytes=%llu lost=%u\n",frames,submitted,
                     policy.reused,missed,retired,client.rejected,moved,returned,panel.draws,receiver.validation_bytes,unsigned(lost));
+        if (timing) NEED(timing->save());
         NEED(!timeout && !lost && (status==2 || (exited && !simulation)) && (!simulation || frames==limit));
         NEED(!verify_draw || (channel().verified_draws>=LONG(frames) && !channel().refused_draws));
         if (split_version) {
@@ -598,6 +639,7 @@ struct Host {
         }
         panel.overlay.shutdown(xr.device);
         if (pool) vkDestroyCommandPool(xr.device,pool,nullptr);
+        gpu_times.release();
         if (fence) vkDestroyFence(xr.device,fence,nullptr);
         receiver.release();
         for (auto& s:surfaces) if (s.chain) xrDestroySwapchain(s.chain);
@@ -615,6 +657,10 @@ int main(int argc,char** argv) {
         const char* manifest=std::getenv("XR_RUNTIME_JSON");
         NEED(argc==6 && LiveFrame::host_requested() && LiveGpu::requested());
         host.simulation=!std::strcmp(argv[1],"--simulator");
+        if (const auto* t=std::getenv("UEVR_VULKAN_TIMING")) {
+            NEED(host.simulation && !std::strcmp(t,"1"));
+            host.timing=std::make_unique<SessionTiming>();
+        }
         if (const auto* option=std::getenv("UEVR_VULKAN_VERIFY_DRAW")) {
             NEED(host.simulation && !std::strcmp(option,"1"));
             host.verify_draw=true;

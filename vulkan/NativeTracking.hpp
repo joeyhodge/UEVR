@@ -70,7 +70,8 @@ struct NativeTracking {
             stereo = self;
             mask = 0;
             if (eye || channel->stopped() || !channel->exchange_pose(current.sample, false) ||
-                GetTickCount64() - current.sample.tick > 250 || !current.sample.valid()) {
+                !FrameClock::within(current.sample.tick,FrameClock::now(channel->streaming_version()),250) ||
+                !current.sample.valid()) {
                 current.sample = {};
                 return false;
             }
@@ -193,7 +194,7 @@ struct NativeTracking {
         if (!frame || slot.busy.test_and_set()) return false;
         const bool match = slot.pair.frame == frame && slot.pair.sample.sequence &&
                            (!extent || !slot.width || (extent->width==slot.width && extent->height==slot.height)) &&
-                           GetTickCount64() - slot.pair.sample.tick <= 250;
+                           FrameClock::within(slot.pair.sample.tick,FrameClock::now(FrameClock::precise(slot.pair.sample.tick)),250);
         if (match) out = slot.pair;
         slot.busy.clear();
         return match;

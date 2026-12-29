@@ -18,7 +18,7 @@ struct FactoryMarkers {
         if (!recording.load(std::memory_order_acquire)) return;
         TrackedPair pair{};
         const bool exact=NativeTracking::get().resolve(frame,pair) &&
-                         fresh_pose(pair.sample.tick,GetTickCount64());
+                         fresh_pose(pair.sample.tick,FrameClock::now(FrameClock::precise(pair.sample.tick)));
         timeline.record({stage,GetCurrentThreadId(),frame,exact ? pair.sample.sequence : 0,0,true});
     }
     static void start(uint64_t frame) {

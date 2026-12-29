@@ -56,7 +56,7 @@ struct HeadsetPolicy {
     }
     bool hold(uint64_t now) const noexcept {
         return visible.frame && visible.sample.sequence>=minimum &&
-               released && now>=released && now-released<=hold_ms &&
+               FrameClock::within(released,now,hold_ms) &&
                fresh_pose(visible.sample.tick,now);
     }
 };

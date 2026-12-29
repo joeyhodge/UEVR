@@ -62,8 +62,8 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   optical centers when comparing asymmetric views. The final pose-age
   summary measures sample to host release for fresh pairs only, not
   display latency. The Epic observer reports transfer timings on retirement.
-* Optional `-VerifyDraw` is **simulator only**. It negotiates VXR2 with
-  the backend; a VXR1 peer cannot silently downgrade this check. On the
+* Optional `-VerifyDraw` is **simulator only**. It negotiates VXR6 with
+  the backend; a VXR5 peer cannot silently downgrade this check. On the
   exact Development and Epic builds only, the game-thread viewport call
   must see the tracked stereo pair before **and** after the original
   renderer runs. The check covers family and view ownership, pass and
@@ -99,6 +99,12 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   rejected draw layouts on retirement (`event=host_layout_rejected`).
   They describe ordering and equality within one presentation only;
   no image handles, pixel dumps or persistent shader IDs.
+* Optional `-Timing` is **simulator only** and off by default. Add it to
+  `Start-UEVRVulkanOpenXR.ps1`, not to the game's command line. This
+  writes [timing.csv](Compatibility.md#reading-the-timing-report) in the
+  printed OpenXR session directory when the run ends. Use matched host
+  and backend builds: VXR5-8 use QPC microseconds for frame age, and
+  refuse VXR1-4 peers. Timing is not required for the precise clock.
 * To explicitly try the system OpenXR runtime, replace the entire
   `@sim` splat with `-Headset`. No `XR_RUNTIME_JSON`, test motion, frame
   limit or validation layer is accepted there. No runtime registration,

@@ -27,6 +27,7 @@ struct VulkanHook {
         uint64_t timestamp{}, serial{};
         bool in_flight{}, publish{};
         TrackedPair rendered{};
+        uint64_t submit_tick{};
     } slots[2];
     std::atomic_uint occupied{};
     unsigned active{};
@@ -103,6 +104,8 @@ struct VulkanHook {
             if (!requested_tracking || out.camera_test || out.gpu_ready || out.offer.size ||
                 !StereoLayout::development(uintptr_t(GetModuleHandleW(nullptr))).ready() ||
                 !gpu.init(local,physical,device,instance,gipa,gdpa,api,id.driverUUID,device_info)) return false;
+            if (continuous && out.timing==1)
+                gpu.timing.init(instance,physical,device,gpu.graphics,gipa,gdpa,2);
             out.offer=local;
         }
         if (!storage.allocate(gpu_mode ? stride : 2 * stride, !gpu_mode, gpu_mode)) return false;
@@ -134,7 +137,7 @@ struct VulkanHook {
             r.extent.width != header.width || r.extent.height != header.height ||
             state.load() != State::idle || channel.frame->stopped() ||
             InterlockedCompareExchange(&channel.frame->state, 0, 0) != LiveFrame::available) return false;
-        auto now = GetTickCount64();
+        auto now = FrameClock::now(continuous);
         const auto busy = occupied.load();
         if (gpu_mode && published) {
             if (InterlockedCompareExchange(&channel.frame->gpu_ready,0,0)!=1) return false;
@@ -272,14 +275,15 @@ struct VulkanHook {
             // Once exported this image must be acquired and released by the
             // peer before reuse. Retire stale pairs locally *before* export.
             if (gpu_mode && display && serial > 1) {
-                const auto now=GetTickCount64();
+                const auto now=FrameClock::now(continuous);
+                slot.submit_tick=now;
                 const auto sampled=rendered.sample.tick;
-                if (sampled && sampled<=last_start && last_start<=now) {
-                    const auto age=now-sampled;
+                if (FrameClock::ordered(sampled,last_start) && last_start<=now) {
+                    const auto age=FrameClock::ms(sampled,now);
                     min_age=(std::min)(min_age,age);
                     max_age=(std::max)(max_age,age);
-                    recording_ms+=last_start-sampled;
-                    present_ms+=now-last_start;
+                    recording_ms+=FrameClock::ms(sampled,last_start);
+                    present_ms+=FrameClock::ms(last_start,now);
                     ++measured;
                 }
                 if (!fresh_pose(sampled,now)) {
@@ -377,6 +381,11 @@ struct VulkanHook {
             dst.serial = ++published;
             dst.timestamp = slots[newest].timestamp;
             dst.rendered = slots[newest].rendered;
+            if (continuous && dst.timing==1 && dst.serial>1) {
+                const auto transfer=gpu.timing.completed();
+                const auto sent=slots[newest].submit_tick;
+                dst.times={sent,sent,FrameClock::now(),transfer.ns[0]};
+            }
             delivered = slots[newest].serial;
             --discarded;
             if (!gpu_mode)

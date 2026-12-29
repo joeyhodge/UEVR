@@ -1,4 +1,5 @@
 #pragma once
+#include "FrameClock.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
@@ -13,7 +14,7 @@ namespace uevr::vkprobe {
 // never re-timestamp an old pose or extend the acceptance window.
 constexpr uint64_t pair_wait_ms(bool starting) noexcept { return starting ? 250 : 150; }
 constexpr bool fresh_pose(uint64_t tick, uint64_t now) noexcept {
-    return tick && tick <= now && now - tick <= pair_wait_ms(false);
+    return FrameClock::within(tick,now,pair_wait_ms(false));
 }
 
 constexpr int64_t refresh_prediction(int64_t base, int64_t period, uint64_t elapsed_ms, bool starting = false) noexcept {

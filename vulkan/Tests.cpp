@@ -12,6 +12,7 @@
 #include "Startup.hpp"
 #include "StereoStartup.hpp"
 #include "HeadsetPolicy.hpp"
+#include "SessionTiming.hpp"
 #include "ViewportReceipt.hpp"
 #include "SplitViewport.hpp"
 #include <cstdio>
@@ -2470,7 +2471,7 @@ static int factory_overlap_tests() {
         job.present=100;
         f.planes[0].busy=true;
         f.planes[4].busy=true;
-        f.planes[0].tick=GetTickCount64();
+        f.planes[0].tick=FrameClock::now();
         capture_status=export_status=VK_NOT_READY;
         reset_count=0;
         f.destroy=[](VkDevice,VkFence,const VkAllocationCallbacks*){};
@@ -2527,7 +2528,126 @@ static int factory_overlap_tests() {
     return 0;
 }
 
+static int parallel_recording_tests() {
+    auto trace=std::make_unique<SlateTrace>();
+    using S=SlateTrace;
+    VkCommandBuffer commands[S::ways+1]{};
+    const auto single=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    unsigned n=0;
+    for (uintptr_t k=1;n<std::size(commands) && k<100000;++k) {
+        const auto c=reinterpret_cast<VkCommandBuffer>(k);
+        if (!n || S::home(commands[0])==S::home(c)) commands[n++]=c;
+    }
+    CHECK(n==std::size(commands));
+    VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    info.commandBufferCount=1;
+    info.pCommandBuffers=commands;
+    auto record=[&] {
+        trace->begin(commands[0],single);
+        auto& left=trace->slot(commands[0]);
+        left.pass.kind=S::Kind::tone;
+        left.pass.eye=1;
+        left.frame=11;
+        trace->begin(commands[1],single);
+        trace->slot(commands[1]).frame=12;
+        return trace->collect(1,&info,nullptr);
+    };
+    // Reproduce direct-map loss. Only the live Development path opts in.
+    CHECK(!record().count);
+    trace->chain_change();
+    trace->retain_parallel=true;
+    auto batch=record();
+    CHECK(batch.count==1 && batch.passes[0].eye==1 && batch.frame==11);
+    CHECK(trace->retained_eyes==1 && trace->retained_labels==1 && trace->collisions==1);
+    CHECK(trace->slot(commands[1]).frame==12);
+    // A new Begin must invalidate a spill even with its home vacant.
+    trace->begin(commands[1],single);
+    CHECK(!trace->slot(commands[1]).frame);
+    trace->begin(commands[1],0);
+    CHECK(trace->slot(commands[1]).command!=commands[1]);
+    for (auto c:commands) trace->begin(c,single);
+    CHECK(trace->exhausted==1 && trace->slot(commands[S::ways]).command!=commands[S::ways]);
+    for (unsigned i=0;i<S::ways;++i) CHECK(trace->slot(commands[i]).command==commands[i]);
+    trace->chain_change();
+    for (auto c:commands) CHECK(trace->slot(c).command!=c);
+    return 0;
+}
+
+static int clock_and_timestamp_tests() {
+    using C=FrameClock;
+    const auto start=C::tag+1000000;
+    CHECK(C::now() && C::precise(C::now()));
+    CHECK(C::encode(10000000,10000000)==start && C::encode(2000011,2000000)==start+5);
+    CHECK(!C::encode(0,1) && !C::encode(1,0) && !C::encode(UINT64_MAX,1));
+    CHECK(!C::within(1000,start,150) && !C::within(start,1000,150));
+    CHECK(!C::within(start,start-1,1) && !C::within(C::tag,start,1000));
+    CHECK(C::ms(start,start+156200)==156);
+    HeadsetPolicy policy;
+    policy.visible.frame=77;
+    policy.visible.sample.sequence=1;
+    policy.visible.sample.tick=policy.released=start;
+    CHECK(policy.hold(start+82089) && policy.hold(start+90000) && !policy.hold(start+90001));
+    policy.released=start+100000;
+    CHECK(policy.hold(start+144532) && policy.hold(start+150000) && !policy.hold(start+150001));
+    auto packet=std::make_unique<LiveFrame>();
+    packet->pulse();
+    for (LONG v:{0x31525856,0x32525856,0x33525856,0x34525856}) {
+        packet->client_version=v;
+        CHECK(!packet->negotiate(true,true));
+    }
+    packet->client_version=LiveFrame::openxr_version;
+    packet->timing=2;
+    CHECK(!packet->negotiate(true,true));
+    packet->timing=1;
+    CHECK(packet->negotiate(true,true));
+    auto timing=std::make_unique<SessionTiming>();
+    packet->rendered=policy.visible;
+    packet->timestamp=start+20000;
+    packet->times={start+22000,start+25000,start+26000,33000};
+    timing->issued_pose(1,100);
+    timing->received(*packet,start+31000,start+33000,131);
+    timing->decide(policy,false,true,start+144532,256,LiveFrame::writing);
+    timing->finish();
+    const auto& row=timing->rows[0];
+    CHECK(row.frame==77 && row.held && !row.gap && row.pose==144532 && row.coarse_pose==156);
+    CHECK(row.to_scene==20000 && row.stage==2000 && row.queued==3000 && row.completion==1000 &&
+          row.published==5000 && row.release==2000 && row.gpu_export==33000);
+    timing->count=unsigned(std::size(timing->rows));
+    timing->finish();
+    CHECK(timing->dropped==1 && !timing->current.frame);
+    using T=GpuTiming;
+    CHECK(!T::supported(4,0,1) && !T::supported(4,65,1) && !T::supported(4,64,0));
+    CHECK(T::delta({(1ull<<36)-5,1},{1,1},36,2)==12);
+    CHECK(T::delta({UINT64_MAX-3,1},{4,1},64,.5f)==4);
+    CHECK(!T::delta({1,1},{5,0},64,1) && !T::delta({7,1},{4,1},64,1));
+    T timer{};
+    CHECK(!timer.completed().ns[0]);
+    static bool bad=false;
+    timer.pool=reinterpret_cast<VkQueryPool>(uintptr_t{1});
+    timer.count=4;
+    timer.bits=64;
+    timer.period=1;
+    timer.read=[](VkDevice,VkQueryPool,uint32_t first,uint32_t n,size_t bytes,void* data,
+                  VkDeviceSize stride,VkQueryResultFlags flags) {
+        bad|=first!=0 || n!=4 || bytes!=4*sizeof(T::Point) || stride!=sizeof(T::Point) ||
+            flags!=(VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (bad) return VK_NOT_READY;
+        auto p=static_cast<T::Point*>(data);
+        p[0]={3,1}; p[1]={8,1}; p[2]={18,1}; p[3]={88,0};
+        return VK_SUCCESS;
+    };
+    const auto durations=timer.completed();
+    CHECK(!bad && durations.ns[0]==5 && durations.ns[1]==10 && !durations.ns[2]);
+    timer.read=[](VkDevice,VkQueryPool,uint32_t,uint32_t,size_t,void*,VkDeviceSize,VkQueryResultFlags) {
+        return VK_NOT_READY;
+    };
+    CHECK(!timer.completed().ns[0]);
+    return 0;
+}
+
 int main() {
+    CHECK(parallel_recording_tests()==0);
+    CHECK(clock_and_timestamp_tests()==0);
     CHECK(factory_frame_tests()==0);
     CHECK(present_marker_tests()==0);
     CHECK(factory_overlap_tests()==0);

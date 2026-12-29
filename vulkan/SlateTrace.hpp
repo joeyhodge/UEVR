@@ -28,6 +28,7 @@ struct SlateTrace {
         VkAttachmentLoadOp load{};
         uint32_t viewport{}, scissor{}, draws{};
         uint64_t frame{};
+        bool displaced{};
     };
     struct Batch {
         std::array<Pass, 8> passes{};
@@ -47,6 +48,9 @@ struct SlateTrace {
 
     std::array<View, 2048> views{};
     std::array<Recording, 1024> recordings{};
+    std::array<bool,1024> spilled{};
+    bool retain_parallel{};
+    uint64_t collisions{}, retained_eyes{}, retained_labels{}, exhausted{};
     uint64_t epoch{}, serial{}, copy_serial{}, copy_view{};
     uint64_t copy_ticket{};
     VkQueue tracking_queue{};
@@ -84,11 +88,47 @@ struct SlateTrace {
         if (auto* v = lookup(handle)) *v = {};
     }
 
+    static constexpr unsigned ways=8;
+    static unsigned home(VkCommandBuffer cmd) noexcept {
+        return unsigned((reinterpret_cast<uint64_t>(cmd)*11400714819323198485ull)>>54);
+    }
     Recording& slot(VkCommandBuffer cmd) noexcept {
-        return recordings[(reinterpret_cast<uint64_t>(cmd) * 11400714819323198485ull) >> 54];
+        const auto at=home(cmd);
+        auto& direct=recordings[at];
+        if (!retain_parallel || direct.command==cmd || !spilled[at]) return direct;
+        for (unsigned i=1;i<ways;++i) {
+            auto& other=recordings[(at+i)%recordings.size()];
+            if (other.command==cmd) return other;
+        }
+        return direct; // All callers require exact command identity.
     }
     void begin(VkCommandBuffer cmd, VkCommandBufferUsageFlags flags) noexcept {
-        slot(cmd) = flags == VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT ? Recording{cmd} : Recording{};
+        const bool single=flags==VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        const auto at=home(cmd);
+        auto& direct=recordings[at];
+        if (!retain_parallel || direct.command==cmd || (!direct.command && !spilled[at])) {
+            direct=single ? Recording{cmd} : Recording{};
+            return;
+        }
+        // Parallel translation can begin another recording between the
+        // eye's last draw and its submit. Never replace a different live
+        // handle or resurrect a re-recorded one after a slot becomes free.
+        Recording* free{};
+        for (unsigned i=0;i<ways;++i) {
+            auto& r=recordings[(at+i)%recordings.size()];
+            if (r.command==cmd) { r=single ? Recording{cmd} : Recording{}; return; }
+            if (!r.command && !free) free=&r;
+            if (r.command && home(r.command)==at && !r.displaced) {
+                ++collisions;
+                r.displaced=true;
+            }
+        }
+        if (!single) return;
+        if (free) {
+            if (free!=&direct) spilled[at]=true;
+            *free=Recording{cmd};
+        }
+        else ++exhausted;
     }
     void push(VkCommandBuffer cmd, const char* name) noexcept {
         const bool tone = name && (!std::strcmp(name, "Tonemap") || !std::strncmp(name, "Tonemap ", 8));
@@ -195,6 +235,10 @@ struct SlateTrace {
                 auto& r = slot(cmd);
                 seen_copy |= cmd == copy;
                 if (r.command != cmd) continue;
+                if (r.displaced) {
+                    retained_eyes+=r.pass.kind==Kind::tone && r.pass.eye;
+                    retained_labels+=r.frame && r.frame!=UINT64_MAX;
+                }
                 if (r.frame) {
                     if (r.frame == UINT64_MAX || b.frame || b.count || seen_copy) b.ambiguous_frame = true;
                     b.frame = r.frame;
@@ -261,6 +305,7 @@ struct SlateTrace {
         ++epoch;
         reset();
         recordings.fill({});
+        spilled.fill(false);
     }
     uint64_t consume(uint64_t flight) noexcept {
         const auto matched = flight && flight == copy_serial ? copy_view : 0;
