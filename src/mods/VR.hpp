@@ -20,6 +20,8 @@
 
 #include <safetyhook.hpp>
 #include <sdk/Math.hpp>
+#include <sdk/EngineVersion.hpp>
+#include <sdk/UE6Contracts.hpp>
 
 #include "vr/runtimes/OpenVR.hpp"
 #include "vr/runtimes/OpenXR.hpp"
@@ -559,13 +561,22 @@ public:
     }
     bool wants_dispatch_openvr_movie() const;
 
-    bool is_using_synchronized_afr() const {
+    bool requests_synced_draw() const {
         return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED ||
                (m_extreme_compat_mode->value() && m_rendering_method->value() == RenderingMethod::NATIVE_STEREO);
     }
 
+    bool supports_synced_draw() const {
+        return sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major) ||
+            (m_fake_stereo_hook && m_fake_stereo_hook->ue6_direct_redraw_ready());
+    }
+
+    bool is_using_synchronized_afr() const {
+        return requests_synced_draw() && supports_synced_draw();
+    }
+
     bool is_using_strict_synchronized_afr() const {
-        return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED;
+        return m_rendering_method->value() == RenderingMethod::SYNCHRONIZED && supports_synced_draw();
     }
 
     bool is_nascar_code_preserving_mode() const {
@@ -705,6 +716,7 @@ public:
     }
 
     bool is_splitscreen_compatibility_enabled() const {
+        if (!sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major)) { return false; }
         if (is_using_mono()) { return false; }
         if (uevr::nascar::is_target()) { return false; }
         return m_splitscreen_compatibility_mode->value();
@@ -721,6 +733,9 @@ public:
     }
 
     bool is_native_stereo_fix_enabled() const {
+        // Do not allocate captures or mutate view pairs until the new UE6
+        // renderer's family ownership and render-thread ABI are binary-verified.
+        if (sdk::get_engine_version().major == 6) { return false; }
         if (is_mono_transition_quiescing()) { return false; }
         if (uevr::nascar::is_target()) {
             return is_nascar_native_stereo_fix_requested() && m_fake_stereo_hook && m_fake_stereo_hook->is_nascar_native_ready();
