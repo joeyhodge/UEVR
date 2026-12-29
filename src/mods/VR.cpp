@@ -5371,7 +5371,7 @@ void VR::update_imgui_state_from_xinput_state(XINPUT_STATE& state, bool is_vr_co
             const auto controller_forward = controller_rotation * glm::vec3(0.0f, 0.0f, 1.0f);
             const auto controller_angle = glm::atan2(controller_forward.x, controller_forward.z);
 
-            // Normalize angles to [0, 2Ï€]
+            // Normalize angles to [0, 2π]
             const auto normalized_left_stick_angle = left_stick_angle < 0 ? left_stick_angle + 2 * glm::pi<float>() : left_stick_angle;
             const auto normalized_controller_angle = controller_angle < 0 ? controller_angle + 2 * glm::pi<float>() : controller_angle;
 
@@ -5387,7 +5387,7 @@ void VR::update_imgui_state_from_xinput_state(XINPUT_STATE& state, bool is_vr_co
             const auto hmd_forward = hmd_rotation * glm::vec3(0.0f, 0.0f, 1.0f);
             const auto hmd_angle = glm::atan2(hmd_forward.x, hmd_forward.z);
 
-            // Normalize angles to [0, 2Ï€]
+            // Normalize angles to [0, 2π]
             const auto normalized_left_stick_angle = left_stick_angle < 0 ? left_stick_angle + 2 * glm::pi<float>() : left_stick_angle;
             const auto normalized_hmd_angle = hmd_angle < 0 ? hmd_angle + 2 * glm::pi<float>() : hmd_angle;
 
