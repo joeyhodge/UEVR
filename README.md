@@ -6,6 +6,8 @@ Universal Unreal Engine VR Mod (4/5)
 
 4.8 - 5.9
 
+Experimental: [UE6.0.0 Win64 setup and limitations](docs/ue6-refresh-20261228.md).
+
 ## Links
 
 - [Download (Stable release)](https://github.com/praydog/UEVR/releases)
