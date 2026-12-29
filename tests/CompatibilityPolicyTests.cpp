@@ -217,12 +217,14 @@ void test_scene_view_layouts() {
         "UE5.6 patch versions must select the UE5.6/5.7 layout");
     expect(classify_engine_version_string(L"5.8.2") == FSceneViewInitLayout::UE58,
         "UE5.8 patch versions must select the validated UE5.8 layout");
+    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
+        "UE5.9 retains its independently reviewed initializer");
+    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 string detection uses its explicit layout");
+    expect(classify_engine_version_string(L"6.1") == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor string detection fails closed");
     expect(classify_engine_version_string(L"5.8.4") == FSceneViewInitLayout::UE58,
         "source-reviewed UE5.8.4 retains the UE5.8 view-init layout");
-    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
-        "UE5.9 string detection selects its separate reviewed initializer prefix");
-    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 string detection must fail closed");
     expect(!classify_engine_version_string(L"5.5.4").has_value(),
         "pre-UE5.6 string detection must retain the file-version fallback");
 
@@ -254,8 +256,10 @@ void test_scene_view_layouts() {
         "UE5.8 must use the skylight-scale layout");
     expect(classify_engine_version(5, 10) == FSceneViewInitLayout::UnsupportedNewer,
         "unknown future UE5 layouts must fail closed");
-    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 layouts must fail closed until validated");
+    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 layout is explicit, not a UE5 alias");
+    expect(classify_engine_version(6, 1) == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor layout fails closed");
 
     expect(world_to_meters_delta(FSceneViewInitLayout::UE4_8_UE4_15) == 4,
         "UE4.8-4.15 WorldToMeters must immediately follow StereoPass");

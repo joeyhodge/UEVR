@@ -65,6 +65,7 @@
 #include "utility/Logging.hpp"
 
 #include "VR.hpp"
+#include "vr/UECompatibility.hpp"
 #include "vr/GalacticRacerPanini.hpp"
 #include "vr/GalacticRacerLetterboxing.hpp"
 #include "vr/Stalker2NativePolicy.hpp"
@@ -120,6 +121,14 @@ bool VR::on_openxr_resolution_scale_changed(
 
     const auto legacy_live_policy = []() {
         static const auto result = []() {
+            if (sdk::get_engine_version().major == 6) {
+                const auto& profile = uevr::compat::get();
+                return OpenXRResolutionReconfigurePolicy{
+                    .live_allowed = profile.supports_live_openxr_resize,
+                    .version = utility::narrow(sdk::format_engine_version(profile.version, true)),
+                    .reason = "ue6_source_profile"
+                };
+            }
             const auto disk_version = sdk::get_file_version_info();
             const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
@@ -315,6 +324,7 @@ std::string hitch_timestamp_suffix() {
 }
 
 bool is_ue_5_7_or_newer_for_ui_layer_pose() {
+    if (sdk::get_engine_version().major == 6) { return uevr::compat::get().supports_ui_layer_pose; }
     static const auto result = []() {
         const auto disk_version = sdk::get_file_version_info();
         const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
@@ -5361,7 +5371,7 @@ void VR::update_imgui_state_from_xinput_state(XINPUT_STATE& state, bool is_vr_co
             const auto controller_forward = controller_rotation * glm::vec3(0.0f, 0.0f, 1.0f);
             const auto controller_angle = glm::atan2(controller_forward.x, controller_forward.z);
 
-            // Normalize angles to [0, 2π]
+            // Normalize angles to [0, 2Ï€]
             const auto normalized_left_stick_angle = left_stick_angle < 0 ? left_stick_angle + 2 * glm::pi<float>() : left_stick_angle;
             const auto normalized_controller_angle = controller_angle < 0 ? controller_angle + 2 * glm::pi<float>() : controller_angle;
 
@@ -5377,7 +5387,7 @@ void VR::update_imgui_state_from_xinput_state(XINPUT_STATE& state, bool is_vr_co
             const auto hmd_forward = hmd_rotation * glm::vec3(0.0f, 0.0f, 1.0f);
             const auto hmd_angle = glm::atan2(hmd_forward.x, hmd_forward.z);
 
-            // Normalize angles to [0, 2π]
+            // Normalize angles to [0, 2Ï€]
             const auto normalized_left_stick_angle = left_stick_angle < 0 ? left_stick_angle + 2 * glm::pi<float>() : left_stick_angle;
             const auto normalized_hmd_angle = hmd_angle < 0 ? hmd_angle + 2 * glm::pi<float>() : hmd_angle;
 
@@ -5803,7 +5813,8 @@ nlohmann::json VR::get_support_diagnostics() {
         if (lock.owns_lock()) { ui = m_ui_layer_pose_snapshot; }
     }
     nlohmann::json result{
-        {"rendering_method", {{"requested", requested_rendering_method()}, {"effective", m_rendering_method->value()},
+        {"rendering_method", {{"requested", requested_rendering_method()}, {"effective", requests_synced_draw() && !supports_synced_draw() ?
+            static_cast<int>(RenderingMethod::ALTERNATING) : m_rendering_method->value()},
             {"mono_generation", mono_generation()}, {"mono_status", mono_status()}, {"transition_pending", is_mono_transition_pending()}}},
         {"read_only", true}, {"cvars", std::move(cvars)}, {"openxr", std::move(xr)},
         {"pacing", utility::support::pacing(display_period, cap)},
@@ -15696,6 +15707,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
         } else {
             rendering_method_changed = m_rendering_method->draw("Rendering Method");
+            if (sdk::get_engine_version().major == 6 && requests_synced_draw()) {
+                ImGui::TextWrapped(supports_synced_draw() ? "UE6: Synced with verified direct viewport redraw." :
+                    "UE6: using alternating eyes. A standalone viewport redraw has not been verified.");
+            }
         }
         if (has_unsupported_rendering_method()) {
             ImGui::TextWrapped("Unsupported rendering method ID %d is preserved; select an available method.", requested_rendering_method());
@@ -15743,6 +15758,9 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
         if (is_dibr_rendering_method_selected()) {
             const auto dibr_single_view = is_dibr_single_view_requested();
+            if (dibr_single_view && sdk::get_engine_version().major == 6) {
+                ImGui::TextWrapped("UE6: single-view suppression unavailable. Retaining both engine views; normal DIBR depth checks still apply.");
+            }
             ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
             if (ImGui::TreeNode(dibr_single_view ?
                     "Synthetic Stereo (DIBR Single View, Experimental)" :
@@ -15904,6 +15922,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "learning and the game needs UEVR to force Unreal to create a second scene history.");
             if (uevr::nascar::is_target()) {
                 ImGui::TextWrapped("NASCAR: bounded lazy allocation during normal view setup. No PostInitProperties replay, extra rendered views, or protected-image hooks. Native is unchanged.");
+            } else if (sdk::get_engine_version().major == 6) {
+                ImGui::TextWrapped("UE6: histories are allocated by normal engine view setup for the current world. No PostInitProperties replay or private view-state allocator calls.");
             } else {
                 ImGui::TextWrapped(
                     "Risky/legacy path: enable before injection or a scene load when possible; avoid live toggle spam.");
@@ -15920,6 +15940,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 draw_status_badge("Native Fix status:", "skipped: disabled", skipped_color);
             } else if (m_rendering_method->value() != RenderingMethod::NATIVE_STEREO) {
                 draw_status_badge("Native Fix status:", "skipped: Native Stereo rendering required", skipped_color);
+            } else if (sdk::get_engine_version().major == 6) {
+                draw_status_badge("Native Fix status:", "blocked: UE6 renderer ownership needs binary validation; ordinary Native is unchanged", blocked_color);
             } else if (m_fake_stereo_hook == nullptr) {
                 draw_status_badge("Native Fix status:", "unavailable: stereo hook not installed", blocked_color);
             } else if (is_native_stereo_fix_enabled() || is_nascar_native_stereo_fix_requested()) {
