@@ -397,6 +397,8 @@ private:
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_game_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_sw_zero_company_scene_conversion_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_ui_batch_alpha_invert{};
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_ue60_ui_alpha_root{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ue60_ui_alpha_pso{};
 
     ID3D12Resource* m_last_checked_native{nullptr};
     std::atomic_uint64_t m_stupid_never_dies_openvr_ui_resize_pending{};
