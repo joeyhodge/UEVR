@@ -3,7 +3,7 @@
 #include "StereoLayout.hpp"
 #ifdef UEVR_ENABLE_VULKAN
 #include "StereoStartup.hpp"
-#include "ViewportReceipt.hpp"
+#include "SplitViewport.hpp"
 #endif
 #include <atomic>
 #include <intrin.h>
@@ -22,6 +22,8 @@ struct NativeTracking {
     std::atomic_bool installed{};
 #ifdef UEVR_ENABLE_VULKAN
     ViewportAdapter renderer{};
+    SplitViewport split{};
+    std::atomic_bool rejected{};
 #endif
     struct Entry {
         std::atomic_flag busy{};
@@ -142,22 +144,44 @@ struct NativeTracking {
         const auto frame=t.current.frame;
         ViewportReceipt before{},after{};
         auto result=before.read(adapter.layout,uintptr_t(family),t.current);
-        adapter.original(self,canvas,family);
+        unsigned calls{};
+        if (result==ViewportReceipt::ok && t.split.version) {
+            bool authorized=false;
+            if (!t.rejected.load() && TryAcquireSRWLockShared(&t.access)) {
+                authorized=t.installed.load() && t.channel && t.channel->permits_split(t.split.version);
+                ReleaseSRWLockShared(&t.access);
+            }
+            // Stop before Draw must not start another split. Once started,
+            // finish restoring even if the client exits.
+            if (authorized) result=t.split.draw(adapter,self,canvas,family,before,t.layout.counter,frame,calls);
+            else result=ViewportReceipt::changed;
+        }
+        if (!calls) adapter.original(self,canvas,family);
         if (!t.installed.load() || !TryAcquireSRWLockShared(&t.access)) return;
         if (t.channel && !t.channel->stopped()) {
             if (!ViewportReceipt::leave(t.mask,frame,t.current.frame,*t.layout.counter))
                 result=ViewportReceipt::changed;
+            if (result==ViewportReceipt::ok && t.split.version &&
+                (calls!=(t.split.version==LiveFrame::linked_version ? 1u : 2u) ||
+                 !t.channel->permits_split(t.split.version)))
+                result=ViewportReceipt::rendered;
             if (result==ViewportReceipt::ok) {
                 result=after.read(adapter.layout,uintptr_t(family),t.current);
-                if (result==ViewportReceipt::ok && before!=after) result=ViewportReceipt::changed;
+                if (result==ViewportReceipt::ok && before!=after) result=ViewportReceipt::restoration;
             }
             if (result==ViewportReceipt::ok) {
                 const auto& rect=before.eyes[1].rect;
+                if (calls) {
+                    InterlockedExchangeAdd(&t.channel->renderer_calls,LONG(calls));
+                    InterlockedIncrement(&t.channel->split_draws);
+                }
                 t.publish(rect.right,rect.bottom);
                 InterlockedIncrement(&t.channel->verified_draws);
             } else {
+                t.rejected.store(true);
                 InterlockedExchange(&t.channel->last_refusal,LONG(result));
                 InterlockedIncrement(&t.channel->refused_draws);
+                if (t.split.version) t.channel->close();
             }
         }
         ReleaseSRWLockShared(&t.access);
@@ -217,10 +241,11 @@ struct NativeTracking {
         // even after the Vulkan loader releases its last instance.
         HMODULE keep{};
 #ifdef UEVR_ENABLE_VULKAN
-        if (f.backend_version==LiveFrame::receipt_version &&
+        if (LiveFrame::receipts(f.backend_version) &&
             (!f.streaming_version() || !renderer.identify(module,renderer_module,layout))) return false;
+        if (LiveFrame::split(f.backend_version) && !split.identify(f.backend_version,module,renderer)) return false;
 #else
-        if (f.backend_version==LiveFrame::receipt_version) return false;
+        if (LiveFrame::receipts(f.backend_version)) return false;
 #endif
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<LPCWSTR>(&offset), &keep) || !set_slots(true)) return false;

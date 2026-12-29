@@ -74,6 +74,31 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   Check `OpenXR viewport verified=... refused=0 last_reason=0` as well
   as frame, layer and validation results. A clean draw count alone does
   not prove that the compositor received every frame.
+* For the simulator only, select `-RenderMode NativeFix` or
+  `-RenderMode Synced` on Start-UEVRVulkanOpenXR.ps1. For Epic, **also**
+  add `-AllowSplitViews` when starting the launcher with `-OpenXRHost`.
+  Choose just one mode per launch. Native (the default) never splits a
+  family. Both experimental modes require the draw check above, plus
+  their own backend/host protocol; neither falls back to a Native image.
+  These are Vulkan experiments, not the DirectX capture or tick hooks.
+  See [split-view limits and measurements](Compatibility.md#split-view-tests).
+  For example, with Epic closed, the launch options above, and the
+  simulator splat already defined:
+
+  ~~~powershell
+  $run = .\Start-UEVRVulkanFactory.ps1 -GameDirectory 'D:\Games\Satisfactory' -OpenXRHost -AllowSplitViews
+  # Launch Satisfactory and wait for a stable outdoor gameplay HUD.
+  .\Start-UEVRVulkanOpenXR.ps1 -ObserverSession $run.ObserverSession -RenderMode Synced -ColorMatte @sim
+  ~~~
+
+  For the lower-latency comparison enter `r.OneFrameThreadLag 0` in
+  Satisfactory's console after the world loads, then close the console
+  **before** starting the host. This is optional and can reduce throughput.
+  Neither the launcher nor the backend sets or persists this value.
+  Relaunch the game for the next mode. The backend reports up to eight
+  rejected draw layouts on retirement (`event=host_layout_rejected`).
+  They describe ordering and equality within one presentation only;
+  no image handles, pixel dumps or persistent shader IDs.
 * To explicitly try the system OpenXR runtime, replace the entire
   `@sim` splat with `-Headset`. No `XR_RUNTIME_JSON`, test motion, frame
   limit or validation layer is accepted there. No runtime registration,
@@ -82,10 +107,11 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   timeline/Win32 sharing, SRGB RGBA8 or BGRA8, and opaque stereo plus a
   quad. Unsupported configurations stop; there is no DirectX fallback.
 * With the game focused: Insert toggles the headset ImGui panel. While
-  open, F5 recenters, F6 toggles the HUD matte, F7/F8 adjust width,
-  F9/F10 adjust distance and End disconnects. Keys are not swallowed;
+  open, F5 recenters, F6 cycles neutral, opaque and experimental tint
+  fitting, F7/F8 adjust width, F9/F10 adjust distance and End disconnects.
+  Keys are not swallowed;
   they may also activate game bindings. These are session-only controls,
-  not the complete UEVR menu, controller support, Native Fix or Synced.
+  not the complete UEVR menu or controller support.
 * The OpenXR projection uses the rendered eye poses and FOVs. At a
   missed game refresh only the complete projection and its own quad can
   repeat, within 90 ms of release and 150 ms of the pose sample.
@@ -99,10 +125,12 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   request count separately. It does not retry the wait on a gap.
 * The pre-Slate A2B10G10R10 SDR image supplies both eye rectangles.
   The GPU writes a fresh premultiplied UI layer, optionally fitting
-  neutral translucent pixels against the original image. This is not
-  lossless Slate isolation: ambiguous artwork, blur and colored
-  translucency retain their composited color as opaque changes. Width,
-  height, generation and device identity are fixed during the run.
+  neutral translucent pixels against the original image. `-ColorMatte`
+  starts in experimental tint mode. For changed pixels with clear
+  source alpha and partial final alpha, it also checks whether adjacent
+  colors fit a common blend within the same eye. This is not lossless
+  Slate isolation: ambiguous pixels retain their composited color.
+  Width, height, generation and device identity are fixed during the run.
   Restart after a resize or ownership change. This path does not select
   HMD-recommended render dimensions or handle HDR.
 

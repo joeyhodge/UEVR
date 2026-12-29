@@ -141,7 +141,10 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
         InterlockedCompareExchange(&f.owner, LONG(GetCurrentProcessId()),0)) return;
     if (!f.negotiate(continuous,capture && capture->output.enabled() &&
             StereoStartup::get().state.load()==StereoStartup::State::created)) { f.close(); return; }
-    if (capture) capture->continuous=continuous;
+    if (capture) {
+        capture->continuous=continuous;
+        capture->split=continuous && LiveFrame::split(f.backend_version);
+    }
     Module engine{L"FactoryGameEGS-Engine-Win64-Shipping.dll"};
     Module core{L"FactoryGameEGS-Core-Win64-Shipping.dll"};
     Module rhi{L"FactoryGameEGS-VulkanRHI-Win64-Shipping.dll"};
@@ -150,7 +153,7 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     const bool correlate=observer && observer->correlate;
     Module slate{correlate ? L"FactoryGameEGS-SlateRHIRenderer-Win64-Shipping.dll" : nullptr};
     Module commands{correlate ? L"FactoryGameEGS-RHI-Win64-Shipping.dll" : nullptr};
-    Module renderer{f.backend_version==LiveFrame::receipt_version ? L"FactoryGameEGS-Renderer-Win64-Shipping.dll" : nullptr};
+    Module renderer{LiveFrame::receipts(f.backend_version) ? L"FactoryGameEGS-Renderer-Win64-Shipping.dll" : nullptr};
     auto& adapter = NativeTracking::get();
     if (!layout.ready() || (observer && (observer->stopping.load() || core.handle!=observer->core)) ||
         (correlate && !FactoryMarkers::verified(slate.address(),commands.address(),engine.address(),core.address())) ||

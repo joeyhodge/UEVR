@@ -16,9 +16,11 @@ struct FactorySlate {
             r->extent.width==header.width && r->extent.height==header.height && r->extent.depth==1 &&
             (r->usage&usage)==usage && !(r->usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
     }
-    static bool scene_end(const ClassicTrace::Dynamic& d,const ClassicTrace::Pass& p,Layout layout) noexcept {
+    static bool scene_end(const ClassicTrace::Dynamic& d,const ClassicTrace::Pass& p,Layout layout,
+                          bool split=false) noexcept {
         const bool game=layout==Layout::hud;
-        if (layout==Layout::unknown || d.overflow || d.used!=(game ? 1u : 2u) ||
+        const bool together=game && split && d.used==2;
+        if (layout==Layout::unknown || d.overflow || d.used!=(game && !together ? 1u : 2u) ||
             p.fb.count!=1 || !p.fb.target.image || p.fb.target.wsi ||
             !p.fb.target.source || p.fb.target.format!=VK_FORMAT_A2B10G10R10_UNORM_PACK32 || !p.fb.target.lifetime ||
             p.fb.target.slice!='0' || !p.cmd || !p.pipeline || p.paired_scissors!=2 ||
@@ -29,11 +31,18 @@ struct FactorySlate {
             last.pipeline!=p.pipeline || last.lifetime!=p.fb.target.lifetime) return false;
         if (!game && (a.pipeline==last.pipeline || a.lifetime==last.lifetime ||
             a.indices!=last.indices || last.vertices!='p')) return false;
+        // Epic can batch both singleton families on the same command.
+        // Require clear-left/load-right on one view, not two right filters.
+        if (together && (a.pipeline!=last.pipeline || a.lifetime!=last.lifetime ||
+            a.indices!=last.indices || last.vertices!='F' || !a.render_pass ||
+            !last.render_pass || a.render_pass==last.render_pass)) return false;
         for (unsigned i=0;i<d.used;++i) {
             const auto* e=&d.events[i];
+            const bool left=together && !i;
+            const unsigned eye=left ? 1u : 2u;
             if (e->copy || e->ticket || e->source!=p.fb.target.source || e->command!=p.cmd ||
-                e->draws!=2 || e->triangles!=2 || e->indexed!=1 || e->draw_count!=1 ||
-                e->shape!='T' || e->compositing!='W' || e->attachment!='L' ||
+                e->draws!=eye || e->triangles!=eye || e->indexed!=1 || e->draw_count!=1 ||
+                e->shape!='T' || e->compositing!='W' || e->attachment!=(left ? 'C' : 'L') ||
                 e->slice!='0' || e->area!='F' || e->slate!='.') return false;
         }
         return true;
@@ -65,14 +74,27 @@ struct FactorySlate {
         }
         return s.commands[n]<='X';
     }
+    static bool hud_commands(const ClassicTrace::Sequence& s,bool split) noexcept {
+        if (!std::memcmp(s.commands,"ABCD",4)) return true;
+        if (!split) return false;
+        // A repeated handle can be one recording (scene_end checks
+        // both events), or a new Begin after the left submission.
+        if (!std::memcmp(s.commands,"AABC",4))
+            return s.first_recording && s.second_recording>=s.first_recording;
+        // Unreal can recycle the first command handle for Slate.
+        // It must have been begun again after the submitted left pass.
+        return !std::memcmp(s.commands,"ABAC",4) && s.first_recording &&
+               s.third_recording>s.first_recording;
+    }
     // Stable outdoor gameplay in the same Shipping build uses two
     // identical screen filters and ONE indexed HUD pass. Neither the
     // loading overlay nor a truncated LRR menu is this layout.
-    static bool hud(const ClassicTrace::Sequence& s) noexcept {
+    static bool hud(const ClassicTrace::Sequence& s,bool split=false) noexcept {
         return s.source && s.queue && !s.incomplete && !s.invalid && !s.mixed_frames &&
             s.copied && s.halves==3 && !s.repeated && s.pass_count==3 && s.used==4 &&
             (!s.scene_ticket || s.scene_position==2) && s.indexed_after>=10 &&
-            !std::memcmp(s.order,"LRFC",4) && !std::memcmp(s.commands,"ABCD",4) &&
+            !std::memcmp(s.order,"LRFC",4) &&
+            hud_commands(s,split) &&
             !std::memcmp(s.pipelines,"AA-",3) && !std::memcmp(s.passes,"ABB",3) &&
             !std::memcmp(s.vertices,"FF",2) && !std::memcmp(s.counts,"11+",3) &&
             !std::memcmp(s.streams,"AAB",3) && !std::memcmp(s.shapes,"TTI",3) &&
@@ -80,8 +102,8 @@ struct FactorySlate {
             !std::memcmp(s.slices,"000",3) && !std::memcmp(s.areas,"FFF",3) &&
             !std::memcmp(s.compositing,"WWA",3) && !std::memcmp(s.slate,"..S",3);
     }
-    static Layout classify(const ClassicTrace::Sequence& s) noexcept {
-        if (hud(s)) return Layout::hud;
+    static Layout classify(const ClassicTrace::Sequence& s,bool split=false) noexcept {
+        if (hud(s,split)) return Layout::hud;
         return menu(s) ? Layout::menu : Layout::unknown;
     }
 };

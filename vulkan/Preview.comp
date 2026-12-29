@@ -45,21 +45,63 @@ uvec3 encode(vec3 c) {
     vec3 srgb = mix(12.92*c, 1.055*pow(c, vec3(1.0/2.4))-0.055, greaterThan(c, vec3(0.0031308)));
     return uvec3(clamp(srgb,0.0,1.0)*255.0+0.5);
 }
-uint slate(uint a, uint b, uvec3 base) {
+ivec3 channels(uint v) {
+    return ivec3(uvec3(v, v >> 10, v >> 20) & 1023u);
+}
+int peak(ivec3 v) {
+    return max(v.x,max(v.y,v.z));
+}
+// A single before/after pair cannot identify a tinted overlay. Test a
+// shared premultiplied color and transmission across three different
+// backgrounds. Fit on the strongest channel, verify all nine samples.
+int colorFit(uint i, uint stepSize, ivec3 s, ivec3 d, uint bucket) {
+    uint l=packedColor[i-stepSize], r=packedColor[i+stepSize];
+    uint u=packedColor[pixels+i-stepSize], v=packedColor[pixels+i+stepSize];
+    if (((l|r)>>30)!=0u || (u>>30)!=bucket || (v>>30)!=bucket) return 0;
+    ivec3 x=channels(l), y=channels(r), p=channels(u), q=channels(v);
+    ivec3 diff=abs(x-y);
+    int span=peak(diff);
+    if (span<48 || peak(abs(x-s))<3 || peak(abs(y-s))<3) return 0;
+    int k=diff.x==span ? 0 : diff.y==span ? 1 : 2;
+    int t=x[k]>y[k] ? p[k]-q[k] : q[k]-p[k];
+    if (t<=0 || t>=span) return 0;
+    int alpha=((span-t)*255+span/2)/span;
+    if (abs(alpha-int(bucket)*85)>43) return 0;
+    ivec3 ink=span*d-t*s;
+    int tol=span*3/2;
+    if (peak(-ink)>tol || peak(ink)>(span-t)*1023+tol ||
+        peak(abs(span*p-t*x-ink))>tol || peak(abs(span*q-t*y-ink))>tol) return 0;
+    return alpha;
+}
+int colorAlpha(uint i, uint a, uint b, uvec3 s, uvec3 d) {
+    uint width=partial>>8, bucket=b>>30;
+    // Only a known transition from transparent into a partial bucket.
+    // Never borrow from the other eye, an adjacent row or another frame.
+    if (width<6u || (a>>30)!=0u || bucket==0u || bucket==3u) return 0;
+    uint halfWidth=width/2u, x=i%halfWidth;
+    int h=0, v=0;
+    if (x>0u && x+1u<halfWidth) h=colorFit(i,1u,ivec3(s),ivec3(d),bucket);
+    if (i>=width && i+width<pixels) v=colorFit(i,width,ivec3(s),ivec3(d),bucket);
+    if (h!=0 && v!=0 && abs(h-v)>4) return 0;
+    return max(h,v);
+}
+uint slate(uint i, uint a, uint b, uvec3 base) {
     if (((a ^ b) & 0x3fffffffu) == 0u) return 0u;
     uvec3 finalRGB = uvec3(b, b >> 10, b >> 20) & 1023u;
     if ((partial & 2u) != 0u) {
         uint shade = neutral(a,b);
-        if (shade != 0u) {
+        int fitted=0;
+        if (shade==0u && (partial & 8u)!=0u) fitted=colorAlpha(i,a,b,base,finalRGB);
+        if (shade != 0u || fitted!=0) {
             // UE blended in the encoded image. Recover a premultiplied
             // linear layer that recomposes over the original scene. Use
-            // the least opacity that fits all three channels, rounding up.
+            // at least the opacity that fits all three channels, rounding up.
             vec3 s = linearize(vec3(base)/1023.0);
             vec3 d = linearize(vec3(finalRGB)/1023.0);
             vec3 delta = d-s;
             vec3 span = mix(s, 1.0-s, greaterThan(delta,vec3(0.0)));
             vec3 lower = abs(delta)/max(vec3(0.000001),span);
-            float alpha = ceil(255.0*min(1.0,max(lower.r,max(lower.g,lower.b))));
+            float alpha = max(float(fitted),ceil(255.0*min(1.0,max(lower.r,max(lower.g,lower.b)))));
             vec3 rgb = clamp(d-(1.0-alpha/255.0)*s, vec3(0.0),vec3(alpha/255.0));
             return packed8(encode(rgb),uint(alpha));
         }
@@ -78,7 +120,7 @@ void main() {
 #ifdef UEVR_XR_DISPLAY
     uvec3 base = uvec3(a,a>>10,a>>20) & 1023u;
     outputColor[i] = packed8((base*255u+511u)/1023u,255u);
-    outputColor[pixels+i] = slate(a,b,base);
+    outputColor[pixels+i] = slate(i,a,b,base);
 #else
     if (((a ^ b) & 0x3fffffffu) == 0u) {
         outputColor[i] = 0u;

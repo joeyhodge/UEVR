@@ -18,6 +18,7 @@ struct GpuReceiver {
     unsigned verified{};
     bool translucent{};
     bool neutral{};
+    bool color_matte{};
 #ifdef UEVR_VK_HEADSET
     static constexpr bool display=true;
 #else
@@ -118,7 +119,10 @@ struct GpuReceiver {
 
     void prepare(VkCommandBuffer cmd,VkBuffer verification,uint32_t width,bool inspect) noexcept {
         link.ownership(cmd,false,true);
-        const uint32_t args[]{bytes/4,(neutral ? 2u : uint32_t(translucent)) | (bgra ? 4u : 0u)};
+        const bool fit=display && neutral && color_matte && width>=6 && !(width&1) &&
+            width<=0xffffffu && (bytes/4)%width==0;
+        const uint32_t args[]{bytes/4,(neutral ? 2u : uint32_t(translucent)) | (bgra ? 4u : 0u) |
+            (fit ? (width<<8)|8u : 0u)};
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args);

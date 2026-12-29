@@ -9,9 +9,11 @@ param(
     [switch]$EngineStereo,
     [switch]$GpuMailbox,
     [switch]$OpenXRHost,
+    [switch]$AllowSplitViews,
     [string]$Launcher = "$env:LOCALAPPDATA\Epic Games\Launcher\EpicGamesLauncher.exe"
 )
 $ErrorActionPreference='Stop'
+if ($AllowSplitViews -and !$OpenXRHost) {throw 'Split views require the isolated OpenXR host.'}
 if ($OpenXRHost) {
     $CorrelatePresent=$SlateFrames=$EngineStereo=$GpuMailbox=$true
 }
@@ -79,6 +81,7 @@ if ($SlateFrames) {$m['UEVR_VULKAN_FACTORY_PLANES']='1'}
 if ($EngineStereo) {$m['UEVR_VULKAN_ENGINE_STEREO']='1'}
 if ($GpuMailbox) {$m['UEVR_VULKAN_FACTORY_GPU']='1'}
 if ($OpenXRHost) {$m['UEVR_VULKAN_OPENXR']='1'}
+if ($AllowSplitViews) {$m['UEVR_VULKAN_ALLOW_SPLIT']='1'}
 $process=[Diagnostics.Process]::Start($start)
 $process.Dispose()
 Write-Warning 'Launch ONLY Satisfactory. Do not inject a second backend. Fully exit Epic after the check.'

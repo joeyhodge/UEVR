@@ -10,11 +10,14 @@ param(
     [string]$Simulator,
     [ValidateRange(30,1800)][int]$Frames=300,
     [switch]$OpenMenu,
+    [switch]$ColorMatte,
     [switch]$ExerciseTracking,
     [switch]$VerifyDraw,
+    [ValidateSet('Native','NativeFix','Synced',IgnoreCase=$false)][string]$RenderMode='Native',
     [switch]$Validation
 )
 $ErrorActionPreference='Stop'
+if ($RenderMode -ne 'Native') { $VerifyDraw=$true }
 if (!$IsWindows -or ![Environment]::Is64BitProcess -or
     $Headset.IsPresent -eq [bool]$Simulator -or
     ($Headset -and ($ExerciseTracking -or $PSBoundParameters.ContainsKey('Frames') -or $Validation -or $VerifyDraw))) {
@@ -57,6 +60,7 @@ $m=$start.Environment
 $m['UEVR_VULKAN_OPENXR']='1'
 $m['UEVR_VULKAN_GPU']='1'
 $m['UEVR_VULKAN_LIVE']=$nonce
+if ($ColorMatte) { $m['UEVR_VULKAN_COLOR_MATTE']='1' }
 if ($Headset) {
     $mode='--headset'
     $limit='0'
@@ -73,6 +77,7 @@ if ($Headset) {
     $m['XR_RUNTIME_JSON']=$manifest.FullName
     $m['SIMXR_DATA_DIR']=$dir
     if ($VerifyDraw) { $m['UEVR_VULKAN_VERIFY_DRAW']='1' }
+    if ($RenderMode -ne 'Native') { $m['UEVR_VULKAN_SPLIT']=$RenderMode }
     if ($Validation) {
         if (!(Test-Path -LiteralPath "$env:VULKAN_SDK\Bin\VkLayer_khronos_validation.json")) {throw 'Validation layer missing.'}
         $m['VK_LAYER_PATH']="$env:VULKAN_SDK\Bin"
@@ -105,6 +110,7 @@ try {
         $options=@{
             Exe=$Exe;ArgumentList=$ArgumentList;DelaySeconds=$DelaySeconds;LiveChannel=$nonce
             Tracking=$true;GpuMailbox=$true;BackendLayer=$true;EngineStereo=$true;OpenXRHost=$true
+            AllowSplitViews=($RenderMode -ne 'Native')
         }
         $dev=& "$PSScriptRoot\Start-UEVRVulkanProbe.ps1" -Unreal -Vulkan -TraceTransfers -TraceSlate @options
         if ($dev -isnot [Diagnostics.Process]) {throw 'Expected a single Development process.'}
@@ -132,6 +138,7 @@ try {
     }
     if ($Simulator -and ($out -notmatch "(?m)^OpenXR finished fresh=$Frames " -or
         ($VerifyDraw -and $out -notmatch '(?m)^OpenXR viewport verified=[1-9]\d* refused=0 last_reason=0\r?$') -or
+        ($RenderMode -ne 'Native' -and $out -notmatch "(?m)^OpenXR split mode=$RenderMode draws=[1-9]\d* calls=[1-9]\d*") -or
         ($ExerciseTracking -and $out -notmatch 'moved=[1-9]\d* returned=[1-9]\d*') -or
         ($OpenMenu -and $out -notmatch 'overlay=[1-9]\d* verification_bytes='))) {
         throw "Simulation checks failed: $dir"

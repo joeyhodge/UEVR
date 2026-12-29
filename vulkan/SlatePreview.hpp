@@ -48,6 +48,44 @@ struct SlatePreview {
         if (!fits(r,x) || !fits(g,y) || !fits(b,z)) return 0;
         return (255-t)*(white ? 0x01010101u : 0x01000000u);
     }
+    // Scalar reference for the optional display shader (offline checks
+    // only). Zero means "use opaque", not a transparent pixel.
+    static constexpr unsigned tint(const uint32_t* scene,const uint32_t* composite,
+                                   unsigned n,unsigned width,unsigned pixels) noexcept {
+        if (!scene || !composite || width<6 || width%2 || pixels%width || n>=pixels) return 0;
+        const auto a=scene[n],b=composite[n],bucket=b>>30;
+        if (a>>30 || !bucket || bucket==3 || !((a^b)&0x3fffffffu) || neutral(a,b)) return 0;
+        const auto mag=[](int x){return x<0 ? -x : x;};
+        const auto fit=[&](unsigned step) -> int {
+            const auto l=n-step,r=n+step;
+            if ((scene[l]|scene[r])>>30 || composite[l]>>30!=bucket || composite[r]>>30!=bucket) return 0;
+            int dx=0,dy=0;
+            bool left=false,right=false;
+            for (unsigned k=0;k<30;k+=10) {
+                const int x=channel(scene[l],k),y=channel(scene[r],k),z=channel(a,k);
+                left|=mag(x-z)>=3;
+                right|=mag(y-z)>=3;
+                if (mag(x-y)>dx) {
+                    dx=mag(x-y);
+                    dy=(x>y ? 1 : -1)*(int(channel(composite[l],k))-int(channel(composite[r],k)));
+                }
+            }
+            if (!left || !right || dx<48 || dy<=0 || dy>=dx) return 0;
+            const int opacity=((dx-dy)*255+dx/2)/dx;
+            if (!coverage_matches(0,bucket,opacity)) return 0;
+            for (unsigned k=0;k<30;k+=10) {
+                const auto ink=[&](unsigned i){return dx*int(channel(composite[i],k))-dy*int(channel(scene[i],k));};
+                const int f=ink(n),error=3*dx/2;
+                if (f< -error || f>(dx-dy)*1023+error ||
+                    mag(f-ink(l))>error || mag(f-ink(r))>error) return 0;
+            }
+            return opacity;
+        };
+        const unsigned x=n%(width/2);
+        const int h=x && x+1<width/2 ? fit(1) : 0;
+        const int v=n>=width && n<pixels-width ? fit(width) : 0;
+        return h && v && mag(h-v)>4 ? 0u : unsigned(h>v ? h : v);
+    }
 #if defined(_M_X64)
     // Four copies of neutral() for the live simulator. Each 10-bit
     // operand occupies one half of a zero-extended 32-bit lane, so

@@ -63,7 +63,7 @@ struct ClassicTrace {
         uint64_t owner_frame{};
         char vertices{'?'};
         char slice{'?'}, area{'?'}, compositing{'?'}, slate{'?'};
-        uint64_t ticket{};
+        uint64_t ticket{}, recording_id{};
     };
     struct Dynamic {
         VkViewport viewport{};
@@ -75,9 +75,16 @@ struct ClassicTrace {
         Event events[12]{};
         unsigned used{};
         bool overflow{};
+        uint64_t one_time_id{};
         void add(Event e) noexcept {
+            e.recording_id=one_time_id;
             if (used == 12) overflow = true;
             else events[used++] = e;
+        }
+        bool same_recording(VkCommandBuffer cmd) const noexcept {
+            if (!one_time_id || !cmd || !used || overflow) return false;
+            const auto& e=events[used-1];
+            return e.command==cmd && e.recording_id==one_time_id;
         }
     };
     struct Sequence {
@@ -99,6 +106,7 @@ struct ClassicTrace {
         // other losses separately for the opt-in whole-surface experiment.
         bool incomplete{};
         uint64_t scene_ticket{}, final_ticket{};
+        uint64_t first_recording{}, second_recording{}, third_recording{};
         unsigned scene_position{};
         void reject() noexcept { invalid=incomplete=true; }
         uint64_t owner_frame{};
@@ -141,6 +149,9 @@ struct ClassicTrace {
             streams[used]=key(bindings,e.indices);
             views[used]=key(view_keys,e.lifetime);
             commands[used]=key(command_keys,e.command);
+            if (used==0) first_recording=e.recording_id;
+            if (used==1) second_recording=e.recording_id;
+            if (used==2) third_recording=e.recording_id;
             order[used++]=kind;
         }
         void append(VkQueue q, const Event& e) noexcept {
@@ -215,7 +226,7 @@ struct ClassicTrace {
     VkExtent2D extent{};
     unsigned reports{}, categories[16]{};
     unsigned summaries[3]{};
-    uint64_t presents{}, view_serial{};
+    uint64_t presents{}, view_serial{}, recording_serial{};
 
     // Keep a separate, bounded sample budget for opening and closing menus
     // after an arbitrarily long idle run. Ignore single-frame hover effects.
@@ -448,10 +459,13 @@ struct ClassicTrace {
     }
     // Unreal may set the first viewport before vkCmdBeginRenderPass, then
     // reuse it across passes. Never inherit state across recordings.
-    void recording(VkCommandBuffer cmd) noexcept {
+    void recording(VkCommandBuffer cmd,VkCommandBufferUsageFlags flags=0) noexcept {
         active.drop(cmd);
-        if (auto* d=dynamic.find(cmd,true)) *d={};
-        else ++stats.lost;
+        auto* d=dynamic.find(cmd,true);
+        if (!d) { ++stats.lost; return; }
+        *d={};
+        if (flags==VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT && recording_serial!=UINT64_MAX)
+            d->one_time_id=++recording_serial;
     }
     static unsigned classify(VkExtent2D e, const VkViewport& v) noexcept {
         if (!e.width || !e.height || !((v.y==0 && v.height==e.height) ||

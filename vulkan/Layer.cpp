@@ -283,6 +283,19 @@ struct Device : Dispatch<Device> {
         }
     }
 
+#ifdef UEVR_ENABLE_VULKAN
+    // A verified export can become ready while the driver handles a
+    // submission. Use the next already-serialized queue boundary, not a
+    // worker submit, and never hold the observation lock across the driver.
+    void pump_export(VkQueue q,FactoryGpu::Boundary where) noexcept {
+        if (!camera || !camera->frames) return;
+        auto& f=*camera->frames;
+        if (f.output.phase.load(std::memory_order_relaxed)==FactoryGpu::Phase::queued &&
+            camera->active.load() && !camera->stopping.load() && f.armed.load() && !f.failed.load())
+            f.output.pump(q,where);
+    }
+#endif
+
     void event(Event e, uint64_t generation, VkResult result) noexcept {
         if (e == Event::none) {
             return;
@@ -1257,13 +1270,16 @@ VKAPI_ATTR void VKAPI_CALL draw_indexed(VkCommandBuffer cmd, uint32_t indices, u
 VKAPI_ATTR VkResult VKAPI_CALL begin_command(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
     auto* d = Device::get(cmd);
     if (!d || !d->begin_command) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto flags=info ? info->flags : 0u;
+    const auto result=d->begin_command(cmd, info);
     if (d->transfers) {
         Guard guard{d->observations};
-        d->transfers->begin(cmd, info->flags);
-        if (d->classic) d->classic->recording(cmd);
-        if (d->slate) d->slate->begin(cmd, info->flags);
+        const auto usage=result==VK_SUCCESS ? flags : 0u;
+        d->transfers->begin(cmd,usage);
+        if (d->classic) d->classic->recording(cmd,usage);
+        if (d->slate) d->slate->begin(cmd,usage);
     }
-    return d->begin_command(cmd, info);
+    return result;
 }
 
 template<class Region>
@@ -1319,9 +1335,7 @@ VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSub
     auto* d = Device::get(queue);
     if (!d || !d->submit) return VK_ERROR_INITIALIZATION_FAILED;
 #ifdef UEVR_ENABLE_VULKAN
-    if (auto* c=d->camera.get(); c && c->frames && c->active.load() && !c->stopping.load() &&
-        c->frames->armed.load() && !c->frames->failed.load())
-        c->frames->output.pump(queue);
+    d->pump_export(queue,FactoryGpu::Boundary::submit);
 #endif
     Transfer::Flight observation{};
     std::optional<SlateTrace::Batch> batch;
@@ -1340,6 +1354,9 @@ VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSub
         if (d->slate) batch = d->slate->collect(count, submits, observation.command);
     }
     const auto result = d->submit(queue, count, submits, fence);
+#ifdef UEVR_ENABLE_VULKAN
+    if (result==VK_SUCCESS) d->pump_export(queue,FactoryGpu::Boundary::submitted);
+#endif
     if (d->slate || observation.queue || result == VK_ERROR_DEVICE_LOST || (d->classic && result!=VK_SUCCESS)) {
         Guard guard{d->observations};
         if (d->transfers) d->transfers->submitted(observation, result);
@@ -1376,6 +1393,9 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
     if (!d->observing) {
         return d->present(queue, info);
     }
+#ifdef UEVR_ENABLE_VULKAN
+    d->pump_export(queue,FactoryGpu::Boundary::present);
+#endif
     // No writes to pResults, waits, command buffers or submitted images.
     Pending pending[DeviceProbe::max_chains];
     Transfer::Proof proof{};
@@ -1399,7 +1419,7 @@ VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue queue, const VkPresentInfoKHR* in
                 // packed-surface exercise has its own sequence and tickets.
                 marker={PresentTimeline::Stage::enter,GetCurrentThreadId(),c->presents,0,s.owner_frame,
                     count==1 && s.halves==3 && s.copied && !s.mixed_frames && s.source && s.queue==queue};
-                if (d->camera->frames) frame_read=FactoryFrames::inspect(s,c->presents);
+                if (auto* f=d->camera->frames.get()) frame_read=f->observe(s,c->presents);
             }
             if (auto* camera=d->camera.get(); camera && camera->active.load() &&
                 s.halves==3 && camera->reports<16 && (!camera->reports || !(c->presents%5))) {
@@ -1689,9 +1709,23 @@ void uevr::vkprobe::FactoryCamera::report_startup(unsigned state) noexcept {
 void uevr::vkprobe::FactoryCamera::results(const FactoryFrames& f,bool restored) noexcept {
     if (f.continuous) {
         trace.write("event=host_retired restored=%u\n",unsigned(restored));
+        trace.write("event=host_recording scene_slot_collisions=%u scene_unproven=%u combined_eyes=%u "
+                    "recycled_eye=%u recycled_hud=%u\n",f.scene_collisions.load(),f.scene_unproven.load(),
+                    f.combined_eyes.load(),f.recycled_eye.load(),f.recycled_hud.load());
         trace.write("event=host_timing measured=%u early_exports=%u pose_to_record_sum_ms=%llu "
-                    "record_to_stage_sum_ms=%llu stage_to_publish_sum_ms=%llu\n",f.timed,f.early_exports,
-                    f.pose_to_record,f.record_to_stage,f.stage_to_publish);
+                    "record_to_stage_sum_ms=%llu stage_to_publish_sum_ms=%llu after_submit=%u before_present=%u\n",
+                    f.timed,f.early_exports,f.pose_to_record,f.record_to_stage,f.stage_to_publish,
+                    f.after_submit,f.before_present);
+        const auto n=f.samples.load(std::memory_order_acquire);
+        for (unsigned i=0;i<n;++i) {
+            const auto& x=f.rejected[i];
+            trace.write("event=host_layout_rejected present=%llu frame=%llu indexed=%u scene=%u mixed=%u incomplete=%u "
+                        "invalid=%u order=%s commands=%s passes=%s pipelines=%s vertices=%s counts=%s loads=%s "
+                        "streams=%s views=%s shapes=%s compositing=%s slate=%s slices=%s areas=%s\n",
+                        x.present,x.frame,x.indexed,x.scene,x.mixed,x.incomplete,x.invalid,x.order,x.commands,
+                        x.passes,x.pipelines,x.vertices,x.counts,x.loads,x.streams,x.views,x.shapes,x.compositing,
+                        x.slate,x.slices,x.areas);
+        }
     }
     for (unsigned i=0;!f.continuous && i<f.published.load() && i<std::size(f.receipts);++i) {
         const auto& x=f.receipts[i];

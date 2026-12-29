@@ -56,10 +56,42 @@ struct FactoryFrames {
     VkFence export_fence{};
     TrackedPair staged{};
     uint64_t staged_at{}, pose_to_record{}, record_to_stage{}, stage_to_publish{};
-    unsigned early_exports{}, timed{};
+    unsigned early_exports{}, timed{}, after_submit{}, before_present{};
     struct Receipt { uint64_t present,frame,request,generation; };
     Receipt receipts[128]{};
-    bool continuous{};
+    bool continuous{}, split{};
+    // Sample failed layouts only. Present already holds the observation
+    // lock; publish each immutable slot for the retiring control thread.
+    struct Rejection {
+        uint64_t present{}, frame{};
+        unsigned indexed{}, scene{}, mixed{}, incomplete{}, invalid{};
+        char order[25]{}, commands[25]{}, passes[25]{}, pipelines[25]{}, vertices[25]{},
+             counts[25]{}, loads[25]{}, streams[25]{}, views[25]{}, shapes[25]{},
+             compositing[25]{}, slate[25]{}, slices[25]{}, areas[25]{};
+    } rejected[8]{};
+    std::atomic_uint samples{};
+    void remember(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
+        const auto n=samples.load(std::memory_order_relaxed);
+        if (n>=std::size(rejected)) return;
+        auto& r=rejected[n];
+        r.present=present;
+        r.frame=s.owner_frame;
+        r.indexed=s.indexed_after;
+        r.scene=s.scene_position;
+        r.mixed=s.mixed_frames;
+        r.incomplete=s.incomplete;
+        r.invalid=s.invalid;
+        const auto save=[](auto& dst,const auto& src) {
+            static_assert(sizeof(src)==sizeof(dst));
+            std::memcpy(dst,src,sizeof(dst)-1);
+        };
+        save(r.order,s.order); save(r.commands,s.commands); save(r.passes,s.passes);
+        save(r.pipelines,s.pipelines); save(r.vertices,s.vertices); save(r.counts,s.counts);
+        save(r.loads,s.loads); save(r.streams,s.streams); save(r.views,s.views);
+        save(r.shapes,s.shapes); save(r.compositing,s.compositing); save(r.slate,s.slate);
+        save(r.slices,s.slices); save(r.areas,s.areas);
+        samples.store(n+1,std::memory_order_release);
+    }
     unsigned aged{}, unpaired{}, out_of_order{}, stale_pose{}, occupied{}, late_export{};
     PFN_vkQueueSubmit submit{};
     PFN_vkGetFenceStatus status{};
@@ -68,6 +100,8 @@ struct FactoryFrames {
     char uuid[VK_UUID_SIZE*2+1]{};
     std::atomic_bool armed{}, failed{};
     std::atomic_uint recorded{}, composites{}, fenced{}, unsuitable{}, exhausted{}, expired{}, published{};
+    std::atomic_uint scene_collisions{}, scene_unproven{};
+    std::atomic_uint combined_eyes{}, recycled_eye{}, recycled_hud{};
     uint64_t bound{}, serial{}, delivered{}, last_frame{};
     VkQueue queue{};
     unsigned warm{};
@@ -147,16 +181,22 @@ struct FactoryFrames {
     Copy plan(ClassicTrace& trace, ImageNames& names, Transfer& transfer, DeviceProbe& probe,
               VkCommandBuffer cmd, const ClassicTrace::Pass* pass) noexcept {
         if (!armed.load() || failed.load() || warm<3 || probe.lost || probe.serial!=window.generation ||
-            transfer.slot(cmd)!=cmd || !fresh_pose(NativeTracking::get().last_pair_tick.load(),GetTickCount64()))
+            !fresh_pose(NativeTracking::get().last_pair_tick.load(),GetTickCount64()))
             return {};
         auto* d=trace.dynamic.find(cmd);
         if (!d || !d->used || d->overflow) return {};
+        const bool direct=transfer.slot(cmd)==cmd;
+        if (pass && split) {
+            // Require the exact successful one-time Begin for THIS event.
+            // Transfer's direct-mapped slot can be evicted by another worker.
+            if (!d->same_recording(cmd)) { ++scene_unproven; return {}; }
+        } else if (!direct) return {};
         auto& e=d->events[d->used-1];
         if (e.source!=bound || e.ticket || e.copy!=(!pass) || !window.matches(probe.find(window.handle))) return {};
         const auto& proof=transfer.flight.proof;
         VkImage image{};
         if (pass) {
-            if (!FactorySlate::scene_end(*d,*pass,layout)) return {};
+            if (!FactorySlate::scene_end(*d,*pass,layout,split)) return {};
             image=pass->fb.target.image;
         } else {
             if (!proof || proof.blit || proof.source!=bound || transfer.flight.command!=cmd ||
@@ -173,7 +213,10 @@ struct FactoryFrames {
             p.cmd=cmd;
             p.image=image;
             p.tick=GetTickCount64();
-            if (pass) ++recorded;
+            if (pass) {
+                if (!direct) ++scene_collisions;
+                ++recorded;
+            }
             else { p.proof=proof; ++composites; }
             return {cmd,image,i};
         }
@@ -214,8 +257,21 @@ struct FactoryFrames {
         gpu.barrier(c.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|dst,
                     0,0,nullptr,1,&buffer,before ? 1 : 0,before ? &image : nullptr);
     }
-    static Submit inspect(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
-        return {present,s.source,s.scene_ticket,s.final_ticket,FactorySlate::classify(s)};
+    static Submit inspect(const ClassicTrace::Sequence& s,uint64_t present,bool split=false) noexcept {
+        return {present,s.source,s.scene_ticket,s.final_ticket,FactorySlate::classify(s,split)};
+    }
+    Submit observe(const ClassicTrace::Sequence& s,uint64_t present) noexcept {
+        const auto result=inspect(s,present,split);
+        if (continuous && armed.load()) {
+            if (result.layout==Layout::unknown) remember(s,present);
+            else if (split && result.layout==Layout::hud) {
+                if (s.commands[1]=='A') {
+                    if (s.first_recording==s.second_recording) ++combined_eyes;
+                    else ++recycled_eye;
+                } else if (s.commands[2]=='A') ++recycled_hud;
+            }
+        }
+        return result;
     }
     // A HUD transition can yield only one of the two copies. We have
     // exact submitted tickets on this queue, but no display authority.
@@ -313,6 +369,8 @@ struct FactoryFrames {
         }
         if (!continuous && index<std::size(receipts)) receipts[index]={j.present,pair.frame,pair.sample.sequence,j.generation};
         if (continuous) {
+            after_submit+=output.at==FactoryGpu::Boundary::submitted;
+            before_present+=output.at==FactoryGpu::Boundary::present;
             const auto now=GetTickCount64();
             const auto recorded=planes[i].tick;
             if (pair.sample.tick<=recorded && recorded<=staged_at && staged_at<=now) {
@@ -363,15 +421,38 @@ struct FactoryFrames {
         release_planes(output.plane);
         output.phase.store(Phase::idle);
     }
+    // Only this worker clears pending. Snapshot each slot once: producers
+    // may add another job, but cannot replace one in this batch. In a burst
+    // prefer the newest complete marker bracket, not the lowest slot index.
+    unsigned pending_order(unsigned (&order)[slots*2]) const noexcept {
+        unsigned count{};
+        for (unsigned i=0;i<slots*2;++i) {
+            const auto& j=jobs[i];
+            if (!j.pending.load(std::memory_order_acquire)) continue;
+            unsigned at=count++;
+            if (continuous && !j.retirement_only) {
+                while (at && (jobs[order[at-1]].retirement_only ||
+                              jobs[order[at-1]].present<j.present)) {
+                    order[at]=order[at-1];
+                    --at;
+                }
+            }
+            order[at]=i;
+        }
+        return count;
+    }
     // Sole reader/retirer: the PID-bound camera worker. In GPU mode a
     // verified pair retains BOTH private planes through its export fence.
     void poll(LiveFrame& frame) noexcept {
         if (!armed.load() || failed.load()) { frame.close(); return; }
         if (output.enabled()) retire_export(frame);
         if (failed.load()) { frame.close(); return; }
-        for (unsigned i=0;i<std::size(jobs);++i) {
+        unsigned order[slots*2];
+        const auto count=pending_order(order);
+        for (unsigned n=0;n<count;++n) {
+            const auto i=order[n];
             auto& j=jobs[i];
-            if (!j.pending.load() || (output.phase.load()!=FactoryGpu::Phase::idle && output.plane==i)) continue;
+            if (output.phase.load()!=FactoryGpu::Phase::idle && output.plane==i) continue;
             const auto result=status(gpu.device,j.fence);
             const bool early=result==VK_NOT_READY;
             if (!early && result!=VK_SUCCESS) { failed.store(true); return; }

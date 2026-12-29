@@ -16,6 +16,7 @@ param(
     [switch]$BackendLayer,
     [switch]$EngineStereo,
     [switch]$OpenXRHost,
+    [switch]$AllowSplitViews,
     [switch]$PropagateAlpha,
     [switch]$NoRenderAhead,
     [switch]$ExerciseTracking,
@@ -26,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AllowSplitViews -and !$OpenXRHost) {throw 'Split views require the isolated OpenXR host.'}
 if ($OpenXRHost -and (!$EngineStereo -or !$BackendLayer -or !$Tracking -or !$GpuMailbox -or
     !$LiveChannel -or $ExerciseTracking -or $SnapshotAfter -or $VerifySmoke)) {
     throw 'The OpenXR host needs a fresh verified Vulkan backend, engine stereo and GPU channel.'
@@ -143,6 +145,8 @@ $pathKey = if ($envMap['VK_LAYER_PATH']) { 'VK_LAYER_PATH' } else { 'VK_ADD_LAYE
 $envMap[$pathKey] = (@($layerDir, $envMap[$pathKey]) | Where-Object { $_ }) -join ';'
 $null = $envMap.Remove('UEVR_VULKAN_BACKEND_LAYER')
 $null = $envMap.Remove('UEVR_VULKAN_ENGINE_STEREO')
+$null = $envMap.Remove('UEVR_VULKAN_ALLOW_SPLIT')
+if ($AllowSplitViews) { $envMap['UEVR_VULKAN_ALLOW_SPLIT']='1' }
 if ($EngineStereo) { $envMap['UEVR_VULKAN_ENGINE_STEREO'] = '1' }
 if ($BackendLayer) { $envMap['UEVR_VULKAN_BACKEND_LAYER'] = '1' }
 $envMap['VK_INSTANCE_LAYERS'] = (@($envMap['VK_INSTANCE_LAYERS'] -split ';') + $layer |

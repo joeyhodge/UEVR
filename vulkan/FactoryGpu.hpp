@@ -14,6 +14,8 @@ struct FactoryGpu {
     VkInstance instance{};
     PFN_vkGetInstanceProcAddr gipa{};
     enum class Phase { idle, queued, submitted, stale, failed };
+    enum class Boundary { submit, submitted, present };
+    Boundary at{};
     std::atomic<Phase> phase{};
     std::atomic<VkQueue> owner{};
     VkCommandBuffer command{};
@@ -79,9 +81,10 @@ struct FactoryGpu {
     }
     // Called only from the same externally synchronized queue as the
     // successful Present. Its application submission is always forwarded.
-    void pump(VkQueue q) noexcept {
+    void pump(VkQueue q,Boundary boundary=Boundary::submit) noexcept {
         if (phase.load(std::memory_order_acquire)!=Phase::queued || q!=owner.load()) return;
         if (!fresh_pose(sampled,GetTickCount64())) { phase.store(Phase::stale); return; }
+        at=boundary;
         phase.store(publisher.link.send(true,q,command,fence,serial) ? Phase::submitted : Phase::failed,
                     std::memory_order_release);
     }

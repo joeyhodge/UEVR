@@ -13,6 +13,7 @@
 #include "StereoStartup.hpp"
 #include "HeadsetPolicy.hpp"
 #include "ViewportReceipt.hpp"
+#include "SplitViewport.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -1077,6 +1078,55 @@ static int slate_tests() {
     return 0;
 }
 
+struct MockSplit {
+    using R=ViewportReceipt;
+    using S=SplitViewport;
+    uintptr_t views[2]{};
+    uintptr_t main{};
+    uint64_t frame{111};
+    unsigned copied{},destroyed{},seen{},offset{},pass{};
+    bool alias{},advance{},share{},invalid{},wrong_scene{},wrong_tick{};
+    static inline MockSplit* current{};
+    static void* copy(void* dst,const void* src) {
+        auto& t=*current;
+        ++t.copied;
+        const auto family=uintptr_t(dst);
+        std::memcpy(dst,src,t.offset==0x160 ? 0x198 : 0x1b8);
+        S::put(family,uintptr_t{567});
+        std::memcpy(t.views,reinterpret_cast<void*>(R::field<uintptr_t>(t.main+8)),16);
+        if (!t.alias) S::put(family+8,uintptr_t(t.views));
+        return dst;
+    }
+    static void destroy(void* f) {
+        auto& t=*current;
+        ++t.destroyed;
+        if (R::field<uintptr_t>(uintptr_t(f)+t.offset) ||
+            R::field<uintptr_t>(uintptr_t(f)+t.offset+8) ||
+            R::field<uintptr_t>(uintptr_t(f)+8)==R::field<uintptr_t>(t.main+8))
+            t.invalid=true;
+    }
+    static void one(void* self,void*,void* input) {
+        auto& t=*static_cast<MockSplit*>(self);
+        const auto f=uintptr_t(input), v=R::field<uintptr_t>(R::field<uintptr_t>(f+8));
+        const unsigned first=t.offset==0x160 ? 0xb6 : 0xb7;
+        if (R::field<int>(f+0x10)!=1 || (f==t.main)!=(t.seen==0) ||
+            R::field<unsigned char>(f+0xb0)!=t.seen || R::field<unsigned char>(f+first)!=1-t.seen ||
+            R::field<unsigned char>(f+first+1) || R::field<unsigned char>(f+first+2)!=1 ||
+            R::field<uintptr_t>(v+8)!=f || R::field<unsigned>(v+t.pass)!=1 ||
+            R::field<unsigned>(v+t.pass+4)!=t.seen || R::field<uintptr_t>(v+16)!=10+t.seen)
+            t.invalid=true;
+        if (t.share) S::put(f+t.offset+8,uintptr_t{987});
+        S::put(f+0xa0,44u+unsigned(t.seen && t.wrong_scene));
+        S::put(f+0xa8,t.frame+unsigned(t.seen && t.wrong_tick));
+        if (t.advance) ++t.frame;
+        ++t.seen;
+    }
+    static void linked(void* self,void* canvas,const S::Families* families) {
+        if (families->count!=2) { current->invalid=true; return; }
+        for (int i=0;i<2;++i) one(self,canvas,families->data[i]);
+    }
+};
+
 static int viewport_receipt_tests() {
     auto host=std::make_unique<LiveFrame>();
     host->pulse();
@@ -1087,6 +1137,18 @@ static int viewport_receipt_tests() {
     CHECK(host->negotiate(true,true) && host->streaming_version());
     host->client_version=LiveFrame::openxr_version;
     CHECK(!host->streaming_version());
+    for (auto v:{LiveFrame::linked_version, LiveFrame::sequential_version}) {
+        host->client_version=v;
+        CHECK(!host->permits_split(v));
+        host->backend_version=v;
+        CHECK(!host->permits_split(v));
+        host->tracking=1;
+        CHECK(host->permits_split(v) && !host->permits_split(LiveFrame::receipt_version));
+        host->tracking=0;
+    }
+    host->tracking=1;
+    host->close();
+    CHECK(!host->permits_split(host->client_version));
 
     using R=ViewportReceipt;
     for (unsigned bits=0;bits<15;++bits) {
@@ -1104,7 +1166,7 @@ static int viewport_receipt_tests() {
     CHECK(R::enter(draw) && !R::leave(draw,41,42,42) && draw==R::in_renderer);
     for (bool epic:{false,true}) {
         const R::Layout layout{0x1234,epic ? 0x380u : 0x390u,epic ? 0xdd0u : 0xe70u};
-        unsigned char family[72]{}, views[2][0xe80]{};
+        unsigned char family[0x1b8]{}, views[2][0xe80]{};
         const auto context=uintptr_t(family);
         uintptr_t entries[]{uintptr_t(views[0]),uintptr_t(views[1])};
         auto set=[](unsigned char* p,auto value) {std::memcpy(p,&value,sizeof(value));};
@@ -1135,6 +1197,53 @@ static int viewport_receipt_tests() {
         auto read=[&]() { return after.read(layout,context,pair); };
         CHECK(before.read(layout,context,pair)==R::ok && read()==R::ok && before==after);
         CHECK(!before.eyes[0].rect.left && before.eyes[1].rect.right==2*half);
+        for (const auto mode:{LiveFrame::linked_version,LiveFrame::sequential_version}) {
+            ViewportAdapter viewport{};
+            viewport.layout=layout;
+            viewport.original=&MockSplit::one;
+            const unsigned offset=epic ? 0x160 : 0x178;
+            const unsigned first=epic ? 0xb6u : 0xb7u;
+            SplitViewport split{mode,&MockSplit::linked,&MockSplit::copy,&MockSplit::destroy,
+                                567,offset,epic ? 4u : 5u,first};
+            family[first]=1;
+            set(family+0xa0,UINT32_MAX);
+            set(family+0xa8,uint64_t{});
+            family[first+1]=1;
+            family[first+2]=1;
+            CHECK(!split.fresh(context));
+            family[first+1]=0;
+            family[first]=0;
+            CHECK(!split.fresh(context));
+            family[first]=1;
+            set(family+offset,uintptr_t{123});
+            for (int fault=0;fault<=6;++fault) {
+                MockSplit t;
+                MockSplit::current=&t;
+                t.main=context;
+                t.offset=offset;
+                t.pass=layout.pass;
+                t.alias=fault==1;
+                t.advance=fault==2;
+                t.share=fault==3;
+                t.wrong_scene=fault==5;
+                t.wrong_tick=fault==6;
+                set(family+0xa0,UINT32_MAX);
+                set(family+0xa8,uint64_t{});
+                set(family+offset+8,uintptr_t(fault==4));
+                unsigned calls=42;
+                const auto result=split.draw(viewport,&t,nullptr,family,before,&t.frame,111,calls);
+                CHECK(!t.invalid && t.copied==t.destroyed && t.copied==unsigned(fault!=4));
+                CHECK(read()==R::ok && before==after);
+                CHECK(R::field<uintptr_t>(context+offset)==123);
+                if (t.alias) CHECK(result==R::clone && !calls && !t.seen);
+                else if (fault==4) CHECK(result==R::consumed_family && !calls && !t.seen);
+                else if (t.advance) CHECK(result==R::rendered && calls==1 &&
+                    t.seen==(mode==LiveFrame::linked_version ? 2u : 1u));
+                else CHECK(result==(t.share ? R::interfaces : fault>=5 ? R::rendered : R::ok) && t.seen==2 &&
+                    calls==(mode==LiveFrame::linked_version ? 1u : 2u));
+                MockSplit::current=nullptr;
+            }
+        }
         set(family+0x38,uintptr_t{2});
         CHECK(read()==R::ok && before!=after);
         set(family+0x40,uintptr_t{0});
@@ -1741,6 +1850,39 @@ static int factory_frame_tests() {
     CHECK(!SlatePreview::neutral(clear,clear|0x40000000u));
     CHECK(!SlatePreview::neutral(clear|0x40000000u,half|0x80000000u));
     CHECK(!SlatePreview::neutral(base,half|0x80000000u));
+    {
+        uint32_t pre[24]{},post[24]{};
+        auto tint=[&](unsigned i){return SlatePreview::tint(pre,post,i,8,24);};
+        auto strip=[&](unsigned center,unsigned stride,unsigned keep) {
+            for (int i=-1;i<=1;++i) {
+                const unsigned slot=center+i*int(stride);
+                pre[slot]=unsigned(240+i*100);
+                post[slot]=unsigned(360+i*int(keep))|(220u<<10)|(180u<<20)|0x80000000u;
+            }
+        };
+        strip(1,1,40);
+        CHECK(tint(1)==153 && !tint(0));
+        post[2]+=3u<<10;
+        CHECK(!tint(1)); // unexplained green component
+        strip(3,1,40);
+        CHECK(!tint(3)); // right edge of the left eye
+        strip(4,1,40);
+        CHECK(!tint(4)); // left edge of the right eye
+        strip(7,1,40);
+        CHECK(!tint(7)); // row boundary
+        strip(10,8,40);
+        CHECK(tint(10)==153);
+        strip(10,1,25);
+        CHECK(!tint(10)); // two credible but inconsistent fits
+        strip(10,1,40);
+        CHECK(tint(10)==153);
+        pre[10]|=3u<<30;
+        CHECK(!tint(10)); // source already opaque
+        pre[10]&=0x3fffffffu;
+        post[10]^=1u<<30;
+        CHECK(!tint(10)); // destination opaque
+        CHECK(!SlatePreview::tint(pre,post,24,8,24) && !SlatePreview::tint(pre,post,1,7,24));
+    }
     for (unsigned i=1;i<255;++i) {
         const auto shade8=[i](unsigned v){return (v*(255-i)+127)/255;};
         const auto c=rgb(shade8(800),shade8(400),shade8(200));
@@ -1936,6 +2078,118 @@ static int factory_frame_tests() {
     CHECK(FactorySlate::classify(hud)==Layout::unknown);
     hud.append(queue,copy);
     CHECK(FactorySlate::classify(hud)==Layout::hud);
+    {
+        auto trace=std::make_unique<ClassicTrace>();
+        Transfer transfer{};
+        constexpr auto once=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        auto a=left.command;
+        auto b=eye.command;
+        auto c=copy.command;
+        trace->recording(a,once);
+        transfer.begin(a,once);
+        auto* recording=trace->dynamic.find(a);
+        CHECK(recording && !recording->same_recording(a));
+        recording->add(left);
+        CHECK(recording->same_recording(a) && !recording->same_recording(b));
+        for (unsigned j=5;j<4096;++j) {
+            if (&transfer.slot(handle(j))!=&transfer.slot(a)) continue;
+            transfer.begin(handle(j),once);
+            break;
+        }
+        CHECK(transfer.slot(a)!=a && recording->same_recording(a));
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount=1;
+        submit.pCommandBuffers=&a;
+        trace->submitting(queue,1,&submit);
+        trace->recording(b,once);
+        trace->dynamic.find(b)->add(eye);
+        submit.pCommandBuffers=&b;
+        trace->submitting(queue,1,&submit);
+        const auto before=recording->one_time_id;
+        auto recycled=widgets;
+        recycled.command=a;
+        trace->recording(a,once);
+        CHECK(!recording->used && recording->one_time_id>before);
+        recording->add(recycled);
+        submit.pCommandBuffers=&a;
+        trace->submitting(queue,1,&submit);
+        trace->recording(c,once);
+        trace->dynamic.find(c)->add(copy);
+        submit.pCommandBuffers=&c;
+        trace->submitting(queue,1,&submit);
+        auto seq=trace->presenting(queue);
+        CHECK(!std::strcmp(seq.commands,"ABAC") && !FactorySlate::hud(seq) && FactorySlate::hud(seq,true));
+        auto stats=std::make_unique<FactoryFrames>();
+        stats->continuous=stats->split=true;
+        stats->armed.store(true);
+        CHECK(stats->observe(seq,1).layout==Layout::hud && stats->recycled_hud.load()==1);
+        seq.third_recording=before;
+        CHECK(!FactorySlate::hud(seq,true));
+        seq.third_recording=0;
+        CHECK(!FactorySlate::hud(seq,true));
+        trace->recording(a,VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+        recording->add(left);
+        CHECK(!recording->same_recording(a));
+        trace->recording(a,0);
+        recording->add(left);
+        CHECK(!recording->same_recording(a));
+        trace->recording_serial=UINT64_MAX;
+        trace->recording(a,once);
+        recording->add(left);
+        CHECK(!recording->same_recording(a));
+    }
+    {
+        auto l=left,r=eye;
+        l.command=r.command;
+        r.ticket=0;
+        ClassicTrace::Dynamic batched{};
+        batched.add(l);
+        batched.add(r);
+        CHECK(!FactorySlate::scene_end(batched,end,Layout::hud));
+        CHECK(FactorySlate::scene_end(batched,end,Layout::hud,true));
+        CHECK(!FactorySlate::scene_end(batched,end,Layout::menu,true));
+        for (unsigned fault=0;fault<9;++fault) {
+            auto bad=batched;
+            auto& a=bad.events[0];
+            switch (fault) {
+            case 0: a.triangles=0; break;
+            case 1: a.draws=a.triangles=2; break;
+            case 2: a.command=handle(1); break;
+            case 3: a.render_pass=r.render_pass; break;
+            case 4: a.lifetime++; break;
+            case 5: a.attachment='L'; break;
+            case 6: bad.events[1].attachment='C'; break;
+            case 7: a.pipeline={}; break;
+            case 8: a.indices={}; break;
+            }
+            CHECK(!FactorySlate::scene_end(bad,end,Layout::hud,true));
+        }
+        ClassicTrace::Sequence seq{};
+        seq.append(queue,l);
+        seq.append(queue,eye);
+        seq.append(queue,widgets);
+        seq.append(queue,copy);
+        CHECK(!FactorySlate::hud(seq,true));
+        seq.first_recording=2;
+        seq.second_recording=1;
+        CHECK(!FactorySlate::hud(seq,true));
+        seq.second_recording=0;
+        CHECK(!FactorySlate::hud(seq,true));
+        auto stats=std::make_unique<FactoryFrames>();
+        stats->continuous=stats->split=true;
+        stats->armed.store(true);
+        seq.second_recording=3;
+        CHECK(!FactorySlate::hud(seq) && stats->observe(seq,1).layout==Layout::hud);
+        CHECK(stats->recycled_eye.load()==1 && !stats->combined_eyes.load());
+        seq.second_recording=2;
+        CHECK(!FactorySlate::hud(seq) && FactorySlate::hud(seq,true));
+        CHECK(stats->observe(seq,2).layout==Layout::hud && stats->combined_eyes.load()==1);
+        seq.commands[2]='A';
+        CHECK(stats->observe(seq,3).layout==Layout::unknown && stats->samples.load()==1);
+        seq.commands[2]='B';
+        seq.loads[1]='C';
+        CHECK(!FactorySlate::hud(seq,true));
+    }
     auto mixed=hud;
     mixed.scene_position=3;
     CHECK(FactorySlate::classify(mixed)==Layout::unknown);
@@ -1948,6 +2202,17 @@ static int factory_frame_tests() {
     mixed=hud;
     mixed.commands[1]='A';
     CHECK(FactorySlate::classify(mixed)==Layout::unknown);
+    {
+        auto log=std::make_unique<FactoryFrames>();
+        log->remember(mixed,10);
+        mixed.commands[1]='B';
+        std::memset(mixed.order,'X',sizeof(mixed.order));
+        for (unsigned i=11;i<24;++i) log->remember(mixed,i);
+        CHECK(log->samples.load()==std::size(log->rejected));
+        CHECK(log->rejected[0].present==10 && log->rejected[0].commands[1]=='A');
+        CHECK(!std::strcmp(log->rejected[0].order,"LRFC"));
+        CHECK(log->rejected[7].present==17 && std::strlen(log->rejected[7].order)==24);
+    }
     for (unsigned i=0;i<4;++i) {
         auto other=s;
         other.slices[i]='L';
@@ -2158,6 +2423,22 @@ static int factory_frame_tests() {
 // Same-queue overlap must not trade a completed presentation or a fence
 // for lower latency. Emulate each possible order on the two private fences.
 static int factory_overlap_tests() {
+    {
+        FactoryFrames f;
+        unsigned order[FactoryFrames::slots*2]{};
+        CHECK(!f.pending_order(order));
+        f.jobs[0].present=40;
+        f.jobs[2].present=43;
+        f.jobs[3].present=41;
+        f.jobs[1].present=45;
+        f.jobs[1].retirement_only=true;
+        for (unsigned i=0;i<4;++i) f.jobs[i].pending=true;
+        CHECK(f.pending_order(order)==4 && !order[0] && order[1]==1 && order[2]==2 && order[3]==3);
+        f.continuous=true;
+        CHECK(f.pending_order(order)==4 && order[0]==2 && order[1]==3 && !order[2] && order[3]==1);
+        f.jobs[2].pending=false;
+        CHECK(f.pending_order(order)==3 && order[0]==3 && !order[1] && order[2]==1);
+    }
     using Phase=FactoryGpu::Phase;
     using Stage=PresentTimeline::Stage;
     static VkResult capture_status{}, export_status{};

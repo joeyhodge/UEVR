@@ -75,9 +75,8 @@ return to center, ImGui and camera restoration.
   packed viewport plus a separate right capture, and sequential redraws.
   This was repeated for both Robot Wars configurations (1280x720) and
   the Epic configuration (1920x1017). These 1,080 pairs use the probes'
-  GPU, API and dimensions, not game pixels. Only packed Native has a
-  live game source here. Neither Native Fix nor Synchronized Sequential
-  can be inferred from successful copies.
+  GPU, API and dimensions, not game pixels. Neither Native Fix nor
+  Synchronized Sequential can be inferred from successful copies.
 
 ### Main viewport verification (VXR2)
 
@@ -105,6 +104,86 @@ held an existing pair. Fresh pose to release averaged 77.46 ms (110 ms
 maximum, 22 over 100 ms). The simulator reported no composition failures.
 This is one successful startup, not proof of a frame rate improvement
 or acceptable physical-headset latency.
+
+### Split-view tests
+
+The simulator can request two independent singleton families using the
+same game-owned packed viewport. VXR3 (NativeFix) calls the renderer once
+with both families. VXR4 (Synced) calls it twice in one viewport draw,
+before the next world tick. This is not a second engine tick, repeated
+HUD draw, AFR or a separate captured right-eye texture. It does not
+exercise DirectX-specific game fixes. Both preserve the logical right
+index, projection, state and destination rectangle while presenting a
+primary pass to the renderer. The additional family requests load, not
+clear. Confirm both scissored writes and the actual load on the GPU path.
+
+The two reviewed layouts use different family sizes and upscaler sets.
+The native copy borrows the screen percentage interface; it must not
+delete it or destroy the views. Reject pre-existing upscalers, aliased
+storage, changed owners/frames or a failed restoration. No second chance
+to render a consumed family. The hook stores no engine objects for later
+use. Closing the host prevents new splits and does not cancel restoration
+of an in-flight draw. These modes are not enabled for physical headsets.
+
+Robot Wars menu, no emulation flag, render-ahead disabled, ImGui and
+tracking enabled, at 1280x720. The scripted click did not start a match.
+
+| Shader / mode | Verified draws | Renderer calls | Fresh | Projected | Missing | Mean sample to release |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SM5 NativeFix | 342 | 342 | 185 | 358 | 0 | 27.12 ms |
+| SM5 Synced | 280 | 560 | 185 | 320 | 0 | 26.69 ms |
+| SM6 NativeFix | 810 | 810 | 500 | 990 | 0 | 28.94 ms |
+| SM6 Synced | 746 | 1492 | 500 | 973 | 0 | 29.10 ms |
+
+After adding command recording IDs, the SM5 and SM6 menu retests each
+completed 220 fresh pairs per mode (Native, NativeFix and Synced).
+All six runs had zero refused draws, missed projections or reported UI
+composition failures. This does not cover split-view gameplay.
+
+Epic Satisfactory CL 588266 SM6, same 1280x720 outdoor save, simulator
+tracking, validation, ImGui and color matte. Counts are bounded sessions,
+not benchmark scores. Render-ahead was changed only in the game console.
+
+| Mode | r.OneFrameThreadLag | Draws / calls | Fresh | Projected | Missing | Mean sample to release |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NativeFix, distinct handles only | 1 | 1373 / 1373 | 620 | 1860 | **1604** | 90.84 ms |
+| NativeFix, repeated eye handle | 1 | 631 / 631 | 620 | 1541 | **36** | 91.61 ms |
+| NativeFix, repeated eye handle | 0 | 632 / 632 | 620 | 1679 | **15** | 43.11 ms |
+| Synced, repeated eye handle | 0 | 621 / 1242 | 620 | 1639 | 0 | 43.04 ms |
+| NativeFix, longer test | 0 | 1592 / 1592 | 1500 | 4235 | **19** | 42.23 ms |
+| NativeFix, same recording required | 0 | 2273 / 2273 | 1500 | 4772 | **1206** | 42.05 ms |
+| NativeFix, recording-aware | 0 | 1501 / 1501 | 1500 | 4011 | **2** | 42.28 ms |
+| Synced, recording-aware | 0 | 1501 / 3002 | 1500 | 3933 | **1** | 41.92 ms |
+
+One handle is not necessarily one recording. In the last NativeFix
+run the game recycled the left command handle for the right pass 174
+times and for Slate four times. **None** of those eye pairs shared one
+recording. Track successful one-time begins under the existing observation
+lock. For the Epic split HUD only, require either both events on the
+same recording, or a later recording on the reused handle. The former
+case has synthetic coverage. Both require scissored triangle passes,
+clear then load on the same view, the expected Slate batch and a separate
+final copy. The generic duplicate-eye rule is unchanged.
+
+All 1,500 scene/HUD pairs in each final run reached the host. Two isolated
+NativeFix refreshes still failed the strict no-gap check (94 ms since
+release, then a 156 ms pose). Synced reused 86 left command handles for
+the right eye and missed one refresh (94 ms since release). Neither
+session had layout, viewport or UI composition failures, or a direct-map
+scene slot collision. The 90 ms hold and 150 ms sample limits are unchanged.
+The mean sample-to-scene interval was 30.7 ms with render-ahead disabled,
+versus 78.9 ms in the earlier enabled test. Workloads and build revisions
+vary. This is not a universal recommendation to disable render-ahead.
+
+The opt-in tint shader fits three samples along a single axis within
+one eye, checks all channels and the coarse A2 bucket, and rejects
+conflicting directions. No previous frame or extra render pass. Offline
+GPU comparison against the scalar fit on six captured Satisfactory pairs
+(both RGBA and BGRA) recovered 11,292-11,652 additional translucent pixels
+per gameplay sample and none in the three opaque-alpha menu samples.
+Maximum absolute linear recomposition error was below 0.005. Recomposition
+at the original position does not prove exact widget alpha over a new
+background.
 
 ### Earlier checks
 

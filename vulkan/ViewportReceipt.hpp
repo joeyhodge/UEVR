@@ -28,7 +28,8 @@ struct ViewportReceipt {
         std::memcpy(&value,reinterpret_cast<const void*>(address),sizeof(value));
         return value;
     }
-    enum Result : unsigned { ok, family, owner, identity, bounds, origin, changed, fault };
+    enum Result : unsigned { ok, family, owner, identity, bounds, origin, changed, fault,
+                            consumed_family, clone, redirect, rendered, interfaces, restoration };
 
     // The low bits record left offset/projection then right offset/projection.
     // A nested main draw must veto the outer receipt, never publish twice.

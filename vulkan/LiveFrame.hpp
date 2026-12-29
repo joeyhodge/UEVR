@@ -63,9 +63,21 @@ struct LiveFrame {
     // Append only. VXR1 clients do not request or assert renderer evidence.
     static constexpr LONG receipt_version=0x32525856; // VXR2
     volatile LONG verified_draws{}, refused_draws{}, last_refusal{};
+    // Split modes are separate contracts, not a bit on an ordinary pose.
+    // Never fall back to accepting a packed unsplit draw on an older peer.
+    static constexpr LONG linked_version=0x33525856, sequential_version=0x34525856;
+    volatile LONG split_draws{}, renderer_calls{};
+    static constexpr bool split(LONG v) noexcept {
+        return v==linked_version || v==sequential_version;
+    }
+    static constexpr bool receipts(LONG v) noexcept { return v==receipt_version || split(v); }
+    bool permits_split(LONG version) noexcept {
+        return split(version) && client_version==version && backend_version==version &&
+               tracking==1 && !stopped();
+    }
     bool streaming_version() const noexcept {
         return backend_version==client_version &&
-               (client_version==openxr_version || client_version==receipt_version);
+               (client_version==openxr_version || receipts(client_version));
     }
     static bool host_requested() noexcept {
         wchar_t option[2]{};
@@ -80,9 +92,13 @@ struct LiveFrame {
         if (backend_version || stopped()) return false;
         const auto version=InterlockedCompareExchange(&client_version,0,0);
         if (!requested) return !version;
-        if (!gpu || (version!=openxr_version && version!=receipt_version) ||
+        if (!gpu || (version!=openxr_version && !receipts(version)) ||
             !alive(GetTickCount64()) ||
-            verified_draws || refused_draws || last_refusal) return false;
+            verified_draws || refused_draws || last_refusal || split_draws || renderer_calls) return false;
+        if (split(version)) {
+            wchar_t value[2]{};
+            if (GetEnvironmentVariableW(L"UEVR_VULKAN_ALLOW_SPLIT",value,2)!=1 || value[0]!=L'1') return false;
+        }
         return InterlockedCompareExchange(&backend_version,version,0)==0;
     }
 

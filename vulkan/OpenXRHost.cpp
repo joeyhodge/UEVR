@@ -78,7 +78,10 @@ struct Surface {
 // Nothing is injected into the game's input stream or persisted to a profile.
 struct Panel {
     VulkanOverlay overlay;
-    bool open{},center{},exit{},neutral{true};
+    enum class Hud { neutral, opaque, tinted };
+    Hud hud{Hud::neutral};
+    LONG split_version{};
+    bool open{},center{},exit{};
     bool held[9]{};
     float distance{1.5f}, width{1.6f};
     uint64_t last{};
@@ -95,7 +98,8 @@ struct Panel {
         if (pressed(0,VK_INSERT)) open=!open;
         if (!open) return;
         if (pressed(1,VK_F5)) center=true;
-        if (pressed(2,VK_F6)) neutral=!neutral;
+        if (pressed(2,VK_F6))
+            hud=hud==Hud::neutral ? Hud::opaque : hud==Hud::opaque ? Hud::tinted : Hud::neutral;
         if (pressed(3,VK_F7)) width=std::max(.6f,width-.1f);
         if (pressed(4,VK_F8)) width=std::min(3.0f,width+.1f);
         if (pressed(5,VK_F9)) distance=std::max(.6f,distance-.1f);
@@ -117,11 +121,14 @@ struct Panel {
         ImGui::SetNextWindowBgAlpha(.94f);
         ImGui::Begin("UEVR Vulkan",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs);
         ImGui::SetWindowFontScale(scale);
-        ImGui::TextColored({.25f,.84f,.65f,1.f},"UEVR  /  Vulkan     Native Stereo");
+        const char* mode=split_version==LiveFrame::linked_version ? "Native Fix" :
+                         split_version==LiveFrame::sequential_version ? "Synced" : "Native Stereo";
+        ImGui::TextColored({.25f,.84f,.65f,1.f},"UEVR  /  Vulkan     %s",mode);
         ImGui::Text("Game frame %llu  |  pose age %llu ms",pair.frame,now-pair.sample.tick);
         ImGui::Separator();
         ImGui::Text("F5         Recenter");
-        ImGui::Text("F6         HUD: %s",neutral ? "Neutral alpha" : "Opaque changes");
+        ImGui::Text("F6         HUD: %s",hud==Hud::neutral ? "Neutral alpha" :
+                    hud==Hud::opaque ? "Opaque changes" : "Tint fit (test)");
         ImGui::Text("F7 / F8    HUD width       %.1f m",width);
         ImGui::Text("F9 / F10   HUD distance    %.1f m",distance);
         ImGui::TextUnformatted("Insert     Hide     |     End   Stop VR");
@@ -152,6 +159,7 @@ struct Host {
     XrTime prior_display{};
     bool simulation{};
     bool verify_draw{};
+    LONG split_version{};
     uint64_t initial_wait_ms{}, initial_requests{};
     DWORD pid{};
     unsigned limit{};
@@ -173,7 +181,7 @@ struct Host {
             f.factory_gpu=1;
             InterlockedExchange(&f.camera_test,2);
         }
-        const LONG version=verify_draw ? LiveFrame::receipt_version : LiveFrame::openxr_version;
+        const LONG version=split_version ? split_version : verify_draw ? LiveFrame::receipt_version : LiveFrame::openxr_version;
         InterlockedExchange(&f.client_version,version);
         std::puts("UEVR OpenXR mailbox ready");
         client.tracking=true;
@@ -351,7 +359,8 @@ struct Host {
         bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         XR_OK(vkBeginCommandBuffer(cmd,&bi));
         if (show) {
-            receiver.neutral=panel.neutral;
+            receiver.neutral=panel.hud!=Panel::Hud::opaque;
+            receiver.color_matte=panel.hud==Panel::Hud::tinted;
             receiver.prepare(cmd,VK_NULL_HANDLE,client.header.width,false);
             copy();
         } else {
@@ -555,6 +564,13 @@ struct Host {
                     policy.reused,missed,retired,client.rejected,moved,returned,panel.draws,receiver.validation_bytes,unsigned(lost));
         NEED(!timeout && !lost && (status==2 || (exited && !simulation)) && (!simulation || frames==limit));
         NEED(!verify_draw || (channel().verified_draws>=LONG(frames) && !channel().refused_draws));
+        if (split_version) {
+            const bool sequential=split_version==LiveFrame::sequential_version;
+            std::printf("OpenXR split mode=%s draws=%ld calls=%ld\n",sequential ? "Synced" : "NativeFix",
+                        channel().split_draws,channel().renderer_calls);
+            NEED(channel().split_draws==channel().verified_draws &&
+                 channel().renderer_calls==(sequential ? 2 : 1)*channel().split_draws);
+        }
     }
 
     ~Host() noexcept {
@@ -603,6 +619,12 @@ int main(int argc,char** argv) {
             NEED(host.simulation && !std::strcmp(option,"1"));
             host.verify_draw=true;
         }
+        if (const auto* mode=std::getenv("UEVR_VULKAN_SPLIT")) {
+            NEED(host.simulation && host.verify_draw);
+            if (!std::strcmp(mode,"NativeFix")) host.split_version=LiveFrame::linked_version;
+            else if (!std::strcmp(mode,"Synced")) host.split_version=LiveFrame::sequential_version;
+            else NEED(false);
+        }
         if (host.simulation) {
             const auto* name=manifest ? std::strrchr(manifest,'\\') : nullptr;
             NEED(name && !_stricmp(name+1,"openxr_simulator.json"));
@@ -613,6 +635,11 @@ int main(int argc,char** argv) {
         }
         NEED(!std::strcmp(argv[5],"0") || !std::strcmp(argv[5],"1"));
         host.panel.open=argv[5][0]=='1';
+        host.panel.split_version=host.split_version;
+        if (const auto* matte=std::getenv("UEVR_VULKAN_COLOR_MATTE")) {
+            NEED(!std::strcmp(matte,"1"));
+            host.panel.hud=Panel::Hud::tinted;
+        }
         const auto factory=std::strtoul(argv[2],nullptr,10);
         NEED(*argv[2] && std::strlen(argv[2])<=10 && !argv[2][std::strspn(argv[2],"0123456789")]);
         NEED(factory ? std::strlen(argv[3])==32 && std::strspn(argv[3],"0123456789abcdef")==32
