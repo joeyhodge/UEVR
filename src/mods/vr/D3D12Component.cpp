@@ -40,6 +40,7 @@
 
 #include "D3D12Component.hpp"
 #include "UECompatibility.hpp"
+#include "d3d12/UE60SlateAlpha.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
@@ -3147,9 +3148,22 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
         m_force_reset = true;
     }
 
+    const bool ue60 = sdk::get_engine_version().is_validated_ue6();
+    const auto ue60_retired = [&] {
+        // Slate may also be referenced by a separate spectator or screen list.
+        // Poll only at generation boundaries; never recycle an in-flight heap.
+        return shf_scene_consumers_retired(true) && m_ue58_spectator_tex.commands.references_retired() &&
+            std::all_of(m_backbuffer_textures.begin(), m_backbuffer_textures.end(), [](const auto& t) {
+                return !t || t->commands.references_retired();
+            });
+    };
     if (m_force_reset || m_last_afr_state != vr->is_using_afr()) {
         if (vr->mono_generation() != 0 && !mono_consumers_retired()) {
             vr->m_openxr->end_mono_transition_frame();
+            return vr::VRCompositorError_None;
+        }
+        if (ue60 && vr->get_runtime()->is_openxr() && m_game_ui_tex.texture && !ue60_retired()) {
+            vr->m_openxr->close_synced_frame_without_layers("ue6_resize_retirement");
             return vr::VRCompositorError_None;
         }
         if (!setup()) {
@@ -3631,7 +3645,23 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     // a getter from a raw UI wrapper midway through a resize or target change.
     ComPtr<ID3D12Resource> pre57_ui_native;
     const bool pre57_ui_handled = ffsr->get_render_target_manager()->try_get_pre57_slate_ui_native(ui_target, pre57_ui_native);
+    ComPtr<ID3D12Resource> ue60_ui;
+    if (ue60) {
+        if (ui_target && ui_target != ffsr->get_render_target_manager()->get_render_target()) {
+            if (!ffsr->get_render_target_manager()->try_get_ue60_slate_ui_native(ui_target, ue60_ui)) {
+                ue60_ui = static_cast<ID3D12Resource*>(ui_target->get_native_resource());
+            }
+            if (ue60_ui.Get() == backbuffer.Get() || ue60_ui.Get() == real_backbuffer.Get() ||
+                ue60_ui.Get() == m_scene_capture_tex.texture.Get()) { ue60_ui.Reset(); }
+        }
+        if (runtime->is_openxr() && m_game_ui_tex.texture &&
+            m_game_ui_tex.texture.Get() != ue60_ui.Get() && !ue60_retired()) {
+            vr->m_openxr->close_synced_frame_without_layers("ue6_slate_retirement");
+            return vr::VRCompositorError_None;
+        }
+    }
     const auto native_ui_resource = [&]() -> ID3D12Resource* {
+        if (ue60) { return ue60_ui.Get(); }
         if (sdk::galactic_racer::current_game() && g_framework->is_dx12()) {
             return swgr_ui_snapshot && swgr_ui_snapshot->device_identity == reinterpret_cast<uintptr_t>(device)
                 ? swgr_ui_snapshot->resource.Get() : nullptr;
@@ -5123,7 +5153,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     // source that may now alias the scene. Keep old GPU references, do not reset.
     static d3d12::TextureContext unavailable_ui;
     const bool pre57_ui_rejected = pre57_ui_handled && native_ui_resource() == nullptr;
-    auto* active_ui_tex = (pre57_ui_rejected || (swgr_openvr_slate && !swgr_slate_source.valid()) ||
+    auto* active_ui_tex = ((ue60 && !ue60_ui) || pre57_ui_rejected || (swgr_openvr_slate && !swgr_slate_source.valid()) ||
         (openvr_slate_guard && openvr_slate_route != openvr_resources::SlateRoute::direct)) ? &unavailable_ui
         : ue58_ui_uses_shader_conversion ? ue58_ui_submit_context : &m_game_ui_tex;
 
@@ -5230,7 +5260,20 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
              dune_openvr_scene_converted)
                 ? ENGINE_SRC_COLOR : D3D12_RESOURCE_STATE_RENDER_TARGET;
 
-        if (ui_invert_alpha > 0.0f && !skip_in_place_ui_invert &&
+        if (ue60) {
+            if (ui_invert_alpha > 0.0f && active_ui_tex && active_ui_tex != &m_openvr_converted_ui &&
+                active_ui_tex->texture && active_ui_tex->rtv_heap && active_ui_tex->rtv_heap->Heap() &&
+                (active_ui_tex != &m_game_ui_tex || active_ui_tex->texture.Get() == ue60_ui.Get())) {
+                if (uevr::ue60::slate_alpha::record(commands.cmd_list.Get(), m_ue60_ui_alpha_root.Get(),
+                    m_ue60_ui_alpha_pso.Get(), active_ui_tex->texture.Get(), active_ui_tex->get_rtv(),
+                    ENGINE_SRC_COLOR, ui_invert_alpha)) {
+                    commands.has_commands = true;
+                    SPDLOG_INFO_ONCE("[UE6][SlateUI] Applying destination-only alpha without sampling the render target");
+                } else {
+                    SPDLOG_WARN_ONCE("[UE6][SlateUI] Alpha adjustment unavailable; preserving original UI");
+                }
+            }
+        } else if (ui_invert_alpha > 0.0f && !skip_in_place_ui_invert &&
             active_ui_tex != &m_openvr_converted_ui &&
             active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
             const std::array<float, 4> blend_factor{ 1.0f, 1.0f, 1.0f, ui_invert_alpha };
@@ -8003,6 +8046,8 @@ void D3D12Component::on_reset(VR* vr, bool mono_retired) {
     m_game_batch.reset();
     m_sw_zero_company_scene_conversion_batch.reset();
     m_ui_batch_alpha_invert.reset();
+    m_ue60_ui_alpha_pso.Reset();
+    m_ue60_ui_alpha_root.Reset();
     m_graphics_memory.reset();
 
     if (runtime->is_openxr() && runtime->loaded) {
@@ -8280,6 +8325,11 @@ bool D3D12Component::setup() {
 
     m_backbuffer_batch = setup_sprite_batch_pso(real_backbuffer_desc.Format);
     m_game_batch = setup_sprite_batch_pso(backbuffer_desc.Format);
+
+    if (sdk::get_engine_version().is_validated_ue6() &&
+        !uevr::ue60::slate_alpha::prepare(device, m_ue60_ui_alpha_root, m_ue60_ui_alpha_pso)) {
+        SPDLOG_WARN_ONCE("[UE6][SlateUI] Could not set up destination-only alpha");
+    }
 
     if (is_sw_zero_company_ue56_dx12_current_game() || (sdk::galactic_racer::current_game() && g_framework->is_dx12())) {
         DirectX::SpriteBatchPipelineStateDescription scene_conversion_pd{
