@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_UEVR_vulkan_backend",
+        "type": "GLOBAL",
+        "library_path": ".\\UEVRBackendVulkan.dll",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "UEVR Vulkan backend (opt-in Development simulator or Epic camera metadata only)"
+    }
+}
