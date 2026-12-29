@@ -4,6 +4,7 @@
 #include "vr/ProSpiNativeFocusGuard.hpp"
 #include "vr/ProSpiAuthoredTargetGuard.hpp"
 #include "vr/ProSpiNativeCameraLayout.hpp"
+#include "vr/ProSpiPlayerFocus.hpp"
 #include "vr/ProSpiSubjectFraming.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
@@ -13582,6 +13583,26 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
                     }
                 }
             }
+            bool player_focus = false;
+            if (is_ebaseball_pro_spirit && automatic && !tv_pitching &&
+                uevr::prospi::player_focus::candidate({location->x, location->y, location->z}, raw_fov) !=
+                    uevr::prospi::player_focus::Rig::none &&
+                prospi_dolly_source == std::string_view{"SmartAssist"} && !m_prospi_cutscene_segment_active &&
+                !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
+                m_match_game_fov_prospi_camera_safety_guard->value() &&
+                m_match_game_fov_prospi_camera_safety_outfield_rule->value() &&
+                m_match_game_fov_prospi_camera_safety_dolly_cap_strength->value() == 1 &&
+                m_camera_forward_offset->value() == 0 && m_camera_right_offset->value() == 0 &&
+                m_camera_up_offset->value() == 0 && supports_prospi_automatic_window(*this)) {
+                const auto layout = m_prospi_native_focus_probe.validated_native_layout();
+                if (layout && uevr::prospi::tv_pitching::match_layout(*layout) == &uevr::prospi::tv_pitching::baseball &&
+                    m_prospi_native_focus_probe.prepare_tv_pitching(*layout)) {
+                    prospi_native_layout = *layout;
+                    prospi_framing_identity_only = prospi_framing_identity_only || !prospi_identity_allowed;
+                    prospi_identity_allowed = true;
+                    player_focus = true;
+                }
+            }
             identify_prospi_subject_edition(prospi_native_layout);
             uevr::prospi::shot::Identity shot_identity{};
             const auto published_at = uevr::prospi::trace::Recorder::clock_ns();
@@ -13618,6 +13639,7 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
                 .expanded_tv = expanded_tv, .observation_world = (uintptr_t)world,
                 .observation_fov = base_fov,
                 .director_probe = director_probe,
+                .player_focus = player_focus,
             }, prospi_cut_epoch);
         }
         if (trace_camera) { trace_camera->dolly_after = dolly_offset; }
@@ -13768,24 +13790,35 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
         (m_prospi_tv_pitching_placement->value() || snapshot->director_probe) && supports_prospi_automatic_window(*this) &&
         base_forward == 0 && legacy.right == 0 && base_up == 0 &&
         !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value();
-    const bool strict_cache = repair_enabled || tv_enabled;
+    const bool focus_enabled = snapshot && snapshot->player_focus && snapshot->automatic && (primary_eye || right_eye) &&
+        base_forward == 0 && legacy.right == 0 && base_up == 0 &&
+        m_match_game_fov_prospi_camera_safety_guard->value() &&
+        m_match_game_fov_prospi_camera_safety_outfield_rule->value() &&
+        m_match_game_fov_prospi_camera_safety_dolly_cap_strength->value() == 1 &&
+        !m_match_game_fov_prospi_actual_clamp->value() && !is_decoupled_pitch_enabled() &&
+        !m_match_game_fov_prospi_cinematic_camera_assist->value() && supports_prospi_automatic_window(*this);
+    const bool strict_cache = repair_enabled || tv_enabled || focus_enabled;
     if (snapshot && !snapshot->automatic && !repair_enabled) {
         m_prospi_current_view_status.store(0, std::memory_order_relaxed);
         m_prospi_framing_repair_status.store(0, std::memory_order_relaxed);
         return observed(legacy);
     }
+    // The free camera jumps by up to 19 m on trigger release. Only the
+    // verified current rig can replace the normal cut fallback in that case.
+    const bool discontinuity = decision.status == uevr::prospi::cut_guard::Status::discontinuity;
     if (snapshot && (!snapshot->framing_identity_only || strict_cache) &&
         snapshot->publisher_thread == GetCurrentThreadId() && snapshot->identity.valid &&
         decision.status != uevr::prospi::cut_guard::Status::stale &&
         decision.status != uevr::prospi::cut_guard::Status::unavailable &&
-        decision.status != uevr::prospi::cut_guard::Status::discontinuity) {
+        (!discontinuity || focus_enabled)) {
         const auto current_eye_margin = [&](bool scaled) {
             const auto radius = std::max(glm::length(glm::vec3{get_eye_offset(VRRuntime::Eye::LEFT)}),
                 glm::length(glm::vec3{get_eye_offset(VRRuntime::Eye::RIGHT)}));
             return radius * get_world_to_meters() * (scaled ? get_world_scale() : 1.0f);
         };
         const auto cache_margin = repair_enabled && !live_stereo_window ? current_eye_margin(true) : 0.0f;
-        if (const auto cached = m_prospi_camera_view_cache.read(snapshot->epoch, frame, input, now, strict_cache, cache_margin, tv_enabled)) {
+        if (const auto cached = m_prospi_camera_view_cache.read(snapshot->epoch, frame, input, now,
+                strict_cache, cache_margin, tv_enabled, focus_enabled)) {
             decision = *cached;
         } else {
             uevr::prospi::shot::Identity current{};
@@ -13794,7 +13827,7 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
             uevr::prospi::trace::NativeSource native{};
             const bool legacy_native = snapshot->presentation || snapshot->identity.native_camera ||
                 snapshot->presentation_request.enabled || repair_enabled;
-            if (current.valid && snapshot->native_layout.base && (legacy_native || tv_enabled)) {
+            if (current.valid && snapshot->native_layout.base && (legacy_native || tv_enabled || focus_enabled)) {
                 native = uevr::prospi::trace::CameraProbe::capture_native_view(snapshot->native_layout,
                     snapshot->identity.manager.address);
                 if (legacy_native && uevr::prospi::trace::valid_source(native)) {
@@ -13802,9 +13835,19 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 }
             }
             const auto sampled_at = uevr::prospi::trace::Recorder::clock_ns();
+            std::optional<uevr::prospi::player_focus::Placement> focus;
+            if (focus_enabled && sampled_at >= snapshot->time_ns && sampled_at - snapshot->time_ns <= 50'000'000) {
+                focus = uevr::prospi::player_focus::place(snapshot->camera, input, snapshot->identity, current,
+                    native, sampled_at, decision.dolly, decision.lift,
+                    m_match_game_fov_prospi_camera_safety_outfield_min_z->value(),
+                    m_match_game_fov_prospi_camera_safety_max_up_offset->value());
+                if (focus && !m_prospi_native_focus_probe.owns_player_focus(snapshot->native_layout, native, current.world.address)) {
+                    focus.reset();
+                }
+            }
             uevr::prospi::focus_guard::StereoWindow stereo{};
             std::optional<float> unscaled_margin;
-            if (repair_enabled && live_stereo_window && uevr::prospi::trace::valid_source(native)) {
+            if (!focus && !discontinuity && repair_enabled && live_stereo_window && uevr::prospi::trace::valid_source(native)) {
                 // Pin optics and separation together on the first matching eye; never wait for a new packet.
                 if (const auto runtime = get_runtime(); runtime && runtime->is_openxr()) {
                     std::shared_lock pose_lock{runtime->pose_mtx, std::defer_lock};
@@ -13874,18 +13917,25 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 }
             }
             auto legacy_margin = cache_margin;
-            if (!snapshot->framing_identity_only && (!repair_enabled || live_stereo_window)) {
+            if (!focus && !discontinuity && !snapshot->framing_identity_only && (!repair_enabled || live_stereo_window)) {
                 legacy_margin = unscaled_margin ? *unscaled_margin : current_eye_margin(false);
             }
             static constexpr uevr::prospi::trace::NativeSource no_source{};
-            decision = uevr::prospi::cut_guard::evaluate_current(*snapshot, input, sampled_at, current,
-                legacy_native ? native : no_source, legacy_margin);
-            if (repair_enabled) {
-                const auto eye_margin = live_stereo_window ? unscaled_margin.value_or(0.0f) * get_world_scale() : legacy_margin;
-                decision = uevr::prospi::cut_guard::repair_current(*snapshot, input, sampled_at, current, native,
-                    eye_margin, decision, m_prospi_framing_repair, stereo);
-            } else if (!snapshot->framing_identity_only) {
+            if (focus) {
+                decision = {uevr::prospi::cut_guard::Status::authored_window, focus->dolly, focus->lift, native,
+                    focus->rig == uevr::prospi::player_focus::Rig::orbit ?
+                        uevr::prospi::repair::Reason::player_focus_orbit : uevr::prospi::repair::Reason::player_focus_floor};
                 m_prospi_framing_repair.reset();
+            } else if (!discontinuity) {
+                decision = uevr::prospi::cut_guard::evaluate_current(*snapshot, input, sampled_at, current,
+                    legacy_native ? native : no_source, legacy_margin);
+                if (repair_enabled) {
+                    const auto eye_margin = live_stereo_window ? unscaled_margin.value_or(0.0f) * get_world_scale() : legacy_margin;
+                    decision = uevr::prospi::cut_guard::repair_current(*snapshot, input, sampled_at, current, native,
+                        eye_margin, decision, m_prospi_framing_repair, stereo);
+                } else if (!snapshot->framing_identity_only) {
+                    m_prospi_framing_repair.reset();
+                }
             }
             if (tv_enabled) {
                 using namespace uevr::prospi::tv_pitching;
@@ -13923,10 +13973,11 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     }
                 }
             }
-            if (current.valid && !snapshot->framing_identity_only) {
+            if (!discontinuity && current.valid && !snapshot->framing_identity_only) {
                 m_prospi_last_view_identity = current; m_prospi_last_view_identity_time = sampled_at;
             }
-            m_prospi_camera_view_cache.publish(snapshot->epoch, frame, input, sampled_at, decision, strict_cache, cache_margin, tv_enabled);
+            m_prospi_camera_view_cache.publish(snapshot->epoch, frame, input, sampled_at, decision,
+                strict_cache, cache_margin, tv_enabled, focus_enabled);
         }
     }
     m_prospi_current_view_status.store((int32_t)decision.status, std::memory_order_relaxed);

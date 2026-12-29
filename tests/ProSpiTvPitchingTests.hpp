@@ -2,6 +2,7 @@
 
 #include "mods/vr/ProSpiCameraCutGuard.hpp"
 #include "mods/vr/ProSpiMatchDay.hpp"
+#include "mods/vr/ProSpiPlayerFocus.hpp"
 #include <unordered_map>
 #include <utility>
 
@@ -98,6 +99,48 @@ void run(Require require) {
     auto sample = source(rigs[0]);
     const auto get = [&] { return observe(read, layout, sample, world, live); };
     require(get().status == Status::unchanged, "verified standby TV packet was rejected");
+    {
+        // Same stadium and scene, but Player Focus pairs the regular match
+        // with the direct controller and leaves the TV packet stale.
+        const auto saved = memory;
+        constexpr uintptr_t focus_input = 0x200d00000;
+        const auto owns = [&] { return player_focus::owns_view(read, layout, sample, world, live); };
+        require(!owns(), "TV matched Player Focus");
+        write(match, base + baseball.regular);
+        write(match + 0x10, std::array{1u, 3u});
+        write(match + baseball.input_offset, focus_input);
+        write(focus_input, base + 0x0b312458);
+        write(match + baseball.phase_offset, uint8_t{});
+        write(match + baseball.batting_offset, 0u);
+        write(match + baseball.role_offset, 15u);
+        write(controller + 0x10, 4u);
+        write(controller + 0x324, 0u);
+        require(owns() && get().status == Status::no_owner, "Player Focus and TV routes mixed");
+        write(match + baseball.role_offset, 7u);
+        require(!owns(), "Player Focus accepted a different role");
+        write(match + baseball.role_offset, 15u);
+        write(match + 0x14, 1u);
+        require(!owns(), "ordinary game matched Player Focus");
+        write(match + 0x14, 3u);
+        write(focus_input, base + baseball.input);
+        require(!owns(), "normal input owner matched Player Focus");
+        write(focus_input, base + 0x0b312458);
+        write(subsystem + 0x65, uint8_t{1});
+        require(!owns(), "Player Focus affected a replay");
+        write(subsystem + 0x65, uint8_t{0});
+        write(manager + camera_cut_flags, camera_cut_mask);
+        require(!owns(), "Player Focus accepted a cut");
+        write(manager + camera_cut_flags, 0u);
+        write(base + layout.frame_rva, frame + 1);
+        require(!owns(), "Player Focus accepted a stale frame");
+        write(base + layout.frame_rva, frame);
+        const auto retire = [&](uintptr_t p) {
+            write(controller + 0x288, scene + 8);
+            return live(p);
+        };
+        require(!player_focus::owns_view(read, layout, sample, world, retire), "Player Focus lost its owner during verification");
+        memory = saved;
+    }
     require(adjust(get(), sample, 9198.19f, 21.20f).dolly_delta == -60, "ballpark trim");
     require(adjust(get(), sample, 4000, 21.20f).dolly_delta == 0, "unverified baseline moved");
     const auto expanded = [&] { return observe(read,layout,sample,world,live,true); };

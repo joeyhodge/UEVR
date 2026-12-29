@@ -35,6 +35,7 @@ struct Snapshot {
     uintptr_t observation_world{};
     float observation_fov{};
     bool director_probe{};
+    bool player_focus{};
 };
 
 enum class Status : uint8_t { unchanged, unavailable, stale, discontinuity, authored_focus, identity_changed, authored_window, revalidated };
@@ -182,8 +183,8 @@ private:
 class ViewCache {
 public:
     std::optional<Decision> read(uint64_t epoch, uint64_t frame, const trace::Pose& input, uint64_t now,
-        bool strict = false, float eye_margin = 0, bool tv_pitching = false) const noexcept {
-        if (!m_valid || strict != m_strict || tv_pitching != m_tv_pitching ||
+        bool strict = false, float eye_margin = 0, bool tv_pitching = false, bool player_focus = false) const noexcept {
+        if (!m_valid || strict != m_strict || tv_pitching != m_tv_pitching || player_focus != m_player_focus ||
             epoch != m_epoch || frame != m_frame || now < m_time || now - m_time > 250'000'000 ||
             input.location != m_input.location || input.rotation != m_input.rotation || !input.valid ||
             !trace::finite(input.location) || !trace::finite(input.rotation)) { return {}; }
@@ -195,9 +196,10 @@ public:
         return m_decision;
     }
     void publish(uint64_t epoch, uint64_t frame, const trace::Pose& input, uint64_t now, Decision decision,
-        bool strict = false, float eye_margin = 0, bool tv_pitching = false) noexcept {
+        bool strict = false, float eye_margin = 0, bool tv_pitching = false, bool player_focus = false) noexcept {
         m_epoch = epoch; m_frame = frame; m_input = input; m_time = now; m_decision = decision;
         m_strict = strict; m_eye_margin = eye_margin; m_tv_pitching = tv_pitching;
+        m_player_focus = player_focus;
         m_valid = input.valid && trace::finite(input.location) && trace::finite(input.rotation);
     }
 private:
@@ -205,7 +207,7 @@ private:
     trace::Pose m_input{};
     Decision m_decision{};
     float m_eye_margin{};
-    bool m_valid{}, m_strict{}, m_tv_pitching{};
+    bool m_valid{}, m_strict{}, m_tv_pitching{}, m_player_focus{};
 };
 
 } // namespace uevr::prospi::cut_guard

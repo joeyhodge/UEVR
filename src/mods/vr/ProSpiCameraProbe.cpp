@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <tracy/Tracy.hpp>
 #include "ProSpiCameraProbe.hpp"
+#include "ProSpiPlayerFocus.hpp"
 #include "ProSpiSpectatorSeats.hpp"
 #include "ProSpiNativeCameraLayout.hpp"
 #include <Windows.h>
@@ -95,6 +96,22 @@ tv_pitching::Replay CameraProbe::replay_at_cut(const native::Layout& layout, uin
             return observed && !sdk::object_liveness::rejected(sdk::object_liveness::current_policy(),observed->flags);
         });
     } catch (...) { return tv_pitching::Replay::unknown; }
+}
+
+bool CameraProbe::owns_player_focus(const native::Layout& layout, const NativeSource& source, uintptr_t world) const noexcept {
+    if (!m_tv_supported || layout.base != m_native_layout.base || layout.image_size != m_native_layout.image_size) {
+        return false;
+    }
+    try {
+        const auto header = sdk::UObjectBase::published_header_layout();
+        if (!sdk::UObjectBase::has_validated_header_layout() || !header || header->uclass != 0x10 || header->outer != 0x20) {
+            return false;
+        }
+        return player_focus::owns_view(read_memory, layout, source, world, [](uintptr_t object) {
+            const auto observed = sdk::observe_uobject(reinterpret_cast<sdk::UObjectBase*>(object));
+            return observed && !sdk::object_liveness::rejected(sdk::object_liveness::current_policy(), observed->flags);
+        });
+    } catch (...) { return false; }
 }
 
 tv_pitching::Evidence CameraProbe::capture_tv_pitching(const native::Layout& layout, const NativeSource& source,

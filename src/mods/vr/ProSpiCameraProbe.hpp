@@ -17,6 +17,7 @@ public:
     static NativeSource capture_native_view(const native::Layout& layout, uintptr_t pcm) noexcept;
     bool capture_identity(sdk::UObjectBase* world, sdk::UObjectBase* pcm, shot::Identity& identity) noexcept;
     bool prepare_tv_pitching(const native::Layout& layout) noexcept;
+    bool owns_player_focus(const native::Layout& layout, const NativeSource& source, uintptr_t world) const noexcept;
     static unsigned spectator_park(const native::Layout& layout) noexcept;
     tv_pitching::Replay replay_at_cut(const native::Layout& layout, uintptr_t world, unsigned park) const noexcept;
     tv_pitching::Evidence capture_tv_pitching(const native::Layout& layout, const NativeSource& source,

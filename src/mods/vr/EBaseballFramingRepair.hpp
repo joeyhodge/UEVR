@@ -14,7 +14,7 @@ enum class Reason : uint8_t {
     source_mismatch, no_safe_endpoint, interview_focus, dugout_focus, dugout_height, release_hold,
     home_pan_focus, home_pan_height, dugout_entry, upward_home, podium_closeup, low_infield_closeup,
     first_base_corner, first_base_dugout, automatic_focus, outward_outfield_focus, near_home_ball_follow_focus,
-    center_replay_focus, corner_dugout_focus, corner_pitcher_focus
+    center_replay_focus, corner_dugout_focus, corner_pitcher_focus, player_focus_orbit, player_focus_floor
 };
 inline const char* reason_name(Reason reason) noexcept {
     switch (reason) {
@@ -42,6 +42,8 @@ inline const char* reason_name(Reason reason) noexcept {
     case Reason::center_replay_focus: return "Center-field replay focus corrected";
     case Reason::corner_dugout_focus: return "First-base dugout pan crossing corrected";
     case Reason::corner_pitcher_focus: return "Third-base pitcher pan height corrected";
+    case Reason::player_focus_orbit: return "Right-field Player Focus orbit / Life zoom";
+    case Reason::player_focus_floor: return "Player Focus below-field cut corrected";
     default: return "Off / unsupported build";
     }
 }
