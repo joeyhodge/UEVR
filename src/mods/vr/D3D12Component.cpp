@@ -39,6 +39,7 @@
 #include "d3d12/DirectXTK.hpp"
 
 #include "D3D12Component.hpp"
+#include "UECompatibility.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
@@ -325,6 +326,7 @@ bool copy_resource_depth_descriptors_compatible(
         src_family == dst_family;
 }
 bool is_ue58_runtime_cached() {
+    if (sdk::get_engine_version().major == 6) { return sdk::get_engine_version().is_validated_ue6(); }
     static const bool is_ue58 = []() {
         if (sdk::ue59::reviewed_runtime()) { return true; }
         const auto file_version = sdk::get_file_version_info();

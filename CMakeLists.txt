@@ -1140,6 +1140,53 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target ue6-source-profile-tests
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET ue6-source-profile-tests)
+	set(ue6-source-profile-tests_SOURCES "")
+
+	list(APPEND ue6-source-profile-tests_SOURCES
+		"tests/UE6SourceProfileTests.cpp"
+	)
+
+	list(APPEND ue6-source-profile-tests_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${ue6-source-profile-tests_SOURCES})
+	add_executable(ue6-source-profile-tests)
+
+	if(ue6-source-profile-tests_SOURCES)
+		target_sources(ue6-source-profile-tests PRIVATE ${ue6-source-profile-tests_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ue6-source-profile-tests)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${ue6-source-profile-tests_SOURCES})
+
+	target_compile_features(ue6-source-profile-tests PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(ue6-source-profile-tests PRIVATE
+		"src/"
+		"dependencies/submodules/UESDK/src/"
+	)
+
+	target_link_libraries(ue6-source-profile-tests PRIVATE
+		bddisasm
+	)
+
+	add_test(NAME ue6-source-profile-tests COMMAND ue6-source-profile-tests)
+	add_test(NAME ue6-snapshot-tests COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/tests/UE6SnapshotTests.ps1")
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target mono-d3d11-tests
 if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	set(CMKR_TARGET mono-d3d11-tests)
@@ -2058,6 +2105,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/RenderTargetPoolHook.cpp"
 	"src/mods/vr/SatisfactoryRuntime.cpp"
 	"src/mods/vr/UE57SlateSymbols.cpp"
+	"src/mods/vr/UECompatibility.cpp"
 	"src/mods/vr/UIAlpha.cpp"
 	"src/mods/vr/UIAlphaGPU.cpp"
 	"src/mods/vr/UIAlphaProbe.cpp"
@@ -2240,6 +2288,11 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/UE59PlanarReflection.hpp"
 	"src/mods/vr/UE59Slate.hpp"
 	"src/mods/vr/UE59ViewExtension.hpp"
+	"src/mods/vr/UE60Slate.hpp"
+	"src/mods/vr/UE60Draw.hpp"
+	"src/mods/vr/UE60Stereo.hpp"
+	"src/mods/vr/UE60ViewExtension.hpp"
+	"src/mods/vr/UECompatibility.hpp"
 	"src/mods/vr/UIAlpha.hpp"
 	"src/mods/vr/UIAlphaGPU.hpp"
 	"src/mods/vr/UIAlphaPolicy.hpp"
