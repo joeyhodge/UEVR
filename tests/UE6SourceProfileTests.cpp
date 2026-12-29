@@ -10,6 +10,8 @@
 #include <sdk/ObjectLivenessPolicy.hpp>
 #include "mods/vr/UECompatibility.hpp"
 #include "mods/vr/UE60Slate.hpp"
+#include "mods/vr/UE60Glory.hpp"
+#include "mods/vr/UE58OwnedUITexture.hpp"
 #include "UE6NovemberTests.hpp"
 
 namespace {
@@ -31,6 +33,40 @@ struct Code {
         }};
     }
 };
+void test_glory() {
+    namespace g = uevr::ue60::glory;
+    namespace rt = uevr::ue58_owned_ui;
+    expect(g::matches_image(0x60000, 0, 0xf7748022, g::image_size) &&
+        !g::matches_image(0x60000, 0, 0xf7748023, g::image_size) &&
+        !g::matches_image(0x60000, 1, 0xf7748022, g::image_size), "Glory identity is build-specific");
+    Code range{{1,2,3,4}};
+    const auto digest = g::fingerprint(range.bytes);
+    expect(g::code<4>(range.memory(), 0x1000, 0, digest) &&
+        !g::code<4>(range.memory(), 0x1000, 1, digest), "code must be readable and executable in full");
+    range.bytes[1] ^= 0x40;
+    expect(!g::code<4>(range.memory(), 0x1000, 0, digest), "changed ownership code fails closed");
+    const g::Window scope{12, 13};
+    expect(scope.accepts(12,13,14,14,14) && !scope.accepts(11,13,14,14,14) &&
+        !scope.accepts(12,15,14,14,14) && !scope.accepts(12,13,14,15,14) &&
+        !scope.accepts(12,13,14,14,15) && !g::Window{}.accepts(0,0,14,14,14),
+        "only matching graph, inputs, output and current scene are eligible");
+    Code owner{std::vector<uint8_t>(512)};
+    auto put = [&](size_t offset, auto value) { std::memcpy(owner.bytes.data() + offset, &value, sizeof(value)); };
+    put(0x18, uintptr_t{0x1100}); put(0x20, uintptr_t{0x1100});
+    put(0x110, uintptr_t{0x4000}); put(0x150, uintptr_t{0x4000}); put(0x188, uintptr_t{0x1000});
+    put(0x1ac, 1920u); put(0x1b0, 1080u);
+    const auto read = [&](uintptr_t address, auto& out) { return owner.memory().load(address, out); };
+    const auto validate = [](uintptr_t resource, uintptr_t texture) { return resource == 0x1100 && texture == 0x4000; };
+    auto find = [&](rt::Shape shape) { return rt::find_resource(0x1000, 0x100, 1920, 1080, read, validate, shape); };
+    const auto ui = find(rt::Shape::ue6_glory);
+    expect(ui && ui->target_offset() == 0x48 && !find(rt::Shape::stock) &&
+        rt::resource_matches(0x1000, *ui, 1920, 1080, read), "both UE6 RHI mirrors and owner validated");
+    put(0x150, uintptr_t{0x5000});
+    expect(ui && !find(rt::Shape::ue6_glory) && !rt::resource_matches(0x1000, *ui, 1920, 1080, read),
+        "retired UE6 texture cannot be reused");
+    put(0x148, uintptr_t{0x4000}); put(0x180, uintptr_t{0x1000});
+    expect(!find(rt::Shape::ue6_glory) && find(rt::Shape::stock), "never fall back to a different layout");
+}
 void test_helpers() {
     Code size{{0x48,0x89,0xd0, 0x4c,0x8b,0x41,0x10, 0x4c,0x89,0x02, 0xc3}};
     expect(sdk::ue6::viewport_helper(size.memory(), 0x1000, true), "size getter copies eight bytes and returns sret");
@@ -132,4 +168,4 @@ void test_texture() {
     expect(sdk::ue6::valid_texture_desc(desc), "explicit 2D array accepted");
 }
 }
-int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
+int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); test_glory(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
