@@ -1,5 +1,28 @@
 # UEVR Vulkan: Win64 experimental OpenXR host and diagnostics
 
+## Satisfactory headset quick start
+
+Epic CL 588266 only. Native stereo only. This is not a verified headset
+release. The game can crash on exit even without UEVR. Use an offline
+test save, PowerShell 7 x64 and a Vulkan-capable system OpenXR runtime.
+
+1. Extract **all** of the `uevr-vulkan-experimental` ZIP. Close Satisfactory
+   and exit Epic from the tray. Double-click **Start Satisfactory VR.cmd**.
+2. In the Epic window it opens, set Satisfactory launch arguments to
+   `-vulkan -NoHMD -windowed -ResX=1280 -ResY=720` and launch only this game.
+   Do not add `-emulatestereo` or use the ordinary injector.
+3. Once both side-by-side views are stable, finish resizing/loading and
+   press **Enter** in the starter. Keep it open. Insert opens the headset
+   panel; with it open, F5 recenters and End disconnects.
+
+Quit Satisfactory and Epic completely after each test. Restore your old
+launch arguments. The starter never edits these or changes the XR runtime.
+For a preflight without starting anything, run `"Start Satisfactory VR.cmd" /check`
+from Command Prompt. For a nonstandard Epic launcher location, use the
+manual steps below with `-Launcher` on the Factory script.
+
+## Scope
+
 This is a diagnostic build, **not a general Vulkan headset release**. The explicit loader layer
 observes startup, queues and window-system presentation. By default it
 does not record commands or read pixels. The explicit Phase 2 snapshot

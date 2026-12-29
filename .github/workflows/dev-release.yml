@@ -67,6 +67,7 @@ jobs:
         with:
           name: uevr-vulkan-experimental
           path: |
+            build/Start Satisfactory VR.cmd
             build/bin/uevr/UEVRBackend.dll
             build/bin/uevr/UEVRBackend.pdb
             build/vulkan-probe/Release/*

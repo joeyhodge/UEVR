@@ -14,7 +14,8 @@ set_target_properties(uevr-vulkan-layer PROPERTIES
     OUTPUT_NAME UEVRVulkanProbe
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>"
     PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vulkan-probe/$<CONFIG>")
-foreach(asset IN ITEMS UEVRVulkanProbe.json Start-UEVRVulkanProbe.ps1 Start-UEVRVulkanFactory.ps1
+configure_file("Start Satisfactory VR.cmd" "${CMAKE_BINARY_DIR}/Start Satisfactory VR.cmd" @ONLY NEWLINE_STYLE CRLF)
+foreach(asset IN ITEMS UEVRVulkanProbe.json Start-UEVRVulkanProbe.ps1 Start-UEVRVulkanFactory.ps1 Start-UEVRSatisfactoryVR.ps1
         Test-UEVRVulkanSimulator.ps1 Test-UEVRVulkanLive.ps1 Test-UEVRVulkanCamera.ps1 Test-UEVRVulkanReceipts.ps1
         Get-UEVRVulkanInventory.ps1 Get-UEVRVulkanSlateReport.ps1 Confirm-UEVRVulkanCamera.ps1
         Start-UEVRVulkanOpenXR.ps1 README.md Compatibility.md)
@@ -69,6 +70,9 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
     add_test(NAME uevr-vulkan-tests COMMAND uevr-vulkan-tests)
     add_test(NAME uevr-vulkan-slate-report-tests COMMAND "${UEVR_SUPPORT_PWSH}"
         -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/SlateReportTests.ps1")
+    add_test(NAME uevr-vulkan-starter-tests COMMAND "${UEVR_SUPPORT_PWSH}"
+        -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/StarterTests.ps1"
+        -PackageRoot "${CMAKE_BINARY_DIR}" -Config "$<CONFIG>")
 
     # Manual hardware exercise, never part of the backend, default build or offline CI.
     if(UEVR_VULKAN_LOADER)
