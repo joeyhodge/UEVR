@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 0
 
       - name: Configure separate profiling build
-        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build-tracy -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=ON -DUEVR_BUILD_COMPATIBILITY_TESTS=ON
+        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build-tracy -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=ON -DUEVR_ENABLE_VULKAN=OFF -DUEVR_BUILD_COMPATIBILITY_TESTS=ON
 
       - name: Build profiler lifecycle tests
         run: cmake --build ${{github.workspace}}/build-tracy --config ${{env.BUILD_TYPE}} --target tracy-profiling-tests diagnostic-safety-tests

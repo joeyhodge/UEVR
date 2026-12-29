@@ -19,11 +19,18 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Prepare pinned Vulkan SDK
+        shell: pwsh
+        run: ./.github/scripts/prepare-vulkan-sdk.ps1
+
       - name: Configure CMake
         run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=OFF -DUEVR_BUILD_COMPATIBILITY_TESTS=ON -DUESDK_BUILD_DISCOVERY_TESTS=ON
 
       - name: Build offline tests
         run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target tracy-profiling-tests discovery-validation-tests compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests ue59-native-d3d11-tests dispatch-movie-tests native-openxr-array-tests openvr-parity-tests galactic-racer-letterboxing-tests
+
+      - name: Build Vulkan offline tests
+        run: cmake --build build --config ${{env.BUILD_TYPE}} --target uevr-vulkan-tests
 
       - name: Run offline tests
         run: ctest --test-dir ${{github.workspace}}/build -C ${{env.BUILD_TYPE}} --output-on-failure --no-tests=error
@@ -51,6 +58,23 @@ jobs:
 
       - name: Build frontend
         run: dotnet publish '${{github.workspace}}/frontend' --output '${{github.workspace}}/build/bin/${{matrix.target}}' --configuration Release
+
+      - name: Stage Vulkan backend and OpenXR host
+        run: cmake --build build --config ${{env.BUILD_TYPE}} --target uevr-vulkan-backend uevr-vulkan-openxr uevr-vulkan-simulator uevr-vulkan-smoke
+
+      - name: Upload isolated Vulkan test package
+        uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8
+        with:
+          name: uevr-vulkan-experimental
+          path: |
+            build/bin/uevr/UEVRBackend.dll
+            build/bin/uevr/UEVRBackend.pdb
+            build/vulkan-probe/Release/*
+            build/vulkan-backend/Release/*
+            build/vulkan/Release/uevr-vulkan-openxr.exe
+            build/vulkan/Release/uevr-vulkan-simulator.exe
+            build/vulkan/Release/uevr-vulkan-smoke.exe
+          if-no-files-found: error
 
       - name: Upload artifacts
         uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8

@@ -20,7 +20,19 @@ uses real OpenXR calls, not stereo screenshots. Tested with OpenXR
 Simulator 1.7.1, **not yet on a physical HMD**. A passing simulator test
 does not prove hardware timing or motion comfort. Use an offline game.
 
-Configure with `-DUEVR_ENABLE_VULKAN=ON`, Vulkan headers, the Win64 Vulkan
+The experimental `vulkan` branch defaults to ON for a **new** CMake build
+directory. Other branches default to OFF. Existing CMake caches retain
+their value; pass `-DUEVR_ENABLE_VULKAN=ON` or `OFF` explicitly to change it.
+This only selects build targets. It never changes the game's RHI or
+registers a system Vulkan layer. For a DX-only build, configure with
+`-DUEVR_ENABLE_VULKAN=OFF` and use the regular injector.
+
+For the `vulkan` branch CI package, extract the entire
+`uevr-vulkan-experimental` artifact, keeping the directory layout. Start
+in `vulkan-probe/Release` and follow the launch examples below. Do not
+mix the DLL with a different host or inject over an active layer.
+
+For a source build, use `-DUEVR_ENABLE_VULKAN=ON`, Vulkan headers, the Win64 Vulkan
 import library and glslc. Build `uevr-vulkan-backend` and
 `uevr-vulkan-openxr` in Release. From `<build>/vulkan-probe/Release`
 in PowerShell 7, use one of the following (do not inject another backend):
