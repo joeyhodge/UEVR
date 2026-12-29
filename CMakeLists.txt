@@ -2621,6 +2621,11 @@ add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/tools/support" "$<TARGET_FILE_DIR:uevr>/support")
 
+option(UEVR_ENABLE_VULKAN "Build the experimental Win64 Vulkan backend, probe and optional OpenXR host" OFF)
+if(UEVR_ENABLE_VULKAN)
+    add_subdirectory(vulkan)
+endif()
+
 unset(CMKR_TARGET)
 unset(CMKR_SOURCES)
 
