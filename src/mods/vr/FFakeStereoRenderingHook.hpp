@@ -1164,6 +1164,7 @@ public:
     }
 
     bool is_in_viewport_client_draw() const;
+    bool ue6_native_fix_supported() const;
 
     bool ue6_direct_redraw_ready() const {
         return m_ue6_direct_return.load(std::memory_order_acquire) != 0;

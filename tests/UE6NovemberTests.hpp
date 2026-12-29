@@ -187,7 +187,7 @@ void run(Expect&& expect) {
     const auto saved = bytes;
     auto decoded = uevr::ue60::decode_sdr_input(bytes, input.renderer);
     expect(decoded && decoded->layout == uevr::ue60::InputLayout::november && decoded->prefix.scene_rect.max.x == 1920 &&
-        bytes == saved, "screenshot-aware decoding never touches screenshot pointers or engine storage");
+        decoded->has_screenshot && bytes == saved, "screenshot-aware decoding never touches screenshot pointers or engine storage");
     if (!decoded) { return; }
     const uevr::ue60::IntRect old_rect{{0,0},{800,600}};
     const float scale = 1;

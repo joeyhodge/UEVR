@@ -158,6 +158,7 @@
 #include "FFakeStereoRenderingHook.hpp"
 #include "UECompatibility.hpp"
 #include "UE60Slate.hpp"
+#include "UE60Glory.hpp"
 #include "UE60ViewExtension.hpp"
 #include "UE60Draw.hpp"
 #include "UE60Stereo.hpp"
@@ -6437,6 +6438,43 @@ bool is_validated_ue58_slate_ui_runtime() {
 
 std::atomic<bool> g_ue58_pooled_ui_owned_resource_path{false};
 
+thread_local uevr::ue60::glory::Window g_glory_window{};
+
+uintptr_t glory_ue60_image() {
+    if (sdk::get_engine_version().major != 6 || !is_ue58_dx12_backend()) { return 0; }
+    static const uintptr_t base = []() -> uintptr_t {
+        namespace proof = uevr::ue60::glory;
+        const auto exe = utility::get_executable();
+        const auto path = utility::get_module_pathw(exe);
+        if (!path || !uevr::subnautica2_beta::executable_name(*path, L"glorytotheheroes-win64-shipping.exe")) { return 0; }
+        const uintptr_t image = reinterpret_cast<uintptr_t>(exe);
+        const auto memory = sdk::discovery::process_memory();
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        const auto version = sdk::get_file_version_info();
+        if (utility::get_module_size(exe).value_or(0) != proof::image_size ||
+            !memory.load(image, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+            dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
+            static_cast<size_t>(dos.e_lfanew) > proof::image_size - sizeof(nt) ||
+            !memory.load(image + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            !proof::matches_image(version.dwFileVersionMS, version.dwFileVersionLS,
+                nt.FileHeader.TimeDateStamp, nt.OptionalHeader.SizeOfImage) ||
+            !proof::owned_texture(memory, image)) { return 0; }
+        return image;
+    }();
+    return base;
+}
+
+uintptr_t glory_ue60_renderer_image() {
+    const auto image = glory_ue60_image();
+    if (!image) { return 0; }
+    // Pin this evidence before installing either inline hook. The command
+    // path rechecks live identities, not patched prologues, on every use.
+    static const bool verified = uevr::ue60::glory::linked_renderer(sdk::discovery::process_memory(), image);
+    return verified ? image : 0;
+}
+
 bool uses_ue58_pooled_ui_owned_resource_path() {
     return is_validated_ue58_slate_ui_runtime() && is_ue58_dx12_backend() &&
         g_ue58_pooled_ui_owned_resource_path.load(std::memory_order_acquire);
@@ -6470,9 +6508,14 @@ bool sinking_city_2_native_view_layout() {
 }
 
 bool ue58_native_view_layout() {
-    // UE6 renderer creation now runs on the render thread and carries extra
-    // family owners. A UE5.8 byte fixture cannot authorize its copy/destructor.
-    if (sdk::get_engine_version().major == 6) { return false; }
+    if (sdk::get_engine_version().major == 6) {
+        const auto image = glory_ue60_renderer_image();
+        const auto input = sdk::FSceneViewInitOptionsBase::get_layout_snapshot();
+        return image && g_hook && input &&
+            g_hook->get_scene_view_constructor_hook_target_address() == image + uevr::ue60::glory::view_constructor &&
+            input->view_family == 0x160 && input->scene_state == 0x168 &&
+            input->player_index == 0x188 && input->stereo_pass == 0x1d8;
+    }
     if (!uevr::ue59_native::dx11::admits_linked_view_proof(is_ue58_dx12_backend(),
             sdk::ue59::reviewed_runtime(), g_framework != nullptr && g_framework->is_dx11()) ||
         !g_hook || sinking_city_2_native_runtime()) { return false; }
@@ -6526,6 +6569,13 @@ bool ue58_native_linked_runtime() {
 
 std::optional<uevr::ue58_native::FamilyFunctions> ue58_native_family_functions() {
     if (!ue58_native_view_layout()) { return {}; }
+    if (sdk::get_engine_version().major == 6) {
+        namespace proof = uevr::ue60::glory;
+        const auto image = glory_ue60_renderer_image();
+        if (!image) { return {}; }
+        return uevr::ue58_native::FamilyFunctions{image + proof::copy_family,
+            image + proof::destroy_family, image + proof::family_table, false, true};
+    }
     static const auto result = []() -> std::optional<uevr::ue58_native::FamilyFunctions> {
         const auto module = utility::get_executable();
         const auto base = reinterpret_cast<uintptr_t>(module);
@@ -7865,7 +7915,12 @@ bool ue58_dx12_has_proven_native_accessor(uintptr_t rhi) {
         return true;
     }
     if (proven_native_vtable.load(std::memory_order_acquire) != vtable) {
-        if (!ue58_ui_validate_accessor(rhi, 5, uevr::ue58_owned_ui::native_resource_accessor)) {
+        if (const auto image = glory_ue60_image()) {
+            uintptr_t getter{};
+            if (vtable < image || vtable - image > uevr::ue60::glory::image_size - 6 * sizeof(uintptr_t) ||
+                !safe_read_value(vtable + 5 * sizeof(uintptr_t), getter) ||
+                getter != image + uevr::ue60::glory::native_getter) { return false; }
+        } else if (!ue58_ui_validate_accessor(rhi, 5, uevr::ue58_owned_ui::native_resource_accessor)) {
             return false;
         }
         proven_native_vtable.store(vtable, std::memory_order_release);
@@ -7976,12 +8031,13 @@ try {
         return std::nullopt;
     }
     const auto read = [](uintptr_t address, auto& out) { return safe_read_value(address, out); };
+    const auto shape = glory_ue60_image() ? layout::Shape::ue6_glory : layout::Shape::stock;
     const auto validate_layout = [&](uintptr_t resource) {
         return is_readable_process_range(resource, layout::resource_size) &&
             ue58_ui_validate_accessor(resource, 6, layout::size_x_accessor) &&
-            ue58_ui_validate_accessor(resource + layout::render_target_offset, 2, layout::render_target_accessor);
+            ue58_ui_validate_accessor(resource + layout::target_offset(shape), 2, layout::render_target_accessor);
     };
-    if (recognized_layout != nullptr && layout::recognizes_resource(owner, size, read, validate_layout)) {
+    if (recognized_layout != nullptr && layout::recognizes_resource(owner, size, read, validate_layout, shape)) {
         *recognized_layout = true;
     }
     const auto validate = [&](uintptr_t resource, uintptr_t rhi) {
@@ -7992,7 +8048,7 @@ try {
     };
 
     reason = "GT/RT resources, owner, extent or accessor proof is not ready";
-    const auto identity = layout::find_resource(owner, size, width, height, read, validate);
+    const auto identity = layout::find_resource(owner, size, width, height, read, validate, shape);
     if (!identity) {
         return std::nullopt;
     }
@@ -8004,7 +8060,7 @@ try {
     }
 
     reason = "owned resource changed during validation";
-    if (layout::find_resource(owner, size, width, height, read, validate) != identity) {
+    if (layout::find_resource(owner, size, width, height, read, validate, shape) != identity) {
         return std::nullopt;
     }
     reason = "ready";
@@ -14636,8 +14692,8 @@ std::string FFakeStereoRenderingHook::build_hook_provenance_json() {
                 {"version_profile_recognized", sdk::get_engine_version().is_validated_ue6()},
                 {"viewport_draw_observed", m_game_viewport_client_draw_observed.load(std::memory_order_acquire)},
                 {"standalone_redraw_verified", ue6_direct_redraw_ready()},
-                {"private_split_enabled", false},
-                {"native_fix_hold", "renderer_copy_retirement_not_proven"},
+                {"private_split_enabled", ue6_native_fix_supported()},
+                {"native_fix_hold", ue6_native_fix_supported() ? "none" : "renderer_copy_retirement_not_proven"},
             };
         }
 
@@ -16917,6 +16973,64 @@ void FFakeStereoRenderingHook::attempt_hook_ue58_slate_output_texture_register()
     const auto draw_function = utility::find_function_start(draw_window).value_or(draw_window);
     capability.draw_function.store(draw_function, std::memory_order_release);
 
+    if (const auto image = glory_ue60_image()) {
+        namespace proof = uevr::ue60::glory;
+        const auto reject = [&] {
+            capability.scanner_state.store(uevr::vr_compatibility::UE58SlateScannerState::CallsiteUnproven,
+                std::memory_order_release);
+            SPDLOG_WARN("[UE6][Glory][SlateUI] Layered registration not verified; leaving Slate unchanged");
+        };
+        if (!proof::layered_window(sdk::discovery::process_memory(), image, draw_window)) {
+            reject();
+            return;
+        }
+        const auto site = image + proof::lookup;
+        g_ue58_pooled_ui_owned_resource_path.store(true, std::memory_order_release);
+        auto hook = safetyhook::create_mid(reinterpret_cast<void*>(site), +[](safetyhook::Context& ctx) {
+            if (!g_hook || !g_glory_window.graph) { return; }
+            const auto rtm = g_hook->get_render_target_manager();
+            uintptr_t output{};
+            if (!rtm || !safe_read_value(ctx.r15, output) ||
+                !g_glory_window.accepts(ctx.rsi, ctx.rbx, ctx.r13,
+                    reinterpret_cast<uintptr_t>(rtm->get_render_target()), output)) {
+                SPDLOG_INFO_ONCE("[UE6][Glory][SlateUI] Non-scene or foreign layer left unchanged");
+                return;
+            }
+            // Route the key before *both* the RDG lookup and its pooled miss.
+            // R13 is overwritten at the join. The output/viewport fields at the
+            // caller stay owned by the game for stereo composition and Present.
+            safetyhook::Context key{};
+            key.rdx = ctx.r13;
+            key.r8 = ctx.rdi;
+            slate_output_texture_register_hook_impl(key, true);
+            if (key.rdx == ctx.r13 || !key.rdx) { return; }
+            auto* const ui = reinterpret_cast<FRHITexture2D*>(key.rdx);
+            auto* const scene = reinterpret_cast<FRHITexture2D*>(ctx.r13);
+            if (rtm->get_dedicated_ui_target() != ui || rtm->get_render_target() != scene ||
+                !ue58_dx12_validate_native_texture(ui, scene, rtm->get_dedicated_ui_width(), rtm->get_dedicated_ui_height())) {
+                return;
+            }
+            ctx.r13 = key.rdx;
+            SPDLOG_INFO_ONCE("[UE6][Glory][SlateUI] Routed layered SDR output to verified dedicated target");
+        });
+        if (!hook) {
+            g_ue58_pooled_ui_owned_resource_path.store(false, std::memory_order_release);
+            reject();
+            return;
+        }
+        m_ue58_slate_output_texture_register_hooks.emplace_back(std::move(hook));
+        capability.first_hook_callsite.store(site, std::memory_order_release);
+        capability.first_hook_target.store(image + proof::hash_texture, std::memory_order_release);
+        capability.pooled_wrapper_transactions.store(1, std::memory_order_release);
+        capability.route_abi.store(uevr::vr_compatibility::classify_ue58_slate_route_abi(true, 0, 1),
+            std::memory_order_release);
+        capability.hooked_callsites.store(1, std::memory_order_release);
+        capability.scanner_state.store(uevr::vr_compatibility::UE58SlateScannerState::Proven, std::memory_order_release);
+        m_hooked_ue58_slate_output_texture_register = true;
+        SPDLOG_INFO("[UE6][Glory][SlateUI] Verified inline layered output; waiting for scene ownership");
+        return;
+    }
+
     struct SlateOutputFunctionRefs {
         std::vector<uintptr_t> base_refs{};
         std::vector<uintptr_t> layered_refs{};
@@ -17511,8 +17625,9 @@ void FFakeStereoRenderingHook::attempt_hook_fsceneview_constructor() {
         return;
     }
     
+    const auto glory = sdk::get_engine_version().major == 6 ? glory_ue60_renderer_image() : 0;
     // just try to find it before ghosting fix is even enabled
-    if (m_asynchronous_scan->value()) {
+    if (!glory && m_asynchronous_scan->value()) {
         static std::future<bool> future = std::async(std::launch::async, detail::pre_find_fsceneview_constructor);
 
         // Wait for the future to be valid before attempting to hook
@@ -17534,7 +17649,8 @@ void FFakeStereoRenderingHook::attempt_hook_fsceneview_constructor() {
     }};
 
     SPDLOG_INFO("Attempting to hook FSceneView::FSceneView constructor!");
-    const auto constructor = sdk::FSceneView::get_constructor_address();
+    const auto constructor = glory ? std::optional<uintptr_t>{glory + uevr::ue60::glory::view_constructor}
+                                   : sdk::FSceneView::get_constructor_address();
 
     if (!constructor) {
         SPDLOG_ERROR("Cannot hook FSceneView::FSceneView constructor");
@@ -24440,6 +24556,10 @@ bool FFakeStereoRenderingHook::is_in_viewport_client_draw() const {
     return m_in_viewport_client_draw && GameThreadWorker::get().is_same_thread();
 }
 
+bool FFakeStereoRenderingHook::ue6_native_fix_supported() const {
+    return glory_ue60_renderer_image() != 0;
+}
+
 bool FFakeStereoRenderingHook::bind_ghosting_fix_owner(GhostingFixPair& pair, const char* log_label) {
     ZoneScopedN("Ghost Fix/Resolve owner");
     GhostingFixOwnerCandidate candidate{};
@@ -24884,8 +25004,12 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
     }
 
     const bool inside_viewport_client_draw = g_hook->is_in_viewport_client_draw();
+    const bool passive_ue6 = sdk::get_engine_version().major == 6 && vr->is_native_stereo_fix_enabled();
+    if (passive_ue6 && (!inside_viewport_client_draw || !vr->is_hmd_active())) {
+        return g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
+    }
     const bool capture_passive_ue58_native_metadata =
-        !inside_viewport_client_draw &&
+        (passive_ue6 || !inside_viewport_client_draw) &&
         vr->is_hmd_active() &&
         vr->is_native_stereo_fix_enabled() &&
         uses_reviewed_modern_stereo_contract();
@@ -24899,6 +25023,10 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
         {
             update_init_offsets();
 
+            if (passive_ue6 && !ue58_native_view_layout()) {
+                SPDLOG_INFO_EVERY_N_SEC(5, "[UE6][Glory][NativeStereoFix] Waiting for exact viewport initializer layout");
+                return g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
+            }
             auto* const resolved_family = init_options->get_view_family();
             auto* const resolved_state = init_options->get_scene_state();
             const auto resolved_player_index = init_options->get_player_index();
@@ -25015,8 +25143,8 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
             }
             native_views[result] = metadata;
 
-            SPDLOG_INFO_ONCE(
-                "[UE5.8][NativeStereoFix] Capturing passive FSceneView metadata outside UGameViewportClient::Draw");
+            SPDLOG_INFO_ONCE("[{}][NativeStereoFix] Observing original constructor pair without modifying either view",
+                passive_ue6 ? "UE6" : "UE5.8");
         }
 
         return result;
@@ -26899,6 +27027,18 @@ void FFakeStereoRenderingHook::localplayer_setup_viewpoint(void* localplayer, vo
 void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module, sdk::FCanvas* canvas, sdk::FSceneViewFamily* view_family_candidate) {
     ZoneScopedN("BeginRenderViewFamilyReal");
     g_hook->m_render_module_begin_render_viewfamily_observed.store(true, std::memory_order_release);
+    if (sdk::get_engine_version().major == 6) {
+        namespace proof = uevr::ue60::glory;
+        const auto image = glory_ue60_renderer_image();
+        uintptr_t table{};
+        if (!image || reinterpret_cast<uintptr_t>(_ReturnAddress()) != image + proof::renderer_return ||
+            !g_hook->is_in_viewport_client_draw() ||
+            g_hook->m_gameviewportclient_draw_hook.target_address() != image + proof::viewport_draw ||
+            !safe_read_value(reinterpret_cast<uintptr_t>(render_module), table) || table != image + proof::renderer_table) {
+            g_hook->m_render_module_begin_render_viewfamily_hook.unsafe_call<void>(render_module, canvas, view_family_candidate);
+            return;
+        }
+    }
     const auto profile_engine_render = should_profile_engine_render_timing();
     const auto begin_render_viewfamily_real_start =
         profile_engine_render ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -26922,7 +27062,10 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
 
     auto& vr = VR::get();
     auto rtm = g_hook->get_render_target_manager();
-    const auto dibr_single_view_requested = vr->is_dibr_single_view_requested();
+    // A renderer hook installed for Glory must not grant single-view
+    // suppression when the user switches away from Native at runtime.
+    const auto dibr_single_view_requested =
+        sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major) && vr->is_dibr_single_view_requested();
     // Never suppress the engine's second view until the DIBR presentation path
     // itself is eligible. A stale Native Stereo Fix or compatibility toggle must
     // leave the renderer on its normal path rather than create a hybrid frame.
@@ -27736,7 +27879,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         // two singleton families. Preserve that native topology rather than
         // manufacturing another family or weakening the established two-view
         // family validator.
-        if (selected_family_count == 0 && is_ue_5_8_or_newer() && uses_tarrayview) {
+        if (selected_family_count == 0 && is_ue_5_8_or_newer() && uses_tarrayview && sdk::get_engine_version().major != 6) {
             struct LinkedSingletonCandidate {
                 sdk::FSceneViewFamily* family{};
                 sdk::FSceneView* view{};
@@ -28243,7 +28386,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                 [](uintptr_t address, auto& out) { return safe_read_value(address, out); }))
         {
             rtrsrc = reinterpret_cast<sdk::FTextureRenderTargetResource*>(identity.resource);
-            rtfrt = reinterpret_cast<sdk::FRenderTarget*>(identity.resource + layout::render_target_offset);
+            rtfrt = reinterpret_cast<sdk::FRenderTarget*>(identity.resource + identity.target_offset());
             scene_capture_rhi = reinterpret_cast<FRHITexture2D*>(identity.rhi_texture);
         }
     } else {
@@ -28571,16 +28714,22 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         };
         const auto memory = sdk::discovery::process_memory();
         const auto layout = sdk::FSceneViewFamily::get_layout_snapshot();
-        if (sdk::get_engine_version().major == 6) {
-            fail_closed("UE6 render-thread family copy/ownership needs matching binary validation"); return;
+        const auto glory = sdk::get_engine_version().major == 6 ? glory_ue60_renderer_image() : 0;
+        if (sdk::get_engine_version().major == 6 && (!glory || view_families.size() != 1 ||
+            expected_vtable != glory + uevr::ue60::glory::context_table ||
+            g_hook->m_render_module_begin_render_viewfamily_hook.target_address() != glory + uevr::ue60::glory::renderer ||
+            !native_capture_snapshot->ue58_owned_resource ||
+            native_capture_snapshot->ue58_owned_resource->shape != uevr::ue58_owned_ui::Shape::ue6_glory ||
+            !uevr::ue60::glory::viewport_family(memory, glory, reinterpret_cast<uintptr_t>(view_family)))) {
+            fail_closed("UE6 renderer, ownership, depth, requests or family freshness not proven"); return;
         }
-        static const bool renderer_proven = sdk::ue59::reviewed_runtime()
+        static const bool renderer_proven = glory ? true : sdk::ue59::reviewed_runtime()
             ? g_hook->m_render_module_begin_render_viewfamily_hook.original_bytes().size() <= 0x2a &&
                 uevr::ue59_native::renderer_layout(memory, g_hook->m_render_module_begin_render_viewfamily_hook.target_address())
             : n::renderer_layout(memory, g_hook->m_render_module_begin_render_viewfamily_hook.target_address()) ||
                 uevr::ue584_development::renderer_layout(memory, g_hook->m_render_module_begin_render_viewfamily_hook.target_address());
         if (!uses_tarrayview || !ue58_native_view_layout() || !layout ||
-            layout->views != 8 || layout->render_target != 0x30 || layout->scene_interface != 0x40 ||
+            layout->views != 8 || layout->render_target != 0x30 || layout->scene_interface != (glory ? 0x60 : 0x40) ||
             !renderer_proven) {
             fail_closed("original view/family layout or linked-renderer ABI is not proven"); return;
         }
@@ -28588,7 +28737,9 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         if (!functions) { fail_closed("native independent-family copy/destructor contract is not proven"); return; }
 
         sdk::sinking_city_2::native::EyeLayout eye_layout{};
-        if (sdk::ue59::reviewed_runtime()) {
+        if (glory) {
+            eye_layout = {0x3a0, 0x3b0, 0xe70, 0xe78};
+        } else if (sdk::ue59::reviewed_runtime()) {
             eye_layout = {sdk::ue59::view_layout.constrained, sdk::ue59::view_layout.unconstrained,
                 sdk::ue59::view_layout.pass, sdk::ue59::view_layout.primary};
         }
@@ -28680,7 +28831,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         right_views->data[0] = native_right_view;
         right_views->count = 1;
         TArrayViewViewFamily families{linked.data(), static_cast<int32_t>(*count)};
-        SPDLOG_INFO_ONCE("[{}][NativeStereoFix] Rendering independent linked eye families in one original call; physical PRIMARY right view retains logical eye/state/exposure", sdk::ue59::is_runtime() ? "UE5.9" : "UE5.8");
+        SPDLOG_INFO_ONCE("[{}][NativeStereoFix] Rendering independent linked eye families in one original call; physical PRIMARY right view retains logical eye/state/exposure", glory ? "UE6" : sdk::ue59::is_runtime() ? "UE5.9" : "UE5.8");
         sdk::FRenderTarget* ue59_planar_right_target{};
         if (sdk::ue59::reviewed_runtime() && view_families.size() == 1 && *count == 2 &&
             linked[0] == view_family && linked[1] == right_family && rtfrt != original_target &&
@@ -29880,7 +30031,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
 
     // NASCAR uses its validated heap-object renderer adapter. Do not repeatedly
     // attempt an image hook that its code-preserving protection rejects.
-    const bool needs_begin_rendering_viewfamilies_hook =
+    const auto glory = sdk::get_engine_version().major == 6 ? glory_ue60_renderer_image() : 0;
+    const bool needs_begin_rendering_viewfamilies_hook = glory ? vr->is_native_stereo_fix_enabled() :
         sdk::ue6::permits_legacy_submit(sdk::get_engine_version().major) && uevr::nascar::needs_generic_renderer_hook(
         uevr::nascar::is_target(), vr->is_native_stereo_fix_enabled(),
         vr->is_dibr_single_view_requested(), vr->is_splitscreen_compatibility_enabled());
@@ -29919,7 +30071,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
             // even while its retired D3D12/custom-present experiments remain
             // disabled. The generic stack fallback can otherwise select an
             // unrelated large renderer frame with a different ABI.
-            const auto candidate = dune_native_fix_renderer_resolver_is_current_game()
+            const auto candidate = glory ? std::optional<uintptr_t>{glory + uevr::ue60::glory::renderer} :
+                dune_native_fix_renderer_resolver_is_current_game()
                 ? resolve_dune_begin_rendering_viewfamilies()
                 : pokemon_emerald_is_current_game()
                     ? resolve_pokemon_emerald_begin_rendering_viewfamilies()
@@ -35120,7 +35273,8 @@ bool try_read_ue55_slate_draw_inputs(void* candidate, void* renderer, UE55SlateD
 }
 
 bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55SlateDrawWindowPassInputs& out,
-    uevr::ue59_slate::InputLayout ue59_layout = uevr::ue59_slate::InputLayout::unobserved)
+    uevr::ue59_slate::InputLayout ue59_layout = uevr::ue59_slate::InputLayout::unobserved,
+    bool* layered_window = nullptr)
 {
     if (uevr::compat::get().slate_input_layout == uevr::compat::SlateInputLayout::UE60) {
         const auto decoded = read_ue6_slate_input(candidate, renderer);
@@ -35136,6 +35290,10 @@ bool try_read_ue55_slate_draw_inputs_full(void* candidate, void* renderer, UE55S
         out.cursor_position = {input.cursor.x, input.cursor.y};
         out.scene_view_rect = {{input.scene_rect.min.x, input.scene_rect.min.y}, {input.scene_rect.max.x, input.scene_rect.max.y}};
         out.viewport_scale_ui = input.ui_scale;
+        if (layered_window) {
+            *layered_window = decoded->layout == uevr::ue60::InputLayout::november &&
+                input.window_viewport != nullptr && !decoded->has_screenshot;
+        }
         SPDLOG_INFO_ONCE("[UE6.0][SlateUI] Validated unique {} SDR input prefix; HDR/screenshot ownership is unchanged",
             decoded->layout == uevr::ue60::InputLayout::november ? "November screenshot-aware" : "October");
         return true;
@@ -39891,15 +40049,19 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
     if (sdk::get_engine_version().major == 6) {
         // Stock UE6 returns outputs via RDX, with GraphBuilder in R8 and Inputs
         // in R9. Neither the graph nor sret storage is an RHI command list.
+        const auto previous_window = std::exchange(g_glory_window, uevr::ue60::glory::Window{});
         const auto previous_inside = g_hook->m_inside_slate_draw_window;
         const auto previous_thread = g_hook->m_slate_draw_window_thread_id;
         utility::ScopeGuard restore{[&] {
+            g_glory_window = previous_window;
             g_hook->m_inside_slate_draw_window = previous_inside;
             g_hook->m_slate_draw_window_thread_id = previous_thread;
         }};
         g_hook->m_inside_slate_draw_window = false;
+        bool layered_window{};
         if (uevr::compat::get().slate_input_layout != uevr::compat::SlateInputLayout::UE60 ||
-            !try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full)) {
+            !try_read_ue55_slate_draw_inputs_full(a4, renderer, ue55_inputs_full,
+                uevr::ue59_slate::InputLayout::unobserved, &layered_window)) {
             SPDLOG_WARNING_EVERY_N_SEC(10, "[UE6.0][SlateUI] Input/HDR profile not validated; preserving the original draw");
             return g_hook->m_slate_thread_hook.call<void*>(renderer, a2, a3, a4, params, unk1, unk2);
         }
@@ -39913,6 +40075,9 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
             g_hook->attempt_hook_ue58_slate_output_texture_register();
             rtm->request_dedicated_ui_target(extent->width, extent->height);
             rtm->ensure_dedicated_ui_target(0);
+            if (layered_window && glory_ue60_image() && g_hook->m_hooked_ue58_slate_output_texture_register) {
+                g_glory_window = {reinterpret_cast<uintptr_t>(a3), reinterpret_cast<uintptr_t>(a4)};
+            }
             g_hook->m_inside_slate_draw_window = true;
             g_hook->m_slate_draw_window_thread_id = GetCurrentThreadId();
         }
@@ -43890,7 +44055,7 @@ void VRRenderTargetManager_Base::service_ue58_ui_initialization(uevr::ue58_ui::S
             if (validated) {
                 SPDLOG_INFO("[UE5.8][SlateUI][Init] Validated owned resource at owner+0x{:x}, "
                     "FRenderTarget+0x{:x}; no global texture offset updates", validated->identity.private_resource_offset,
-                    pbz_ue574_dx12_runtime() ? uevr::pbz_ui::render_target_offset : uevr::ue58_owned_ui::render_target_offset);
+                    pbz_ue574_dx12_runtime() ? uevr::pbz_ui::render_target_offset : validated->identity.target_offset());
             }
             if (pbz_ue574_dx12_runtime()) {
                 SPDLOG_INFO("[PBZ][SlateUI] Published owned full-window UI target {}x{}; scene-family bootstrap was not required",
@@ -46134,7 +46299,7 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
                 ue58_owned = ue58_dx12_validate_owned_resource(tgt.get(), get_render_target(),
                     static_cast<uint32_t>(VR::get()->get_hmd_width()),
                     static_cast<uint32_t>(VR::get()->get_hmd_height()), reason, &recognized_stock_layout);
-                if (recognized_stock_layout || ue58_owned) {
+                if (recognized_stock_layout || ue58_owned || glory_ue60_image()) {
                     recognized_stock_layout = true;
                     if (!ue58_owned) {
                         stability.observe(std::nullopt);
@@ -46269,7 +46434,7 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
                 rsrc = reinterpret_cast<sdk::FTextureRenderTargetResource*>(ue58_owned->identity.resource);
                 frt = reinterpret_cast<sdk::FRenderTarget*>(
                     ue58_owned->identity.resource + (pbz_ue574_dx12_runtime()
-                        ? uevr::pbz_ui::render_target_offset : uevr::ue58_owned_ui::render_target_offset));
+                        ? uevr::pbz_ui::render_target_offset : ue58_owned->identity.target_offset()));
                 rhi_texture = reinterpret_cast<FRHITexture2D*>(ue58_owned->identity.rhi_texture);
                 sdk::FRenderTarget::update_offsets(frt);
             } else if (use_stalker2_capture_layout || use_bodycam_capture_layout || use_storm_escape_capture_layout) {
@@ -46459,7 +46624,7 @@ bool VRRenderTargetManager_Base::create_scene_capture(uint64_t missing_proton_ow
                     "[{}][NativeStereoFix] Validated capture generation {}: owner+0x{:x}, "
                     "FRenderTarget+0x{:x}, RHI={:x}; no global texture offset updates",
                     pbz_ue574_dx12_runtime() ? "PBZ" : "UE5.8", generation, ue58_owned->identity.private_resource_offset,
-                    pbz_ue574_dx12_runtime() ? uevr::pbz_ui::render_target_offset : uevr::ue58_owned_ui::render_target_offset,
+                    pbz_ue574_dx12_runtime() ? uevr::pbz_ui::render_target_offset : ue58_owned->identity.target_offset(),
                     ue58_owned->identity.rhi_texture);
             }
 
