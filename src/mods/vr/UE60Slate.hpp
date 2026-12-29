@@ -9,6 +9,11 @@
 #include <type_traits>
 
 namespace uevr::ue60 {
+constexpr bool retain_window_slate(bool owned, bool separate, uint32_t width, uint32_t height,
+    uint32_t window_width, uint32_t window_height) noexcept {
+    return owned && separate && width && height && width == window_width && height == window_height;
+}
+
 // Stock Win64 prefixes from UE6 main 6e797985 / 0a2ad85b. Never pass this
 // normalized prefix back to Unreal: the full input and its tail remain owned by UE.
 struct alignas(16) ColorSpace {

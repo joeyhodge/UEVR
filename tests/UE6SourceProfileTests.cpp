@@ -170,6 +170,13 @@ void test_profiles() {
         expect(uevr::compat::make_profile({major,8,0,sdk::EngineVersionSource::Embedded}).source_validated, "historical profile preserved");
     }
     const auto known = uevr::compat::make_profile({6,0,0,sdk::EngineVersionSource::Embedded});
+    expect(known.supports_live_openxr_resize &&
+        uevr::ue60::retain_window_slate(true, true, 1920, 1080, 1920, 1080), "eye resize keeps independent window UI");
+    expect(!uevr::ue60::retain_window_slate(false, true, 1920, 1080, 1920, 1080) &&
+        !uevr::ue60::retain_window_slate(true, false, 1920, 1080, 1920, 1080) &&
+        !uevr::ue60::retain_window_slate(true, true, 1920, 1080, 1920, 1200) &&
+        !uevr::ue60::retain_window_slate(true, true, 1920, 1080, 1280, 1080) &&
+        !uevr::ue60::retain_window_slate(true, true, 0, 0, 0, 0), "unowned, aliased and resized UI retired");
     expect(known.command_list_root_offset == 0x28 && known.slate_input_layout == uevr::compat::SlateInputLayout::UE60 &&
         known.scene_view_layout == uevr::compat::SceneViewLayout::UE60, "reviewed capabilities");
     const auto future = uevr::compat::make_profile({6,1,0,sdk::EngineVersionSource::Embedded});
