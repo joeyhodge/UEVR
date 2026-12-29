@@ -60,6 +60,13 @@ struct LiveFrame {
     static constexpr LONG openxr_version=0x31525856; // VXR1
     volatile LONG client_version{}, backend_version{};
     alignas(8) volatile LONG64 heartbeat{};
+    // Append only. VXR1 clients do not request or assert renderer evidence.
+    static constexpr LONG receipt_version=0x32525856; // VXR2
+    volatile LONG verified_draws{}, refused_draws{}, last_refusal{};
+    bool streaming_version() const noexcept {
+        return backend_version==client_version &&
+               (client_version==openxr_version || client_version==receipt_version);
+    }
     static bool host_requested() noexcept {
         wchar_t option[2]{};
         return GetEnvironmentVariableW(L"UEVR_VULKAN_OPENXR",option,2)==1 && option[0]==L'1';
@@ -71,10 +78,12 @@ struct LiveFrame {
     }
     bool negotiate(bool requested,bool gpu) noexcept {
         if (backend_version || stopped()) return false;
-        if (!requested) return !client_version;
-        if (!gpu || InterlockedCompareExchange(&client_version,0,0)!=openxr_version ||
-            !alive(GetTickCount64())) return false;
-        return InterlockedCompareExchange(&backend_version,openxr_version,0)==0;
+        const auto version=InterlockedCompareExchange(&client_version,0,0);
+        if (!requested) return !version;
+        if (!gpu || (version!=openxr_version && version!=receipt_version) ||
+            !alive(GetTickCount64()) ||
+            verified_draws || refused_draws || last_refusal) return false;
+        return InterlockedCompareExchange(&backend_version,version,0)==0;
     }
 
     static bool supports(FrameHeader h) noexcept {

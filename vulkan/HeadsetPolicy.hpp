@@ -24,6 +24,28 @@ struct HeadsetPolicy {
     unsigned reused{};
     uint64_t released{};
     static constexpr uint64_t hold_ms=90;
+    // Epic can have several already-queued frames before its first tracked
+    // draw. Only the first request gets a bounded fill window. Subsequent
+    // refreshes (including after a timeout or recenter) never wait here.
+    static constexpr uint64_t startup_ms=120;
+    static_assert(startup_ms<pair_wait_ms(false));
+    template<class Poll,class Elapsed,class Locate,class Closed>
+    static bool first_pair(int64_t base,int64_t period,Poll poll,Elapsed elapsed,Locate locate,Closed closed) {
+        int64_t issued=base;
+        while (!poll()) {
+            if (closed()) return false;
+            const auto ms=elapsed();
+            if (ms>=startup_ms) return false;
+            // Feed the *next* game draw, not a new timestamp for the old
+            // one. Skip missed boundaries rather than bursting predictions.
+            const auto target=refresh_prediction(base,period,ms);
+            if (target>issued) {
+                if (!locate(target)) return false;
+                issued=target;
+            }
+        }
+        return true;
+    }
     void invalidate(uint64_t last_request) noexcept {
         minimum=last_request+1;
         visible={};

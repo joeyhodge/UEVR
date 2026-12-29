@@ -244,7 +244,7 @@ struct VulkanHook {
         rendered = {};
         if (tracking && authorized) {
             labels += frame != 0;
-            if (frame > last_frame && NativeTracking::get().resolve(frame, rendered)) {
+            if (frame > last_frame && NativeTracking::get().resolve(frame, rendered, &header)) {
                 last_frame = frame;
                 ++matched;
             } else if (published) {

@@ -11,12 +11,13 @@ param(
     [ValidateRange(30,1800)][int]$Frames=300,
     [switch]$OpenMenu,
     [switch]$ExerciseTracking,
+    [switch]$VerifyDraw,
     [switch]$Validation
 )
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess -or
     $Headset.IsPresent -eq [bool]$Simulator -or
-    ($Headset -and ($ExerciseTracking -or $PSBoundParameters.ContainsKey('Frames') -or $Validation))) {
+    ($Headset -and ($ExerciseTracking -or $PSBoundParameters.ContainsKey('Frames') -or $Validation -or $VerifyDraw))) {
     throw 'Select exactly one: -Headset, or -Simulator <portable manifest> for a bounded check.'
 }
 if ($env:XR_RUNTIME_JSON -or $env:VK_INSTANCE_LAYERS -or (Get-ChildItem Env:UEVR_VULKAN_*) -or
@@ -71,6 +72,7 @@ if ($Headset) {
     }
     $m['XR_RUNTIME_JSON']=$manifest.FullName
     $m['SIMXR_DATA_DIR']=$dir
+    if ($VerifyDraw) { $m['UEVR_VULKAN_VERIFY_DRAW']='1' }
     if ($Validation) {
         if (!(Test-Path -LiteralPath "$env:VULKAN_SDK\Bin\VkLayer_khronos_validation.json")) {throw 'Validation layer missing.'}
         $m['VK_LAYER_PATH']="$env:VULKAN_SDK\Bin"
@@ -129,6 +131,7 @@ try {
         throw "Incomplete headset session; inspect $dir"
     }
     if ($Simulator -and ($out -notmatch "(?m)^OpenXR finished fresh=$Frames " -or
+        ($VerifyDraw -and $out -notmatch '(?m)^OpenXR viewport verified=[1-9]\d* refused=0 last_reason=0\r?$') -or
         ($ExerciseTracking -and $out -notmatch 'moved=[1-9]\d* returned=[1-9]\d*') -or
         ($OpenMenu -and $out -notmatch 'overlay=[1-9]\d* verification_bytes='))) {
         throw "Simulation checks failed: $dir"

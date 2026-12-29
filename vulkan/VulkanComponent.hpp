@@ -199,7 +199,7 @@ struct VulkanComponent {
     bool acquire(unsigned char* upload, uint64_t timeout,bool streaming=false) noexcept {
         auto& f = *channel.frame;
         if (streaming && (!gpu_mode || !tracking || upload ||
-            f.backend_version!=LiveFrame::openxr_version)) return false;
+            !f.streaming_version())) return false;
         const bool receiving=streaming || upload;
         discard_only=false;
         const auto start = GetTickCount64();

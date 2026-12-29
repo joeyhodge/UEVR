@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -808,6 +809,7 @@ int main(int argc, char** argv) {
     if (shared) {
         if (const auto* source=std::getenv("UEVR_VULKAN_TEST_SOURCE")) {
             if (!std::strcmp(source,"separate")) input_shape=GpuControl::Shape::separate;
+            else if (!std::strcmp(source,"viewport")) input_shape=GpuControl::Shape::viewport_capture;
             else if (!std::strcmp(source,"sequential")) input_shape=GpuControl::Shape::sequential;
             else REQUIRE(!std::strcmp(source,"packed"));
             source_name=source;
@@ -815,7 +817,16 @@ int main(int argc, char** argv) {
     }
     GpuReceiver input;
     if (shared) {
-        replay.header=GpuControl::layout.scene;
+        if (const auto* extent=std::getenv("UEVR_VULKAN_TEST_EXTENT")) {
+            const auto* end=extent+std::strlen(extent);
+            auto& frame=control.layout.scene;
+            const auto w=std::from_chars(extent,end,frame.width);
+            REQUIRE(w.ec==std::errc{} && w.ptr!=end && *w.ptr=='x');
+            const auto h=std::from_chars(w.ptr+1,end,frame.height);
+            REQUIRE(h.ec==std::errc{} && h.ptr==end && uevr::vkprobe::LiveFrame::factory_extent(frame));
+        }
+        replay.header=control.layout.scene;
+        std::printf("Synthetic packed extent=%ux%u\n",replay.header.width,replay.header.height);
         REQUIRE(control.init(gpu,device,device_info,family,input_shape));
     }
     if (live) {

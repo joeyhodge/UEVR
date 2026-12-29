@@ -151,6 +151,8 @@ struct Host {
     unsigned fresh_over_100ms{};
     XrTime prior_display{};
     bool simulation{};
+    bool verify_draw{};
+    uint64_t initial_wait_ms{}, initial_requests{};
     DWORD pid{};
     unsigned limit{};
 
@@ -171,7 +173,8 @@ struct Host {
             f.factory_gpu=1;
             InterlockedExchange(&f.camera_test,2);
         }
-        InterlockedExchange(&f.client_version,LiveFrame::openxr_version);
+        const LONG version=verify_draw ? LiveFrame::receipt_version : LiveFrame::openxr_version;
+        InterlockedExchange(&f.client_version,version);
         std::puts("UEVR OpenXR mailbox ready");
         client.tracking=true;
         client.rgba_preview=true;
@@ -179,7 +182,7 @@ struct Host {
         while (!f.stopped() && GetTickCount64()-start<(factory ? 15000 : 120000)) {
             if (factory) NEED(WaitForSingleObject(process,0)==WAIT_TIMEOUT);
             f.pulse();
-            if (InterlockedCompareExchange(&f.backend_version,0,0)==LiveFrame::openxr_version &&
+            if (InterlockedCompareExchange(&f.backend_version,0,0)==version &&
                 InterlockedCompareExchange(&f.tracking,0,0)==1) {
                 if (factory) {
                     NEED(f.owner==LONG(factory) && client.bind_factory(id,true));
@@ -190,7 +193,7 @@ struct Host {
             }
             Sleep(5);
         }
-        NEED(f.backend_version==LiveFrame::openxr_version && client.gpu_mode && client.owner &&
+        NEED(f.backend_version==version && f.client_version==version && client.gpu_mode && client.owner &&
              f.owner==client.owner && f.tracking==1 && !f.stopped() && client.offer.size &&
              (factory || (!f.camera_test && client.last==1 && !f.transfer_serial)) &&
              LiveFrame::factory_extent(client.header));
@@ -317,11 +320,29 @@ struct Host {
         panel.record(cmd,surfaces[2].index,client.poses.last);
     }
 
-    bool consume(bool can_display) {
-        // Only startup can wait for the first game/translation pipeline
-        // fill. Once running, do not block the headset behind a slow game.
-        const auto budget=can_display && !frames ? 65u : 0u;
-        if (!client.acquire(nullptr,budget,true)) return false;
+    bool receive(bool& render,const XrFrameState& state) {
+        if (!render || frames) return client.acquire(nullptr,0,true);
+        if (!client.factory_preview) return client.acquire(nullptr,65,true);
+        if (client.poses.sequence!=1) return client.acquire(nullptr,0,true);
+        using namespace std::chrono;
+        const auto start=steady_clock::now();
+        const auto elapsed=[&] {
+            return uint64_t(duration_cast<milliseconds>(steady_clock::now()-start).count());
+        };
+        const bool acquired=HeadsetPolicy::first_pair(state.predictedDisplayTime,state.predictedDisplayPeriod,
+            [&] { return client.acquire(nullptr,1,true); },elapsed,
+            [&](XrTime target) {
+                render=predict(target);
+                if (!render) policy.invalidate(client.poses.sequence);
+                return render;
+            },[&] { return channel().stopped(); });
+        initial_wait_ms=elapsed();
+        initial_requests=client.poses.sequence;
+        return acquired;
+    }
+
+    bool consume(bool& can_display,const XrFrameState& state) {
+        if (!receive(can_display,state)) return false;
         const auto& pair=client.poses.last;
         bool show=can_display && !client.discard_only && policy.eligible(pair,GetTickCount64());
         if (show) for (auto& s:surfaces) s.acquire();
@@ -403,9 +424,9 @@ struct Host {
         const XrCompositionLayerBaseHeader* layers[]={
             reinterpret_cast<const XrCompositionLayerBaseHeader*>(&scene),
             reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ui)};
-        const bool render=!exiting && state.shouldRender && !channel().stopped() && predict(time);
+        bool render=!exiting && state.shouldRender && !channel().stopped() && predict(time);
         if (!render) policy.invalidate(client.poses.sequence);
-        const bool fresh=!exiting && !channel().stopped() && consume(render);
+        const bool fresh=!exiting && !channel().stopped() && consume(render,state);
         if (render && !channel().stopped() && (fresh || policy.hold(GetTickCount64()))) {
             for (unsigned i=0;i<2;++i) {
                 const auto& e=policy.visible.sample.eyes[i];
@@ -486,7 +507,8 @@ struct Host {
             panel.input(pid);
             const auto now=GetTickCount64();
             if (!ending && ((!running && now-start>=30000) || now-last_render>=30000)) timeout=true;
-            const bool stop=panel.exit || f.stopped() || f.tracking!=1 || WaitForSingleObject(process,0)!=WAIT_TIMEOUT ||
+            const bool refused=verify_draw && InterlockedCompareExchange(&f.refused_draws,0,0)!=0;
+            const bool stop=panel.exit || refused || f.stopped() || f.tracking!=1 || WaitForSingleObject(process,0)!=WAIT_TIMEOUT ||
                 timeout || (limit && frames>=limit) || (simulation && now-start>90000);
             if (stop && !ending) {
                 f.close();
@@ -515,6 +537,13 @@ struct Host {
         while ((status=InterlockedCompareExchange(&channel().tracking,0,0))==1 &&
                GetTickCount64()-wait_start<2500 && WaitForSingleObject(process,10)==WAIT_TIMEOUT) {}
         const bool exited=WaitForSingleObject(process,0)==WAIT_OBJECT_0;
+        if (initial_requests)
+            std::printf("OpenXR first offer wait_ms=%llu issued=%llu\n",initial_wait_ms,initial_requests);
+        if (verify_draw) {
+            const auto& f=channel();
+            std::printf("OpenXR viewport verified=%ld refused=%ld last_reason=%ld\n",
+                        f.verified_draws,f.refused_draws,f.last_refusal);
+        }
         if (frames) {
             report_optics(client.poses.last.sample,client.header.width/2,client.header.height);
             std::printf("OpenXR fresh pose to release: mean_ms=%.2f max_ms=%llu over_100ms=%u samples=%u\n",
@@ -525,6 +554,7 @@ struct Host {
                     "moved=%u returned=%u overlay=%u verification_bytes=%llu lost=%u\n",frames,submitted,
                     policy.reused,missed,retired,client.rejected,moved,returned,panel.draws,receiver.validation_bytes,unsigned(lost));
         NEED(!timeout && !lost && (status==2 || (exited && !simulation)) && (!simulation || frames==limit));
+        NEED(!verify_draw || (channel().verified_draws>=LONG(frames) && !channel().refused_draws));
     }
 
     ~Host() noexcept {
@@ -569,6 +599,10 @@ int main(int argc,char** argv) {
         const char* manifest=std::getenv("XR_RUNTIME_JSON");
         NEED(argc==6 && LiveFrame::host_requested() && LiveGpu::requested());
         host.simulation=!std::strcmp(argv[1],"--simulator");
+        if (const auto* option=std::getenv("UEVR_VULKAN_VERIFY_DRAW")) {
+            NEED(host.simulation && !std::strcmp(option,"1"));
+            host.verify_draw=true;
+        }
         if (host.simulation) {
             const auto* name=manifest ? std::strrchr(manifest,'\\') : nullptr;
             NEED(name && !_stricmp(name+1,"openxr_simulator.json"));

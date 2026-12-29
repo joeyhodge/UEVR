@@ -3,6 +3,7 @@
 #include "StereoLayout.hpp"
 #ifdef UEVR_ENABLE_VULKAN
 #include "StereoStartup.hpp"
+#include "ViewportReceipt.hpp"
 #endif
 #include <atomic>
 #include <intrin.h>
@@ -19,9 +20,13 @@ struct NativeTracking {
     SRWLOCK access = SRWLOCK_INIT;
     LiveFrame* channel{};
     std::atomic_bool installed{};
+#ifdef UEVR_ENABLE_VULKAN
+    ViewportAdapter renderer{};
+#endif
     struct Entry {
         std::atomic_flag busy{};
         TrackedPair pair{};
+        uint32_t width{}, height{};
     } catalog[16];
     // Only the verified game thread touches the in-progress transaction.
     TrackedPair current{};
@@ -99,13 +104,10 @@ struct NativeTracking {
                 if (t.mask == 15) {
                     if (t.channel->camera_test == 1 || t.channel->camera_test == 2)
                         t.channel->camera_pair(t.current,true);
-                    auto& slot = t.catalog[t.current.frame % 16];
-                    if (!slot.busy.test_and_set()) {
-                        slot.pair = t.current;
-                        slot.busy.clear();
-                        t.last_pair_tick.store(t.current.sample.tick, std::memory_order_release);
-                        ++t.completed;
-                    }
+#ifdef UEVR_ENABLE_VULKAN
+                    if (!t.renderer.original)
+#endif
+                        t.publish(0,0);
                 }
             }
         }
@@ -113,10 +115,60 @@ struct NativeTracking {
         return result;
     }
 
-    bool resolve(uint64_t frame, TrackedPair& out) noexcept {
+    void publish(uint32_t width,uint32_t height) noexcept {
+        auto& slot=catalog[current.frame % 16];
+        if (slot.busy.test_and_set()) return;
+        slot.pair=current;
+        slot.width=width;
+        slot.height=height;
+        slot.busy.clear();
+        last_pair_tick.store(current.sample.tick,std::memory_order_release);
+        ++completed;
+    }
+
+#ifdef UEVR_ENABLE_VULKAN
+    static __declspec(noinline) void render(void* self,void* canvas,void* family) {
+        auto& t=get();
+        const auto& adapter=t.renderer;
+        if (!t.installed.load() || uintptr_t(_ReturnAddress())!=adapter.caller ||
+            GetCurrentThreadId()!=*t.layout.thread || !self || !canvas ||
+            ViewportReceipt::field<uintptr_t>(uintptr_t(self))!=adapter.table ||
+            t.current.frame!=*t.layout.counter || !ViewportReceipt::enter(t.mask)) {
+            adapter.original(self,canvas,family);
+            return;
+        }
+        // Only the game thread touches current/mask. Do not hold access
+        // across the renderer, or touch the channel after it has retired.
+        const auto frame=t.current.frame;
+        ViewportReceipt before{},after{};
+        auto result=before.read(adapter.layout,uintptr_t(family),t.current);
+        adapter.original(self,canvas,family);
+        if (!t.installed.load() || !TryAcquireSRWLockShared(&t.access)) return;
+        if (t.channel && !t.channel->stopped()) {
+            if (!ViewportReceipt::leave(t.mask,frame,t.current.frame,*t.layout.counter))
+                result=ViewportReceipt::changed;
+            if (result==ViewportReceipt::ok) {
+                result=after.read(adapter.layout,uintptr_t(family),t.current);
+                if (result==ViewportReceipt::ok && before!=after) result=ViewportReceipt::changed;
+            }
+            if (result==ViewportReceipt::ok) {
+                const auto& rect=before.eyes[1].rect;
+                t.publish(rect.right,rect.bottom);
+                InterlockedIncrement(&t.channel->verified_draws);
+            } else {
+                InterlockedExchange(&t.channel->last_refusal,LONG(result));
+                InterlockedIncrement(&t.channel->refused_draws);
+            }
+        }
+        ReleaseSRWLockShared(&t.access);
+    }
+#endif
+
+    bool resolve(uint64_t frame, TrackedPair& out,const FrameHeader* extent=nullptr) noexcept {
         auto& slot = catalog[frame % 16];
         if (!frame || slot.busy.test_and_set()) return false;
         const bool match = slot.pair.frame == frame && slot.pair.sample.sequence &&
+                           (!extent || !slot.width || (extent->width==slot.width && extent->height==slot.height)) &&
                            GetTickCount64() - slot.pair.sample.tick <= 250;
         if (match) out = slot.pair;
         slot.busy.clear();
@@ -155,7 +207,7 @@ struct NativeTracking {
         return false;
     }
 
-    bool start(LiveFrame& f, uintptr_t module, StereoLayout verified) noexcept {
+    bool start(LiveFrame& f, uintptr_t module, StereoLayout verified,uintptr_t renderer_module=0) noexcept {
         if (base || !module || !verified.ready() || f.stopped()) return false;
         base = module;
         layout = verified;
@@ -164,8 +216,20 @@ struct NativeTracking {
         // Late calls through already-loaded virtuals must retain valid code
         // even after the Vulkan loader releases its last instance.
         HMODULE keep{};
+#ifdef UEVR_ENABLE_VULKAN
+        if (f.backend_version==LiveFrame::receipt_version &&
+            (!f.streaming_version() || !renderer.identify(module,renderer_module,layout))) return false;
+#else
+        if (f.backend_version==LiveFrame::receipt_version) return false;
+#endif
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<LPCWSTR>(&offset), &keep) || !set_slots(true)) return false;
+#ifdef UEVR_ENABLE_VULKAN
+        if (renderer.original && !renderer.toggle(&render,true)) {
+            set_slots(false);
+            return false;
+        }
+#endif
         channel = &f;
         installed.store(true);
         InterlockedExchange(&f.tracking, 1);
@@ -177,7 +241,11 @@ struct NativeTracking {
         AcquireSRWLockExclusive(&access);
         channel = nullptr;
         ReleaseSRWLockExclusive(&access);
-        return set_slots(false);
+        const bool restored=set_slots(false);
+#ifdef UEVR_ENABLE_VULKAN
+        if (renderer.original) return renderer.toggle(&render,false) && restored;
+#endif
+        return restored;
     }
 };
 } // namespace uevr::vkprobe

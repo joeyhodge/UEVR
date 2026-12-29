@@ -12,13 +12,14 @@ param(
     [switch]$SplitEmulatedEyes,
     [switch]$ImGuiOverlay,
     [switch]$GpuTransfer,
-    [ValidateSet('packed','separate','sequential')][string]$EyeSource = 'packed',
+    [ValidateSet('packed','separate','viewport','sequential')][string]$EyeSource = 'packed',
+    [switch]$MatchGameExtent,
     [switch]$Validate
 )
 
 $ErrorActionPreference = 'Stop'
-if (!$GpuTransfer -and $PSBoundParameters.ContainsKey('EyeSource')) {
-    throw 'EyeSource exercises synthetic transfers only; specify -GpuTransfer.'
+if (!$GpuTransfer -and ($PSBoundParameters.ContainsKey('EyeSource') -or $MatchGameExtent)) {
+    throw 'EyeSource and MatchGameExtent exercise synthetic transfers only; specify -GpuTransfer.'
 }
 if ($GpuTransfer -and (!$MatchGameApi -or !$Validate -or $ReplayFrame -or $SrgbControl)) {
     throw 'The two-device control requires -MatchGameApi -Validate and the original format, without replay.'
@@ -65,6 +66,18 @@ if ($uuid -eq ('0' * 32) -or $chains.Count -ne 1 -or $chains[0] -cnotmatch ' for
 }
 $format = if ($SrgbControl) { '43' } else { $Matches[1] }
 if ($GpuTransfer) {
+    $controlExtent='1280x720'
+    if ($MatchGameExtent) {
+        if ($chains[0] -cnotmatch ' extent=([1-9][0-9]{2,3})x([1-9][0-9]{2,3}) format=64 colorspace=0 layers=1 ') {
+            throw 'Expected one finite, single-layer SDR viewport.'
+        }
+        $w=[int]$Matches[1]
+        $h=[int]$Matches[2]
+        if ($w -lt 640 -or $w -gt 2048 -or ($w % 2) -or $h -lt 360 -or $h -gt 1152) {
+            throw 'Unsupported packed game extent. Expected an even width and 640x360 through 2048x1152.'
+        }
+        $controlExtent="$($w)x$h"
+    }
     if ($format -ne '64' -or @($lines -ceq "event=enabled device=$id external_memory_win32=1 external_semaphore_win32=1 timeline=enabled").Count -ne 1) {
         throw 'Expected format 64 and one device enabling opaque Win32 memory, semaphore and timeline features.'
     }
@@ -146,7 +159,10 @@ if ($ReplayFrame) {
 }
 $start.Environment['XR_RUNTIME_JSON'] = $manifest.FullName
 $start.Environment['SIMXR_DATA_DIR'] = $dir
-if ($GpuTransfer) { $start.Environment['UEVR_VULKAN_TEST_SOURCE'] = $EyeSource.ToLowerInvariant() }
+if ($GpuTransfer) {
+    $start.Environment['UEVR_VULKAN_TEST_SOURCE'] = $EyeSource.ToLowerInvariant()
+    $start.Environment['UEVR_VULKAN_TEST_EXTENT'] = $controlExtent
+}
 if ($Validate) {
     if ($GpuTransfer) { $start.Environment['VK_LAYER_VALIDATE_SYNC'] = '1' }
     $start.Environment['VK_INSTANCE_LAYERS'] = 'VK_LAYER_KHRONOS_validation'
@@ -193,6 +209,7 @@ try {
     $submitted = [int]$Matches[1]
     $confirmed = [int]$status.projectionSubmissions
     if ($GpuTransfer -and ($stdout.Result -notmatch '(?m)^GPU handoff verified=90 planes=3 readback_bytes=2160\r?$' -or
+        $stdout.Result -notmatch "(?m)^Synthetic packed extent=$controlExtent\r?$" -or
         $stdout.Result -notmatch "(?m)^Synthetic eye source=$EyeSource verified=90\r?$")) {
         throw 'Incomplete GPU handoff or projection/quad verification.'
     }

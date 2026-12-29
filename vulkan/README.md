@@ -62,6 +62,18 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   optical centers when comparing asymmetric views. The final pose-age
   summary measures sample to host release for fresh pairs only, not
   display latency. The Epic observer reports transfer timings on retirement.
+* Optional `-VerifyDraw` is **simulator only**. It negotiates VXR2 with
+  the backend; a VXR1 peer cannot silently downgrade this check. On the
+  exact Development and Epic builds only, the game-thread viewport call
+  must see the tracked stereo pair before **and** after the original
+  renderer runs. The check covers family and view ownership, pass and
+  index, distinct view states, origins, rectangles, scene and targets.
+  Only the pose and packed extent survive that call. A rejected draw
+  fails the test; the hook does not rewrite a family, draw another view
+  or establish GPU completion. Other calls go to the original renderer.
+  Check `OpenXR viewport verified=... refused=0 last_reason=0` as well
+  as frame, layer and validation results. A clean draw count alone does
+  not prove that the compositor received every frame.
 * To explicitly try the system OpenXR runtime, replace the entire
   `@sim` splat with `-Headset`. No `XR_RUNTIME_JSON`, test motion, frame
   limit or validation layer is accepted there. No runtime registration,
@@ -80,6 +92,11 @@ $game = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   Recenter or tracking loss invalidates prior requests. A stale GPU
   transfer is returned, not displayed. The camera worker retires on
   disconnect or heartbeat expiry. Use one session per game process.
+  On Epic the first request alone can spend up to a 120 ms polling
+  budget filling the pipeline. At elapsed display intervals the host
+  locates fresh views for subsequent draws, without changing the poses
+  on already-rendered images. The log reports this startup wait and
+  request count separately. It does not retry the wait on a gap.
 * The pre-Slate A2B10G10R10 SDR image supplies both eye rectangles.
   The GPU writes a fresh premultiplied UI layer, optionally fitting
   neutral translucent pixels against the original image. This is not
@@ -619,16 +636,21 @@ $gameArgs = @('..\..\..\RobotsWarsTemplate\RobotsWarsTemplate.uproject',
   ```
 
   `-EyeSource packed` (default) tests a side-by-side image. `separate`
-  uses independent eye targets in a single draw transaction. `sequential`
+  uses independent eye targets in a single draw transaction. `viewport`
+  uses only the left half of a packed target and a separate right-eye
+  capture. The unused half contains deliberately wrong data. `sequential`
   preserves the first eye before replacing the contents of the same
   image in a second command buffer. These test transport, not the engine's
   Native Fix or Synchronized Sequential renderer. No UEVR mode is changed.
-  The producer transfers a changing synthetic packed 1280x720 scene and
+  The default packed extent is 1280x720. `-MatchGameExtent` uses the
+  selected probe generation's SDR dimensions (640x360 to 2048x1152,
+  even width; odd height allowed). Both switches require `-GpuTransfer`.
+  The producer transfers a changing synthetic packed scene and
   premultiplied RGBA8 layer into an unmapped dedicated device-local buffer.
   Each side owns its own Vulkan objects. The shared payload moves via
   OPAQUE_WIN32 memory, EXTERNAL ownership transfers and separate binary
-  ready/return semaphores. The XR device splits it into 640x720 projections
-  and one 1280x720 view-space quad. Two pixels per acquired image verify
+  ready/return semaphores. The XR device splits it into two half-width
+  projections and one full-width view-space quad. Two pixels per acquired image verify
   the current serial, eye and UI coverage. With -ImGuiOverlay the freshly
   copied quad is loaded, not cleared, and four more pixels verify blending
   and cursor erasure against the changing background. This control waits

@@ -120,7 +120,7 @@ bool start_backend_tracking(LiveFrame& frame) noexcept {
     const auto exe = uintptr_t(GetModuleHandleW(nullptr));
     const auto layout=StereoLayout::development(exe);
     auto& t=NativeTracking::get();
-    if (!t.start(frame,exe,layout)) return false;
+    if (!t.start(frame,exe,layout,exe)) return false;
     if (!StereoStartup::requested() || StereoStartup::get().arm(layout,exe,false)) return true;
     t.retire();
     return false;
@@ -150,11 +150,12 @@ static void camera_exercise(HMODULE module,FactoryCamera* observer) noexcept {
     const bool correlate=observer && observer->correlate;
     Module slate{correlate ? L"FactoryGameEGS-SlateRHIRenderer-Win64-Shipping.dll" : nullptr};
     Module commands{correlate ? L"FactoryGameEGS-RHI-Win64-Shipping.dll" : nullptr};
+    Module renderer{f.backend_version==LiveFrame::receipt_version ? L"FactoryGameEGS-Renderer-Win64-Shipping.dll" : nullptr};
     auto& adapter = NativeTracking::get();
     if (!layout.ready() || (observer && (observer->stopping.load() || core.handle!=observer->core)) ||
         (correlate && !FactoryMarkers::verified(slate.address(),commands.address(),engine.address(),core.address())) ||
         (capture && !capture->prepare(f,ipc.lease)) ||
-        !adapter.start(f,engine.address(),layout)) {
+        !adapter.start(f,engine.address(),layout,renderer.address())) {
         if (correlate) FactoryCamera::report({},false,false);
         InterlockedExchange(&f.tracking,-1);
         f.close();

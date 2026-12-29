@@ -6,13 +6,15 @@ namespace uevr::vkprobe {
 // The producer must supply the identities from the actual renderer
 // transaction, not derive the eye from WSI, present parity or dimensions.
 struct EyeTransfer {
-    enum class Source { separate, sequential };
+    // A viewport/capture pair has a double-wide main target but only its
+    // left half is valid. The right eye must come from the separate image.
+    enum class Source { separate, sequential, viewport_capture };
     struct Stamp {
         Source source{};
         uint64_t generation{}, transaction{}, world_tick{}, pose{};
         constexpr bool operator==(const Stamp&) const noexcept = default;
         constexpr bool valid() const noexcept {
-            return (source==Source::separate || source==Source::sequential) &&
+            return (source==Source::separate || source==Source::sequential || source==Source::viewport_capture) &&
                    generation && transaction && world_tick && pose;
         }
     };
@@ -43,7 +45,7 @@ struct EyeTransfer {
         state=State::none;
         if (!idle || !target.valid() || !stamp.valid() || stamp.transaction<=last ||
             !a.image || !b.image || !a.lifetime || !b.lifetime || !a.draw || !b.draw) return false;
-        if (stamp.source==Source::separate) {
+        if (stamp.source!=Source::sequential) {
             if (a.image==b.image || a.draw!=b.draw) return false;
         } else if (a.draw>=b.draw || (a.image==b.image && a.lifetime!=b.lifetime)) return false;
         plan=target;
@@ -61,9 +63,10 @@ struct EyeTransfer {
                 PFN_vkCmdCopyImageToBuffer copy) noexcept {
         const auto index=state==State::left ? 0u : state==State::right ? 1u : 2u;
         state=State::none;
+        const bool viewport=index==0 && expected.source==Source::viewport_capture;
         if (index>1 || !command || !destination || (index && destination!=output) || !copy || sample.eye!=index ||
             sample.stamp!=expected || sample.origin!=origins[index] ||
-            sample.format!=plan.scene.format || sample.width!=plan.scene.width/2 ||
+            sample.format!=plan.scene.format || sample.width!=(viewport ? plan.scene.width : plan.scene.width/2) ||
             sample.height!=plan.scene.height || sample.layout!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
             !(sample.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return false;
         output=destination;

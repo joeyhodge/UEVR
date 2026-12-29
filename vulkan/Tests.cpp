@@ -12,6 +12,7 @@
 #include "Startup.hpp"
 #include "StereoStartup.hpp"
 #include "HeadsetPolicy.hpp"
+#include "ViewportReceipt.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -128,6 +129,39 @@ static int present_marker_tests() {
     CHECK(policy.eligible(pair1,301));
     pose.eyes[1].qw=0;
     CHECK(!policy.eligible(pair1,301));
+
+    // A slow, pipelined game may still be waiting on the first export
+    // when it asks for its second and third camera positions.
+    {
+        uint64_t elapsed{};
+        int64_t times[3]{};
+        unsigned requests{};
+        const auto read_clock=[&]{return elapsed;};
+        const auto open=[]{return false;};
+        const auto issue=[&](int64_t time) {
+            if (requests==3) return false;
+            times[requests++]=time;
+            return true;
+        };
+        const auto poll=[&] {
+            if (elapsed==81) return true;
+            elapsed=elapsed<21 ? elapsed+7 : 81;
+            return false;
+        };
+        CHECK(HeadsetPolicy::first_pair(1000,10000000,poll,read_clock,issue,open));
+        CHECK(requests==3 && times[0]==10001000 && times[1]==20001000 && times[2]==80001000);
+        requests=0;
+        elapsed=0;
+        const auto no_pair=[&] { elapsed+=20; return false; };
+        CHECK(!HeadsetPolicy::first_pair(1000,50000000,no_pair,read_clock,issue,open));
+        CHECK(elapsed==HeadsetPolicy::startup_ms && requests==2);
+        elapsed=requests=0;
+        CHECK(!HeadsetPolicy::first_pair(1000,11000000,no_pair,read_clock,issue,[]{return true;}));
+        CHECK(!requests && elapsed==20);
+        CHECK(!HeadsetPolicy::first_pair(1000,11000000,no_pair,read_clock,[](int64_t){return false;},open));
+        CHECK(elapsed==40);
+        CHECK(HeadsetPolicy::first_pair(1000,11000000,[]{return true;},read_clock,issue,open) && !requests);
+    }
 
     // Never overwrite a changed slot, including a lost race on slot two.
     int a{},b{},x{},y{},other{};
@@ -1043,6 +1077,111 @@ static int slate_tests() {
     return 0;
 }
 
+static int viewport_receipt_tests() {
+    auto host=std::make_unique<LiveFrame>();
+    host->pulse();
+    host->client_version=17;
+    CHECK(!host->negotiate(true,true));
+    host->client_version=LiveFrame::receipt_version;
+    CHECK(!host->negotiate(false,true) && !host->negotiate(true,false));
+    CHECK(host->negotiate(true,true) && host->streaming_version());
+    host->client_version=LiveFrame::openxr_version;
+    CHECK(!host->streaming_version());
+
+    using R=ViewportReceipt;
+    for (unsigned bits=0;bits<15;++bits) {
+        auto mask=bits;
+        CHECK(!R::enter(mask) && mask==bits);
+    }
+    unsigned draw=15;
+    CHECK(R::enter(draw) && R::leave(draw,41,41,41));
+    CHECK(!R::enter(draw) && !R::leave(draw,41,41,41));
+    draw=15;
+    CHECK(R::enter(draw) && !R::enter(draw) && !R::leave(draw,41,41,41));
+    draw=15;
+    CHECK(R::enter(draw) && !R::leave(draw,41,41,42) && !R::enter(draw));
+    draw=15;
+    CHECK(R::enter(draw) && !R::leave(draw,41,42,42) && draw==R::in_renderer);
+    for (bool epic:{false,true}) {
+        const R::Layout layout{0x1234,epic ? 0x380u : 0x390u,epic ? 0xdd0u : 0xe70u};
+        unsigned char family[72]{}, views[2][0xe80]{};
+        const auto context=uintptr_t(family);
+        uintptr_t entries[]{uintptr_t(views[0]),uintptr_t(views[1])};
+        auto set=[](unsigned char* p,auto value) {std::memcpy(p,&value,sizeof(value));};
+        set(family,layout.family_table);
+        set(family+8,uintptr_t(entries));
+        set(family+0x10,2);
+        set(family+0x14,2);
+        set(family+0x30,uintptr_t{1});
+        set(family+0x40,uintptr_t{2});
+        const int half=epic ? 960 : 640, height=epic ? 1017 : 720;
+        TrackedPair pair{};
+        pair.frame=111;
+        pair.sample.tick=GetTickCount64();
+        pair.sample.sequence=23;
+        for (int i=0;i<2;++i) {
+            auto v=views[i];
+            set(v+8,context);
+            set(v+16,uintptr_t(10+i));
+            pair.game_origin[i][1]=i ? 3.1 : -3.1;
+            set(v+0x50,Location{0,pair.game_origin[i][1],0});
+            const R::Rect rect{half*i,0,half*(i+1),height};
+            set(v+layout.rect,rect);
+            set(v+layout.rect+16,rect);
+            set(v+layout.pass,i+1);
+            set(v+layout.pass+4,i);
+        }
+        R before{},after{};
+        auto read=[&]() { return after.read(layout,context,pair); };
+        CHECK(before.read(layout,context,pair)==R::ok && read()==R::ok && before==after);
+        CHECK(!before.eyes[0].rect.left && before.eyes[1].rect.right==2*half);
+        set(family+0x38,uintptr_t{2});
+        CHECK(read()==R::ok && before!=after);
+        set(family+0x40,uintptr_t{0});
+        CHECK(read()==R::owner);
+        set(family+0x40,uintptr_t{2});
+        set(family+0x38,uintptr_t{0});
+        set(family+0x30,uintptr_t{3});
+        CHECK(read()==R::ok && before!=after);
+        set(family+0x10,1);
+        CHECK(read()==R::family);
+        set(family+0x10,2);
+        auto right=views[1];
+        set(right+16,uintptr_t{10});
+        CHECK(read()==R::identity);
+        set(right+16,uintptr_t{11});
+        set(right+layout.pass+8,1);
+        CHECK(read()==R::identity);
+        set(right+layout.pass+8,0);
+        set(right+layout.pass+4,0);
+        CHECK(read()==R::identity);
+        set(right+layout.pass+4,1);
+        set(right+layout.pass,1);
+        CHECK(read()==R::identity);
+        set(right+layout.pass,2);
+        set(right+layout.rect,half-1);
+        CHECK(read()==R::bounds);
+        set(right+layout.rect+16,half-1);
+        CHECK(read()==R::bounds);
+        set(right+layout.rect,half);
+        set(right+layout.rect+16,half);
+        set(right+0x50,Location{});
+        CHECK(read()==R::origin);
+        set(right+8,uintptr_t{0});
+        CHECK(read()==R::owner);
+        NativeTracking t;
+        t.current=pair;
+        t.publish(2*half,height);
+        TrackedPair output{};
+        FrameHeader header{0x31464b56,unsigned(2*half),unsigned(height),VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+        CHECK(t.resolve(pair.frame,output,&header) && output.sample.sequence==23);
+        ++header.height;
+        CHECK(!t.resolve(pair.frame,output,&header));
+        CHECK(!t.resolve(pair.frame+1,output));
+    }
+    return 0;
+}
+
 static int eye_transfer_tests() {
     constexpr TransferPlan plan{{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32}};
     const auto cmd=reinterpret_cast<VkCommandBuffer>(uintptr_t{24});
@@ -1051,22 +1190,30 @@ static int eye_transfer_tests() {
         if (n!=1 || p->imageOffset.x || p->imageExtent.width!=640 || p->bufferRowLength!=1280 ||
             (p->bufferOffset!=0 && p->bufferOffset!=2560)) std::abort();
     };
-    for (auto source : {EyeTransfer::Source::separate,EyeTransfer::Source::sequential}) {
+    for (auto source : {EyeTransfer::Source::separate,EyeTransfer::Source::viewport_capture,
+                        EyeTransfer::Source::sequential}) {
         const bool same=source==EyeTransfer::Source::sequential;
+        const bool viewport=source==EyeTransfer::Source::viewport_capture;
         const EyeTransfer::Stamp stamp{source,5,9,3,101};
         const EyeTransfer::Origin a{reinterpret_cast<VkImage>(uintptr_t{12}),8,42};
         const EyeTransfer::Origin b{same ? a.image : reinterpret_cast<VkImage>(uintptr_t{11}),
                                     same ? 8u : 9u,same ? 43u : 42u};
-        EyeTransfer::Sample l{stamp,0,a,VK_FORMAT_A2B10G10R10_UNORM_PACK32,640,720,
+        EyeTransfer::Sample l{stamp,0,a,VK_FORMAT_A2B10G10R10_UNORM_PACK32,viewport ? 1280u : 640u,720,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         auto r=l;
         r.eye=1;
+        r.width=640;
         r.origin=b;
         EyeTransfer t;
         CHECK(!t.begin(plan,stamp,a,a));
+        auto wrong=l;
+        wrong.width=viewport ? 640 : 1280;
+        EyeTransfer wrong_left;
+        CHECK(wrong_left.begin(plan,stamp,a,b) && !wrong_left.record(wrong,cmd,dst,copy));
+        CHECK(!wrong_left.finish(stamp));
         CHECK(t.begin(plan,stamp,a,b) && t.record(l,cmd,dst,copy) && t.record(r,cmd,dst,copy));
         CHECK(t.finish(stamp) && !t.finish(stamp) && !t.begin(plan,stamp,a,b));
-        for (unsigned i=0;i<13;++i) {
+        for (unsigned i=0;i<15;++i) {
             auto bad=r;
             auto buffer=dst;
             switch (i) {
@@ -1083,6 +1230,8 @@ static int eye_transfer_tests() {
                 case 10: bad.format=VK_FORMAT_B8G8R8A8_UNORM; break;
                 case 11: buffer=reinterpret_cast<VkBuffer>(uintptr_t{123}); break;
                 case 12: bad.origin.image={}; break;
+                case 13: bad.stamp.source=viewport ? EyeTransfer::Source::separate : EyeTransfer::Source::viewport_capture; break;
+                case 14: ++bad.height; break;
             }
             EyeTransfer invalid;
             CHECK(invalid.begin(plan,stamp,a,b) && invalid.record(l,cmd,dst,copy));
@@ -2101,6 +2250,7 @@ int main() {
     CHECK(factory_frame_tests()==0);
     CHECK(present_marker_tests()==0);
     CHECK(factory_overlap_tests()==0);
+    CHECK(viewport_receipt_tests()==0);
     CHECK(eye_transfer_tests()==0);
     CHECK(shared_transfer_tests()==0);
     CHECK(startup_tests() == 0);

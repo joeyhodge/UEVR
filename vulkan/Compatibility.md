@@ -70,10 +70,43 @@ return to center, ImGui and camera restoration.
   staging and 11.1 ms to publication. These are host timestamps, not
   GPU durations or motion-to-photon latency. A separate test acquired
   the camera successfully after waiting over six minutes to attach.
-* For each of the three game configurations, 90 packed, 90 separate
-  and 90 sequential **synthetic** GPU pairs passed transfer, ImGui and
-  validation checks. Those 810 pairs are not part of the gameplay
-  totals. Only packed Native has a live game source here.
+* Separate **synthetic** GPU controls passed handoff, ImGui and validation
+  checks: 90 pairs each for packed targets, two separate targets, a
+  packed viewport plus a separate right capture, and sequential redraws.
+  This was repeated for both Robot Wars configurations (1280x720) and
+  the Epic configuration (1920x1017). These 1,080 pairs use the probes'
+  GPU, API and dimensions, not game pixels. Only packed Native has a
+  live game source here. Neither Native Fix nor Synchronized Sequential
+  can be inferred from successful copies.
+
+### Main viewport verification (VXR2)
+
+The optional simulator check observes the exact main viewport call on
+both builds and verifies both sides of the renderer transaction. These
+are additional runs, not additional samples from the table above.
+
+| 1280x720, no emulation flag | Verified draws / refused | Fresh pairs | Projections | Missing |
+| --- | ---: | ---: | ---: | ---: |
+| Robot Wars SM5 menu | 426 / 0 | 200 | 388 | 0 |
+| Robot Wars SM6 menu | 437 / 0 | 200 | 459 | 0 |
+| Epic field before initial prediction refresh | 633 / 0 | 620 | 1310 | **3** |
+| Epic field with initial prediction refresh | 637 / 0 | 620 | 1280 | 0 |
+
+The first Epic test failed at refresh 1 (no offer), then 6 and 7 (same game
+frame, sampled pose aged to 156 and 172 ms), despite valid viewport
+receipts. A receipt is not an image fence, and draw count is not FPS.
+The first request now has a one-shot fill budget, with fresh predictions
+for queued draws at elapsed display intervals. No extended pose lifetime
+or additional steady-state wait is allowed.
+
+On the Epic retest the host issued five requests before the first offer
+at 82 ms. All 620 fresh pairs included ImGui; 660 further projections
+held an existing pair. Fresh pose to release averaged 77.46 ms (110 ms
+maximum, 22 over 100 ms). The simulator reported no composition failures.
+This is one successful startup, not proof of a frame rate improvement
+or acceptable physical-headset latency.
+
+### Earlier checks
 
 * Continuous OpenXR host, portable Simulator 1.7.1, NVIDIA RTX 2080 Super:
   at 1280x720 packed, the Robot Wars menu returned 680 fresh SM5 pairs

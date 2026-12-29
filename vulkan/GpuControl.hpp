@@ -9,11 +9,10 @@ namespace uevr::vkprobe {
 // a packed 10-bit scene and a separate RGBA8 surface. Only six verification
 // pixels return to the CPU, after reading the three actual XR images.
 struct GpuControl {
-    enum class Shape { packed, separate, sequential };
+    enum class Shape { packed, separate, sequential, viewport_capture };
     Shape shape{};
     EyeTransfer pair;
-    static constexpr TransferPlan layout{{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32}};
-    static constexpr auto plane_bytes=layout.scene.bytes();
+    TransferPlan layout{{0x31464b56,1280,720,VK_FORMAT_A2B10G10R10_UNORM_PACK32}};
     static constexpr uint32_t samples=6;
     static constexpr uint32_t sample_bytes=samples*sizeof(uint32_t);
     SharedTransfer link;
@@ -71,9 +70,10 @@ struct GpuControl {
         shape=input;
         if (vkCreateDevice(gpu,&info,nullptr,&source)!=VK_SUCCESS) return false;
         vkGetDeviceQueue(source,family,0,&queue);
+        const bool viewport=shape==Shape::viewport_capture;
         if (!queue || !link.init(gpu,source,xr,family,layout) ||
-            !surface(gpu,VK_FORMAT_A2B10G10R10_UNORM_PACK32,scene,scene_memory,shape!=Shape::packed) ||
-            (shape==Shape::separate && !surface(gpu,VK_FORMAT_A2B10G10R10_UNORM_PACK32,right,right_memory,true)) ||
+            !surface(gpu,VK_FORMAT_A2B10G10R10_UNORM_PACK32,scene,scene_memory,shape!=Shape::packed && !viewport) ||
+            ((shape==Shape::separate || viewport) && !surface(gpu,VK_FORMAT_A2B10G10R10_UNORM_PACK32,right,right_memory,true)) ||
             !surface(gpu,VK_FORMAT_R8G8B8A8_UNORM,ui,ui_memory)) return false;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size=layout.bytes();
@@ -122,7 +122,9 @@ struct GpuControl {
     // Two separate targets in one draw, or two draws into one reused
     // target. In both cases stage left before accepting any right image.
     bool eye_sources(unsigned frame,const VkBufferImageCopy (&halves)[2],VkCommandBuffer& last) noexcept {
-        const auto kind=redraw ? EyeTransfer::Source::sequential : EyeTransfer::Source::separate;
+        const bool viewport=shape==Shape::viewport_capture;
+        const auto kind=redraw ? EyeTransfer::Source::sequential :
+                        viewport ? EyeTransfer::Source::viewport_capture : EyeTransfer::Source::separate;
         const uint64_t first=2ull*frame+1;
         const EyeTransfer::Stamp stamp{kind,1,frame+1u,frame+1u,frame+1u};
         const EyeTransfer::Origin a{scene,1,first};
@@ -130,7 +132,8 @@ struct GpuControl {
         if (!pair.begin(layout,stamp,a,b)) return false;
         const auto stage=[&](unsigned eye,EyeTransfer::Origin origin) {
             const EyeTransfer::Sample sample{stamp,eye,origin,VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                layout.scene.width/2,layout.scene.height,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                viewport && !eye ? layout.scene.width : layout.scene.width/2,
+                layout.scene.height,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT};
             return pair.record(sample,last,link.producer.buffer,vkCmdCopyImageToBuffer);
         };
@@ -173,6 +176,7 @@ struct GpuControl {
         begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vkBeginCommandBuffer(cmd,&begin)!=VK_SUCCESS) return false;
         if (frame) link.barrier(cmd,true,true);
+        const auto plane_bytes=layout.scene.bytes();
         for (unsigned i=0;i<4;++i)
             vkCmdFillBuffer(cmd,pattern,i*(plane_bytes/2),plane_bytes/2,value(frame,i));
         VkMemoryBarrier filled{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -188,7 +192,13 @@ struct GpuControl {
             halves[i].bufferRowLength=0;
             halves[i].imageOffset.x=shape==Shape::packed ? i*layout.scene.width/2 : 0;
         }
+        // A missing right capture must be detectable. Give the unused
+        // viewport half the left pattern, never the expected right pixels.
+        auto unused=halves[0];
+        unused.imageOffset.x=layout.scene.width/2;
         vkCmdCopyBufferToImage(cmd,pattern,scene,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,shape==Shape::packed ? 2 : 1,halves);
+        if (shape==Shape::viewport_capture)
+            vkCmdCopyBufferToImage(cmd,pattern,scene,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&unused);
         if (right) vkCmdCopyBufferToImage(cmd,pattern,right,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,halves+1);
         auto whole=layout.region(2);
         vkCmdCopyBufferToImage(cmd,pattern,ui,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&whole);

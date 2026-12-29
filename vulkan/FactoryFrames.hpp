@@ -394,7 +394,7 @@ struct FactoryFrames {
             if (!fresh_pose(tick,now)) skip=&aged;
             else if (!journal.bracket(j.stamp,j.present,j.generation,m)) skip=&unpaired;
             else if (j.present<=delivered || m.frame<=last_frame) skip=&out_of_order;
-            else if (!NativeTracking::get().resolve(m.frame,pair) || pair.sample.sequence!=m.request ||
+            else if (!NativeTracking::get().resolve(m.frame,pair,&header) || pair.sample.sequence!=m.request ||
                      !fresh_pose(pair.sample.tick,now)) skip=&stale_pose;
             else if ((output.enabled() && InterlockedCompareExchange(&frame.gpu_ready,0,0)!=1) ||
                      !frame.take(LiveFrame::available,LiveFrame::writing)) skip=&occupied;
