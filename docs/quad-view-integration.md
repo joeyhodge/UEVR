@@ -32,7 +32,7 @@ These are new files. They can be taken as they are.
 | `src/mods/vr/QuadViewCulling.hpp/.cpp` | Experimental small-actor culling for the wide views (off by default). |
 | `src/mods/vr/QuadViewLayer.hpp/.cpp` | Finds and configures the Quad-Views-Foveated API layer (see below). |
 | `tests/QuadViewTests.cpp` | Unit tests for `QuadView.hpp` and `QuadViewLayer.hpp` (`quad-view-tests` in CTest). |
-| `docs/quad-view*.md`, `docs/images/quad-view-*.png` | Documentation. |
+| `docs/quad-view*.md` | Documentation. |
 
 ## Changes inside existing files
 
