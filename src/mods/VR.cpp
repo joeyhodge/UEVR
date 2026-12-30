@@ -65,6 +65,7 @@
 #include "UObjectHook.hpp"
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
+#include "vr/QuadViewLayer.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -3116,8 +3117,6 @@ std::optional<std::string> VR::initialize_openxr() {
                     wanted_extensions.insert(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
                     // Fallback for runtimes without EXT (Quest Pro on Meta's runtime).
                     wanted_extensions.insert(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
-                } else {
-                    spdlog::info("[QuadView] Eye gaze extension not requested (Quad View with gaze is off)");
                 }
 
                 for (const auto& extension_property : extension_properties) {
@@ -3335,10 +3334,10 @@ std::optional<std::string> VR::initialize_openxr() {
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
     m_openxr->eye_gaze_supported = result == XR_SUCCESS && eye_gaze_properties.supportsEyeGazeInteraction == XR_TRUE;
     m_openxr->fb_eye_tracking_supported = result == XR_SUCCESS && fb_eye_tracking_properties.supportsEyeTracking == XR_TRUE;
-    m_openxr->fb_eye_tracker = XR_NULL_HANDLE;
-    m_openxr->fb_eye_tracker_failed = false;
-    spdlog::info("[QuadView] Eye gaze interaction supported: {} (FB eye tracking fallback: {})",
-        m_openxr->eye_gaze_supported, m_openxr->fb_eye_tracking_supported);
+    if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW) {
+        spdlog::info("[QuadView] Eye gaze interaction supported: {} (FB eye tracking fallback: {})",
+            m_openxr->eye_gaze_supported, m_openxr->fb_eye_tracking_supported);
+    }
 
     if (result != XR_SUCCESS) {
         m_openxr->error = "Could not get system properties: " + m_openxr->get_result_string(result);

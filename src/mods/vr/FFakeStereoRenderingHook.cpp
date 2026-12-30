@@ -32743,7 +32743,7 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
         // The layout of the frame being built; the submit reads the same
         // frame's snapshot when it presents it.
         const auto layout = VR::get()->get_quad_view_frame_game().layout;
-        const auto slot = uevr::quadview::slot_for_view(quad_index, false, VR::get()->is_quad_view_sharp_first());
+        const auto slot = uevr::quadview::slot_for_view(quad_index, VR::get()->is_quad_view_sharp_first());
         const auto& r = layout.views[slot.index()];
         *x = (int)r.x;
         *y = (int)r.y;
@@ -32813,7 +32813,7 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         quad_offset_filter.is_extra(view_index, t_last_view_rect_index, (uintptr_t)_ReturnAddress());
     const int32_t quad_index = resolve_quad_view_index(view_index, quad_offset_order, extra_view);
     const bool quad_view = quad_index >= 0;
-    const auto quad_slot = uevr::quadview::slot_for_view(quad_index, false, VR::get()->is_quad_view_sharp_first());
+    const auto quad_slot = uevr::quadview::slot_for_view(quad_index, VR::get()->is_quad_view_sharp_first());
     // The first view of each eye in render order samples the pose and runs
     // the once-per-eye side effects; the eye's other view reuses them.
     const bool quad_pose_owner = !quad_view || (quad_slot.focus == vr->is_quad_view_sharp_first());
@@ -33508,7 +33508,10 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
             VR::get()->get_runtime()->update_matrices((float)old_znear, 10000.0f);
         }
 
-        const auto quad_slot = uevr::quadview::slot_for_view(quad_index, false, VR::get()->is_quad_view_sharp_first());
+        const auto quad_slot = uevr::quadview::slot_for_view(quad_index, VR::get()->is_quad_view_sharp_first());
+        if (quad_view) {
+            true_index = (int32_t)quad_slot.eye;
+        }
 
         if (quad_view && quad_slot.focus) {
             // Sharp view: an off-axis frustum around the focus window, same
@@ -33527,9 +33530,9 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 
             SPDLOG_INFO_ONCE("[QuadView] Using the sharp-view projection for view {}", view_index);
         } else if (!g_hook->m_has_double_precision) {
-            *out = VR::get()->get_projection_matrix((VRRuntime::Eye)(quad_view ? quad_slot.eye : true_index));
+            *out = VR::get()->get_projection_matrix((VRRuntime::Eye)(true_index));
         } else {
-            const auto fmat = VR::get()->get_projection_matrix((VRRuntime::Eye)(quad_view ? quad_slot.eye : true_index));
+            const auto fmat = VR::get()->get_projection_matrix((VRRuntime::Eye)(true_index));
             double_matrix = fmat;
         }
     } else {
@@ -33949,8 +33952,7 @@ EStereoscopicPass FFakeStereoRenderingHook::get_view_pass_for_index_hook(FFakeSt
 
     // Quad View: only the first view is primary. Every other view is a
     // secondary of it, which makes Unreal share its eye adaptation (exposure)
-    // across all four views, the fix BeamNG needed by hand. With instanced
-    // stereo the views go in two pairs instead (see is_primary_view).
+    // across all four views. With instanced stereo the views go in two pairs instead (see is_primary_view).
     if (is_quad_view_active()) {
         // UE4 hands the pass (not the view index) to AdjustViewRect and the
         // view offset/projection calls, so every view needs its own pass to

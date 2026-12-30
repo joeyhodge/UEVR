@@ -44,7 +44,6 @@ inline constexpr uint32_t VIEW_COUNT = 4;
 // --- Settings and view slots -------------------------------------------------
 
 struct Settings {
-    bool enabled{false};
     // Defaults match the UEVR settings (VR.hpp).
     double wide_scale{0.2};     // wide view size, share of the headset's per-eye resolution (linear)
     double focus_width{0.35};   // focus window, share of the eye's full tangent width
@@ -73,14 +72,11 @@ struct Slot {
     uint32_t index() const { return eye + (focus ? 2u : 0u); }
 };
 
-// UEVR sees view indices either starting from 0 (0..3) or from 1 (1..4),
-// the same ambiguity it already resolves for stereo with index_starts_from_one.
-// Render order: wide L, wide R, sharp L, sharp R by default. With sharp_first
-// the sharp pair is rendered first (sharp L, sharp R, wide L, wide R), for
+// The slot of a zero-based view index. Render order: wide L, wide R, sharp L,
+// sharp R by default. With sharp_first the sharp pair is rendered first (sharp L, sharp R, wide L, wide R), for
 // games whose effects only draw in the first two views (Groom hair).
-inline Slot slot_for_view(int32_t view_index, bool index_starts_from_one, bool sharp_first = false) {
-    const int32_t n = index_starts_from_one ? view_index - 1 : view_index;
-    const auto i = static_cast<uint32_t>(((n % 4) + 4) % 4);
+inline Slot slot_for_view(int32_t view_index, bool sharp_first = false) {
+    const auto i = static_cast<uint32_t>(((view_index % 4) + 4) % 4);
     const bool second_pair = i >= 2u;
     return Slot{i % 2u, sharp_first ? !second_pair : second_pair};
 }

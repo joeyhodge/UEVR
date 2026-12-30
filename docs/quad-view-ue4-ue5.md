@@ -36,9 +36,8 @@ The portable slot table is in `src/mods/vr/QuadView.hpp`:
 | 2 | left sharp |
 | 3 | right sharp |
 
-`slot_for_view()` maps a zero-based view index to the slot and also accepts
-one-based indices for callers that already have them. Quad View passes
-zero-based indices on both engines; UE4 recovers them from call order.
+`slot_for_view()` maps a zero-based view index to the slot. UE4 recovers that
+index from call order.
 `QuadViewSharpFirst` swaps the two pairs so the sharp views are rendered first.
 Every view of a frame uses one head-pose sample. The atlas layout and both
 sharp windows are captured with that sample and stored with the frame; the
@@ -481,7 +480,7 @@ allocated for two views may still hold. To narrow it down with the game:
 ## Verification
 
 The portable parts are covered by `tests/QuadViewTests.cpp` and run by
-`quad-view-tests` in CI: slot mapping (zero- and one-based), layout fitting,
+`quad-view-tests` in CI: slot mapping, layout fitting,
 focus-window clamping and offsets, gaze filtering (noise averaging, saccade
 response, dead zone, spike rejection, recentring), the off-axis projection,
 the outline, the layer's settings, LOD offset detection and pixel share. The rendering paths themselves are checked in the test build; the log

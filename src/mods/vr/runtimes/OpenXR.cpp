@@ -30,6 +30,7 @@
 #include "../SteamFrameBindings.hpp"
 #include "../DispatchMovie.hpp"
 #include "../DispatchMovieOpenXR.hpp"
+#include "../QuadViewLayer.hpp"
 
 using namespace nlohmann;
 

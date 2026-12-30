@@ -32,7 +32,6 @@
 
 #include "VRRuntime.hpp"
 #include "../QuadView.hpp"
-#include "../QuadViewLayer.hpp"
 #include "OpenXREyeTrackingFB.hpp"
 
 namespace runtimes{

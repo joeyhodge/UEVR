@@ -40,7 +40,6 @@
 #include "vr/NativeOpenXRAsyncWorker.hpp"
 #include "vr/NativeOpenXRWaitOnly.hpp"
 #include "vr/QuadView.hpp"
-#include "vr/QuadViewLayer.hpp"
 
 #undef max
 #include <tracy/Tracy.hpp>
@@ -524,7 +523,6 @@ public:
 
     uevr::quadview::Settings get_quad_view_settings() const {
         uevr::quadview::Settings s{};
-        s.enabled = is_using_quad_view();
         s.wide_scale = m_quad_view_wide_scale->value();
         // Without eye tracking the window cannot follow the eyes, so it uses its
         // own, larger size. Decided once per session (when the runtime starts),
@@ -1758,7 +1756,6 @@ private:
     // 0 = off. Objects smaller than this many pixels in the wide views are culled
     // (foliage and instanced meshes, through foliage.MinimumScreenSize).
     const ModSlider::Ptr m_quad_view_wide_min_pixels{ ModSlider::create(generate_name("QuadViewWideMinPixels"), 0.0f, 8.0f, 0.0f) };
-    // Cascade (CPU) particle spawn rate, whole image (r.EmitterSpawnRateScale). 1 = unchanged.
     const ModToggle::Ptr m_quad_view_sharp_first{ ModToggle::create(generate_name("QuadViewSharpFirst"), false) };
     static constexpr uint32_t QUAD_VIEW_UE4_SETTLE_FRAMES = 60;
     uint32_t m_quad_view_ue4_settle_frames{0};
@@ -1770,6 +1767,7 @@ private:
     // come back with them on, so it is now only a fallback: untick to get it.
     const ModToggle::Ptr m_quad_view_ue4_keep_occlusion{ ModToggle::create(generate_name("QuadViewUE4KeepOcclusion"), true) };
     const ModToggle::Ptr m_quad_view_cull_actors{ ModToggle::create(generate_name("QuadViewCullSmallActors"), false) };
+    // Cascade (CPU) particle spawn rate, whole image (r.EmitterSpawnRateScale). 1 = unchanged.
     const ModSlider::Ptr m_quad_view_cpu_particles{ ModSlider::create(generate_name("QuadViewCPUParticles"), 0.1f, 1.0f, 1.0f) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     ModAtomicToggle m_native_stereo_fix_page_checks{generate_name("NativeStereoFixPageChecks"), false};

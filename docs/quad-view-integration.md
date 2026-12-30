@@ -130,7 +130,7 @@ install it is in [quad-view.md](quad-view.md#installing-the-layer).
 - `VR::initialize_openxr` calls `quadview::layer::prepare`, which writes the
   layer's settings, adds its folder to `XR_API_LAYER_PATH` and checks that the
   loader finds it.
-- `VRRuntime` keeps the stereo view configuration: poses, sizes and fields of
+- `OpenXR::view_config` stays stereo: poses, sizes and fields of
   view are the eyes' own, and the sharp windows are UEVR's. Only
   `xrBeginSession` and `xrEndFrame` know about four views.
 - Sharpening, edge blend and the output size are read when OpenXR starts. A

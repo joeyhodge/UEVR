@@ -17,15 +17,11 @@ static bool near(double a, double b, double eps = 1e-9) { return std::fabs(a - b
 static void slot_tests() {
     // Zero-based: 0 wide L, 1 wide R, 2 focus L, 3 focus R.
     for (int32_t i = 0; i < 4; ++i) {
-        const auto s = q::slot_for_view(i, false);
+        const auto s = q::slot_for_view(i);
         expect(s.index() == uint32_t(i), "zero-based view index must map straight to its slot");
     }
-    // One-based (UE passes 1..4): same slots shifted by one.
-    for (int32_t i = 1; i <= 4; ++i) {
-        expect(q::slot_for_view(i, true).index() == uint32_t(i - 1), "one-based view index must shift by one");
-    }
-    expect(q::slot_for_view(2, false).eye == 0 && q::slot_for_view(2, false).focus, "view 2 is the left focus view");
-    expect(q::slot_for_view(-1, false).index() == 3, "negative indices must wrap, never index out of range");
+    expect(q::slot_for_view(2).eye == 0 && q::slot_for_view(2).focus, "view 2 is the left focus view");
+    expect(q::slot_for_view(-1).index() == 3, "negative indices must wrap, never index out of range");
     expect(q::is_primary_view(0) && !q::is_primary_view(1) && !q::is_primary_view(2), "only view 0 is primary");
 }
 
@@ -246,10 +242,10 @@ static void lod_offset_tests() {
 }
 
 static void order_tests() {
-    const auto a = q::slot_for_view(0, false, true);
-    const auto b = q::slot_for_view(1, false, true);
-    const auto c = q::slot_for_view(2, false, true);
-    const auto d = q::slot_for_view(3, false, true);
+    const auto a = q::slot_for_view(0, true);
+    const auto b = q::slot_for_view(1, true);
+    const auto c = q::slot_for_view(2, true);
+    const auto d = q::slot_for_view(3, true);
     expect(a.focus && a.eye == 0 && b.focus && b.eye == 1, "sharp first: views 0/1 are the sharp pair");
     expect(!c.focus && c.eye == 0 && !d.focus && d.eye == 1, "sharp first: views 2/3 are the wide pair");
     expect(c.index() == 0 && a.index() == 2, "slot indices stay semantic (atlas, LOD, culling)");
