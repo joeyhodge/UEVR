@@ -4,6 +4,7 @@
 #include "QuadDraw.hpp"
 #include "../src/mods/vr/DesktopSpectator.hpp"
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
@@ -178,6 +179,7 @@ struct Fake {
     bool supported{true}, bad_dimensions{}, bad_flags{}, fail_stage{};
     XrResult first{XR_SUCCESS};
     XrViewConfigurationType last{};
+    unsigned dimension_calls{}, shrink{};
 } mock;
 
 XrResult XRAPI_CALL configs(XrInstance, XrSystemId, uint32_t capacity, uint32_t* count, XrViewConfigurationType* types) {
@@ -188,10 +190,11 @@ XrResult XRAPI_CALL configs(XrInstance, XrSystemId, uint32_t capacity, uint32_t*
 XrResult XRAPI_CALL sizes(XrInstance, XrSystemId, XrViewConfigurationType type, uint32_t capacity,
                           uint32_t* count, XrViewConfigurationView* data) {
     REQUIRE(type == configuration);
+    ++mock.dimension_calls;
     *count = capacity ? mock.returned : mock.count;
     for (uint32_t i=0; i<capacity; ++i) {
         REQUIRE(data[i].type == XR_TYPE_VIEW_CONFIGURATION_VIEW);
-        data[i].recommendedImageRectWidth = 1024+i*8;
+        data[i].recommendedImageRectWidth = 1024+i*8-mock.shrink;
         data[i].recommendedImageRectHeight = 992+i*16;
         data[i].maxImageRectWidth = data[i].maxImageRectHeight = mock.bad_dimensions ? 256 : 2048;
         data[i].recommendedSwapchainSampleCount = data[i].maxSwapchainSampleCount = 1;
@@ -365,6 +368,120 @@ void protocol() {
     ++sample.serial;
     REQUIRE(!emit() && used);
     REQUIRE(read() && mock.locates==2 && !sample.serial);
+}
+
+void view_changes() {
+    using enum ViewUpdate;
+    const auto property = [](const char* name) {
+        XrExtensionProperties p{XR_TYPE_EXTENSION_PROPERTIES};
+        std::snprintf(p.extensionName, sizeof(p.extensionName), "%s", name);
+        p.extensionVersion = 1;
+        return p;
+    };
+    const auto quad = property(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
+    const auto notification = property(view_change_name);
+    REQUIRE(!support(std::array{notification}).quad);
+    REQUIRE(support(std::array{quad}).quad && !support(std::array{quad}).view_changes);
+    REQUIRE(support(std::array{quad,notification}).view_changes);
+    REQUIRE(!support(std::array{quad,quad,notification}).quad);
+    REQUIRE(!support(std::array{quad,notification,notification}).view_changes);
+    auto broken = notification;
+    broken.extensionVersion = 2;
+    REQUIRE(!support(std::array{quad,broken}).view_changes);
+    std::memset(broken.extensionName, 'x', sizeof(broken.extensionName));
+    REQUIRE(!support(std::array{quad,broken}).quad);
+
+    const Runtime api{configs, sizes, begin_mock, locate_mock};
+    const auto instance = handle<XrInstance>(1);
+    const auto event = [](XrSystemId system, XrViewConfigurationType type) {
+        const ViewChangeEvent view{view_change_type,nullptr,system,type};
+        XrEventDataBuffer buffer{};
+        std::memcpy(&buffer, &view, sizeof(view));
+        return buffer;
+    };
+    mock = {};
+    const auto cfg = query(api, instance, 9);
+    REQUIRE(cfg);
+    constexpr uint32_t w = 2048, h = 1600;
+    const auto baseline = pack(*cfg, w, h);
+    REQUIRE(baseline);
+    Journal journal;
+    journal.configure(*cfg);
+    Sample sample{};
+    sample.epoch = 5;
+    Scene scene;
+    journal.update(sample);
+    REQUIRE(journal.prepare(5, w, h, scene) && scene.layout == *baseline);
+    REQUIRE(journal.layout() == baseline);
+    ViewChanges changes;
+    const auto apply = [&] { return changes.apply(journal, api, instance, 9, w, h); };
+    const auto notice = event(9,configuration);
+    const auto initial_calls = mock.dimension_calls;
+    changes.observe(notice, 9);
+    REQUIRE(!changes.due() && apply() == none);
+    REQUIRE(!changes.request({49,100}) && !changes.request({100,101}));
+    REQUIRE(changes.request({75,100}) && !changes.request({90,90}));
+    REQUIRE(changes.due() && apply() == applied && !changes.due());
+    REQUIRE(journal.layout() == baseline && journal.current(5));
+    journal.update(sample);
+    const auto reduced = journal.layout();
+    REQUIRE(reduced && journal.current(5));
+    for (size_t i=0; i<4; ++i) {
+        const auto& r = (*reduced)[i];
+        REQUIRE(r.inside(w,h) && r.w % 8 == 0 && r.h % 8 == 0);
+        REQUIRE(i < 2 ? r.w < (*baseline)[i].w : r.w == (*baseline)[i].w);
+        for (size_t j=0; j<i; ++j) { REQUIRE(!r.overlaps((*reduced)[j])); }
+    }
+    journal.update(sample);
+    REQUIRE(changes.request({75,100}) && apply() == unchanged && journal.current(5));
+    REQUIRE(changes.request({100,50}) && apply() == applied);
+    journal.update(sample);
+    const auto focus = journal.layout();
+    REQUIRE(focus && (*focus)[0] == (*baseline)[0] && (*focus)[3].w < (*baseline)[3].w);
+    REQUIRE(changes.request({}) && apply() == applied);
+    journal.update(sample);
+    REQUIRE(journal.layout() == baseline);
+    REQUIRE(mock.dimension_calls == initial_calls);
+    REQUIRE(changes.request({50,50}));
+    changes.reset();
+    REQUIRE(!changes.due() && changes.applied.load() == ViewScale{});
+
+    // Events must be from the prepared system, for primary quad, and
+    // negotiated at instance creation. Coalesce them outside xrPollEvent.
+    changes.enabled = true;
+    REQUIRE(!changes.request({50,90}));
+    changes.observe({}, 9);
+    changes.observe(event(9,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO), 9);
+    changes.observe(event(0,configuration), 0);
+    changes.observe(notice, 8);
+    REQUIRE(!changes.due() && apply() == none);
+    changes.observe(notice,9);
+    changes.observe(notice,9);
+    REQUIRE(changes.due() && mock.dimension_calls == initial_calls);
+    mock.shrink = 256;
+    REQUIRE(apply() == applied && mock.dimension_calls == initial_calls+2);
+    journal.update(sample);
+    const auto latest = journal.layout();
+    REQUIRE(latest && (*latest)[1].w < (*baseline)[1].w && (*latest)[2].w < (*baseline)[2].w);
+    changes.observe(notice,9);
+    REQUIRE(!changes.due() && changes.pending.load());
+    changes.next_poll = {};
+    mock.returned = 3;
+    REQUIRE(changes.due() && apply() == invalid && !changes.pending.load() && journal.layout() == latest);
+    mock = {};
+    auto bad = *cfg;
+    ++bad[0].maxImageRectWidth;
+    REQUIRE(journal.resize(w,h,&bad) == invalid);
+    bad = *cfg;
+    bad[3].recommendedSwapchainSampleCount = 0;
+    REQUIRE(journal.resize(w,h,&bad) == invalid);
+    bad = *cfg;
+    bad[1].recommendedImageRectHeight = 2000;
+    REQUIRE(journal.resize(w,h,&bad) == no_space && journal.layout() == latest);
+    REQUIRE(journal.resize(w+8,h,&*cfg) == invalid && journal.layout() == latest);
+    REQUIRE(journal.resize(w,h,&*cfg) == applied);
+    journal.update(sample);
+    REQUIRE(journal.layout() == baseline);
 }
 
 void forecast_cadence() {
@@ -684,8 +801,10 @@ void frame_journal() {
     REQUIRE(smaller);
     (*smaller)[0].recommendedImageRectWidth = 832;
     (*smaller)[2].recommendedImageRectWidth = 704;
+    auto old_scene = source;
     journal.configure(*smaller);
     REQUIRE(!consume() && !mirror.epoch && !echo() && !journal.current(s.epoch));
+    REQUIRE(!journal.publish(old_scene));
     ++s.frame; ++s.time;
     journal.update(s);
     REQUIRE(journal.prepare(s.epoch, target.width, target.height, source));
@@ -705,6 +824,59 @@ void frame_journal() {
         REQUIRE(sub.imageRect.offset.x == int32_t(rect.x) && sub.imageRect.offset.y == int32_t(rect.y));
         REQUIRE(sub.imageRect.extent.width == int32_t(rect.w) && sub.imageRect.extent.height == int32_t(rect.h));
     }
+    ++s.frame; ++s.time;
+    journal.update(s);
+    REQUIRE(journal.prepare(s.epoch, target.width, target.height, source));
+    source.packet.key.sequence = s.serial;
+    source.packet.key.display_time = s.time;
+    source.observed = observe(source.packet);
+    REQUIRE(journal.publish(source) && echo());
+    release(true);
+    REQUIRE(journal.resize(target.width, target.height, nullptr, {80,100}) == ViewUpdate::applied);
+    REQUIRE(!consume() && !mirror.epoch && !echo() && !journal.publish(source) && !claim());
+
+    const auto start_draw = [&] {
+        ++s.frame; ++s.time;
+        journal.update(s);
+        REQUIRE(journal.prepare(s.epoch, target.width, target.height, source));
+        source.packet.key.sequence = s.serial;
+        source.packet.key.display_time = s.time;
+        for (size_t i = 0; i < 4; ++i) { source.packet.expected[i].rect = source.layout[i]; }
+        source.observed = observe(source.packet);
+    };
+    // A resize arriving between Draw and render confirmation does not
+    // blank a frame, mix old and new rectangles, or make a receipt reusable.
+    start_draw();
+    const auto queued = source;
+    REQUIRE(journal.publish(source));
+    REQUIRE(journal.resize(target.width, target.height, nullptr, {100,65}) == ViewUpdate::applied);
+    start_draw();
+    auto mixed = source;
+    mixed.packet.expected[3].rect = queued.layout[3];
+    mixed.observed = observe(mixed.packet);
+    REQUIRE(!journal.publish(mixed) && journal.publish(source));
+    const auto next = source;
+    source = queued;
+    REQUIRE(echo());
+    release(true);
+    REQUIRE(consume() && mirror.wide[0] == queued.layout[0] && !claim());
+    REQUIRE(out.views[2].subImage.imageRect.extent.width == int32_t(queued.layout[2].w));
+    source = next;
+    REQUIRE(queued.layout[0].w < source.layout[0].w && queued.layout[2].w > source.layout[2].w);
+    REQUIRE(echo());
+    release(true);
+    REQUIRE(consume() && mirror.wide[0] == next.layout[0] && !consume());
+    REQUIRE(!journal.claim(queued.sample.epoch, queued.sample.frame, target, queued.sample.time));
+    start_draw();
+    REQUIRE(journal.publish(source));
+    const auto previous_layout = source.sample;
+    REQUIRE(echo());
+    REQUIRE(journal.resize(target.width, target.height, nullptr) == ViewUpdate::applied);
+    start_draw();
+    REQUIRE(journal.publish(source) && echo());
+    release(true);
+    REQUIRE(consume());
+    REQUIRE(!journal.claim(previous_layout.epoch, previous_layout.frame, target, previous_layout.time));
     Draw draw{};
     draw.counted = draw.trial = true;
     for (int i=0; i<4; ++i) {
@@ -803,6 +975,7 @@ int main(int argc, char** argv) {
     startup();
     frames();
     protocol();
+    view_changes();
     forecast_cadence();
     frame_journal();
     live_switch();

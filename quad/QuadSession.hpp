@@ -3,6 +3,7 @@
 #include "QuadLayer.hpp"
 #include "QuadSwitch.hpp"
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 
 namespace uevr::quadview {
@@ -131,6 +132,8 @@ struct Ready {
     XrSwapchain chain{};
 };
 
+enum class ViewUpdate { none, applied, unchanged, invalid, no_space, busy };
+
 // One writer per stage. Never hold the journal lock across XR, UE or D3D calls.
 // A late callback cannot resurrect a retired frame or relabel a different image.
 class Journal {
@@ -140,9 +143,36 @@ public:
     void configure(const Config& config) {
         std::scoped_lock lock{m_lock};
         m_config = config;
+        m_changed.reset();
+        m_next_layout.reset();
         m_layout = {};
         m_width = m_height = 0;
         invalidate_locked();
+    }
+
+    std::optional<Atlas> layout() const {
+        std::unique_lock lock{m_lock, std::try_to_lock};
+        return lock ? m_layout : std::nullopt;
+    }
+
+    // Only the presentation owner commits a whole layout. No XR call or
+    // GPU resource operation under the journal lock.
+    ViewUpdate resize(uint32_t width, uint32_t height, const Config* layer, ViewScale manual = {}) {
+        std::scoped_lock lock{m_lock};
+        if (!m_layout || width != m_width || height != m_height) { return ViewUpdate::invalid; }
+        const auto next = layer ? std::optional{*layer} : scaled_views(m_config, manual);
+        if (!next || !compatible_views(m_config, *next)) { return ViewUpdate::invalid; }
+        const auto packed = pack(m_config, width, height, &*next);
+        if (!packed) { return ViewUpdate::no_space; }
+        m_changed = *next;
+        if (packed == (m_next_layout ? m_next_layout : m_layout)) { return ViewUpdate::unchanged; }
+        if (m_pending || m_ready) {
+            // A caller out of sequence must not carry a claimed/released
+            // image across the boundary.
+            invalidate_locked();
+        }
+        m_next_layout = packed;
+        return ViewUpdate::applied;
     }
     void reset() {
         std::scoped_lock lock{m_lock};
@@ -156,6 +186,13 @@ public:
 
     void update(Sample sample) {
         std::scoped_lock lock{m_lock};
+        // Change layouts only between pose samples. A queued Unreal Draw
+        // keeps its original four rectangles, pose, frame and target proof.
+        // The normal monotonic claim still rejects late or reused frames.
+        if (m_next_layout) {
+            m_layout = m_next_layout;
+            m_next_layout.reset();
+        }
         sample.serial = ++m_sequence;
         m_current = sample;
     }
@@ -170,7 +207,8 @@ public:
         std::scoped_lock lock{m_lock};
         if (!epoch || epoch != m_current.epoch || !m_current.serial) { return false; }
         if (width != m_width || height != m_height) {
-            m_layout = pack(m_config, width, height);
+            m_layout = pack(m_config, width, height, m_changed ? &*m_changed : nullptr);
+            m_next_layout.reset();
             m_width = width;
             m_height = height;
         }
@@ -198,6 +236,12 @@ public:
             scene.packet.height != scene.target.height || scene.packet.key.session != s.epoch ||
             scene.packet.key.sequence != s.serial || scene.packet.key.display_time != s.time ||
             scene.packet.key.image_ticket) { return false; }
+        if (m_layout) {
+            if (m_width != scene.target.width || m_height != scene.target.height) { return false; }
+            for (size_t i = 0; i < m_layout->size(); ++i) {
+                if (scene.packet.expected[i].rect != (*m_layout)[i]) { return false; }
+            }
+        }
         if (m_scene != scene.render_scene || m_player != scene.packet.key.owner || m_target != scene.target) {
             ++m_storage;
             m_ready = {};
@@ -311,7 +355,8 @@ private:
         m_frames = {};
     }
     Config m_config{};
-    std::optional<Atlas> m_layout{};
+    std::optional<Config> m_changed{};
+    std::optional<Atlas> m_layout{}, m_next_layout{};
     uint32_t m_width{}, m_height{};
     mutable std::mutex m_lock;
     std::array<Scene,4> m_frames{};
@@ -355,8 +400,60 @@ struct Recovery {
     }
 };
 
+// The layer is the sole size authority when it advertises the event.
+// Otherwise the pilot can temporarily reduce the two pairs independently.
+struct ViewChanges {
+    bool enabled{}; // immutable after instance publication
+    std::atomic<bool> pending{};
+    std::atomic<ViewUpdate> result{};
+    std::atomic<ViewScale> requested{}, applied{};
+    std::chrono::steady_clock::time_point next_poll{}; // presentation owner only
+    unsigned attempts{};
+
+    void reset() {
+        pending.store(false);
+        requested.store(ViewScale{});
+        applied.store(ViewScale{});
+        result.store(ViewUpdate::none);
+        next_poll = {};
+        attempts = 0;
+    }
+    void observe(const XrEventDataBuffer& event, XrSystemId system) {
+        if (enabled && view_change_for(event, system)) { pending.store(true); }
+    }
+    bool request(ViewScale scale) {
+        if (enabled || !scale.valid() || pending.load()) { return false; }
+        requested.store(scale);
+        pending.store(true);
+        return true;
+    }
+    bool due() const {
+        return pending.load() && (!enabled || std::chrono::steady_clock::now() >= next_poll);
+    }
+    void complete(ViewUpdate status) {
+        if (!enabled && (status == ViewUpdate::applied || status == ViewUpdate::unchanged)) {
+            applied.store(requested.load());
+        }
+        if (enabled) { next_poll = std::chrono::steady_clock::now() + std::chrono::seconds(1); }
+        attempts = 0;
+        result.store(status);
+        pending.store(false);
+    }
+    // Caller holds the event lease and has closed the previous XR frame.
+    ViewUpdate apply(Journal& journal, const Runtime& api, XrInstance instance, XrSystemId system,
+                     uint32_t width, uint32_t height) {
+        if (!pending.load()) { return ViewUpdate::none; }
+        const auto cfg = enabled ? query(api, instance, system) : std::nullopt;
+        const auto status = (enabled && !cfg) ? ViewUpdate::invalid :
+            journal.resize(width, height, cfg ? &*cfg : nullptr, requested.load());
+        complete(status);
+        return status;
+    }
+};
+
 struct Session {
     Switch change{};
+    ViewChanges view_changes{};
     NativeReturn native_return{};
     std::atomic<bool> borrowed{};
     std::atomic<bool> missed_deadline{};

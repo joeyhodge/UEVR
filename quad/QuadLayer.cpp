@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include "QuadLayer.hpp"
@@ -87,39 +88,40 @@ bool LayerScope::prepare(const std::filesystem::path& directory) noexcept try {
     return true;
 } catch (...) { return false; }
 
-bool LayerScope::discover() const {
-    if (!owns_path() || !unset(L"XR_ENABLE_API_LAYERS")) { return false; }
+LayerSupport LayerScope::discover() const {
+    if (!owns_path() || !unset(L"XR_ENABLE_API_LAYERS")) { return {}; }
     std::array<XrApiLayerProperties, 64> layers{};
     layers.fill({XR_TYPE_API_LAYER_PROPERTIES});
     uint32_t count{};
     if (xrEnumerateApiLayerProperties(uint32_t(layers.size()), &count, layers.data()) != XR_SUCCESS ||
-        count > layers.size()) { return false; }
+        count > layers.size()) { return {}; }
     unsigned matches{};
     for (uint32_t i=0; i<count; ++i) {
-        if (layers[i].layerName == std::string_view(layer_name)) {
-            if (layers[i].layerVersion != 1) { return false; }
+        if (std::strncmp(layers[i].layerName, layer_name, sizeof(layers[i].layerName)) == 0) {
+            if (layers[i].layerVersion != 1) { return {}; }
             ++matches;
         }
     }
-    if (matches != 1) { return false; }
+    if (matches != 1) { return {}; }
     std::array<XrExtensionProperties, 16> extensions{};
     extensions.fill({XR_TYPE_EXTENSION_PROPERTIES});
     if (xrEnumerateInstanceExtensionProperties(layer_name, uint32_t(extensions.size()), &count, extensions.data()) != XR_SUCCESS ||
-        count > extensions.size()) { return false; }
-    return std::count_if(extensions.begin(), extensions.begin()+count, [](const auto& ext) {
-        return std::string_view(ext.extensionName) == XR_VARJO_QUAD_VIEWS_EXTENSION_NAME && ext.extensionVersion == 1;
-    }) == 1;
+        count > extensions.size()) { return {}; }
+    return support(std::span{extensions}.first(count));
 }
 
 std::optional<Candidate> create_candidate(LayerScope& scope, const XrInstanceCreateInfo& stereo, bool simulator) {
     struct Restore { LayerScope& scope; ~Restore() { scope.reset(); } } restore{scope};
     std::array<const char*,64> extensions{};
     if (stereo.enabledApiLayerCount || !stereo.enabledExtensionNames ||
-        stereo.enabledExtensionCount >= extensions.size() || !scope.discover()) { return {}; }
+        stereo.enabledExtensionCount >= extensions.size()) { return {}; }
+    const auto supported = scope.discover();
+    if (!supported.quad || stereo.enabledExtensionCount + 1u + unsigned(supported.view_changes) > extensions.size()) { return {}; }
     bool direct{};
     for (uint32_t i=0; i<stereo.enabledExtensionCount; ++i) {
         const auto name = stereo.enabledExtensionNames[i];
-        if (!name || std::string_view(name).starts_with("XR_VARJO_")) { return {}; }
+        if (!name || std::string_view(name).starts_with("XR_VARJO_") ||
+            std::string_view(name) == view_change_name) { return {}; }
         direct |= std::string_view(name) == "XR_KHR_D3D12_enable";
         extensions[i] = name;
     }
@@ -135,8 +137,10 @@ std::optional<Candidate> create_candidate(LayerScope& scope, const XrInstanceCre
         info.enabledApiLayerNames = &layer_name;
     }
     extensions[info.enabledExtensionCount++] = XR_VARJO_QUAD_VIEWS_EXTENSION_NAME;
+    if (supported.view_changes) { extensions[info.enabledExtensionCount++] = view_change_name; }
     info.enabledExtensionNames = extensions.data();
     Candidate c{};
+    c.view_changes = supported.view_changes;
     const auto created = xrCreateInstance(&info, &c.instance);
     if (simulator) {
         char value[128]{};

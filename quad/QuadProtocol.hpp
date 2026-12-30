@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include "QuadPolicy.hpp"
 
@@ -21,6 +22,36 @@ using Config = std::array<XrViewConfigurationView, 4>;
 using Views = std::array<XrView, 4>;
 using Atlas = std::array<Rect, 4>;
 using Matrix = std::array<double, 16>;
+
+// XR_EXT_view_configuration_views_change v1 (Khronos OpenXR registry).
+// The pinned loader headers predate this event-only extension. Keep its
+// wire ABI local to the pilot instead of changing the normal loader.
+#ifdef XR_EXT_view_configuration_views_change
+constexpr auto view_change_name = XR_EXT_VIEW_CONFIGURATION_VIEWS_CHANGE_EXTENSION_NAME;
+constexpr auto view_change_type = XR_TYPE_EVENT_DATA_VIEW_CONFIGURATION_VIEWS_CHANGED_EXT;
+using ViewChangeEvent = XrEventDataViewConfigurationViewsChangedEXT;
+#else
+constexpr auto view_change_name = "XR_EXT_view_configuration_views_change";
+constexpr auto view_change_type = static_cast<XrStructureType>(1000839000);
+struct ViewChangeEvent {
+    XrStructureType type;
+    const void* next;
+    XrSystemId systemId;
+    XrViewConfigurationType viewConfigurationType;
+};
+#endif
+
+struct LayerSupport { bool quad{}, view_changes{}; };
+LayerSupport support(std::span<const XrExtensionProperties> properties);
+bool view_change_for(const XrEventDataBuffer& event, XrSystemId system);
+
+struct ViewScale {
+    int wide{100}, focus{100};
+    bool operator==(const ViewScale&) const = default;
+    bool valid() const { return wide >= 50 && wide <= 100 && focus >= 50 && focus <= 100; }
+};
+std::optional<Config> scaled_views(const Config& original, ViewScale scale);
+bool compatible_views(const Config& original, const Config& changed);
 
 struct Sample {
     uint64_t epoch{}, serial{};
@@ -46,7 +77,8 @@ struct Runtime {
 };
 
 std::optional<Config> query(const Runtime& api, XrInstance instance, XrSystemId system);
-std::optional<Atlas> pack(const Config& config, uint32_t width, uint32_t height);
+std::optional<Atlas> pack(const Config& config, uint32_t width, uint32_t height,
+                          const Config* changed = nullptr);
 bool valid(const Views& views, XrViewStateFlags flags);
 std::optional<Matrix> projection(const XrFovf& fov, double near_plane);
 bool locate(const Runtime& api, XrSession session, XrSpace view, XrSpace stage, XrTime time,

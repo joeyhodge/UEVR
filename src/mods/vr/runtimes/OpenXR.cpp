@@ -436,6 +436,50 @@ void emit_openxr_state_probes(OpenXR* openxr, const char* context) {
 }
 }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+void OpenXR::draw_quad_scales() {
+    using namespace uevr::quadview;
+    auto& views = quad->view_changes;
+    const bool pending = views.pending.load();
+    if (views.enabled) {
+        ImGui::TextWrapped("Live view sizes are supplied by the OpenXR layer.");
+    } else if (quad->submits.load()) {
+        const auto epoch = quad->lifecycle.epoch();
+        const auto current = views.applied.load();
+        if (quad_edit_epoch != epoch) {
+            quad_edit_epoch = epoch;
+            quad_edit_scale = current;
+        }
+        if (pending) { ImGui::TextDisabled("Waiting for a frame boundary to update the view sizes."); }
+        else { ImGui::TextWrapped("This session: wide %d%%, focus %d%%. Brief pauses possible.", current.wide, current.focus); }
+        ImGui::BeginDisabled(pending);
+        ImGui::SliderInt("Wide scale", &quad_edit_scale.wide, 50, 100, "%d%%");
+        ImGui::SliderInt("Focus scale", &quad_edit_scale.focus, 50, 100, "%d%%");
+        ImGui::BeginDisabled(!quad_edit_scale.valid() || quad_edit_scale == current);
+        if (ImGui::Button("Apply view scales")) { views.request(quad_edit_scale); }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Reset to 100%")) {
+            quad_edit_scale = {};
+            if (current != quad_edit_scale) { views.request(quad_edit_scale); }
+        }
+        ImGui::EndDisabled();
+    }
+    switch (views.result.load()) {
+    case ViewUpdate::no_space:
+        ImGui::TextWrapped("The new views do not fit. Previous sizes retained. Resize the full target in Native.");
+        break;
+    case ViewUpdate::invalid:
+        ImGui::TextWrapped("Could not verify all four sizes. Previous layout retained.");
+        break;
+    case ViewUpdate::busy:
+        ImGui::TextWrapped("Renderer busy. Previous layout retained.");
+        break;
+    default: break;
+    }
+}
+#endif
+
 void OpenXR::on_draw_ui() {
     ImGui::SetNextItemOpen(true, ImGuiCond_Once);
     if (ImGui::TreeNode("OpenXR Options")) {
@@ -453,6 +497,7 @@ void OpenXR::on_draw_ui() {
                 quad->change.phase() == uevr::quadview::Change::idle) {
                 ImGui::TextWrapped("Resize the full target in Native, then switch back under VR > Unreal.");
                 if (ImGui::Button("Return to Native to resize")) { quad->change.request(false); }
+                else { draw_quad_scales(); }
             } else {
                 ImGui::TextWrapped("Resolution Scale requires a stable Native session. See VR > Unreal.");
             }
@@ -1968,6 +2013,12 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             callback(&edb);
         }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (quad && quad->view_changes.enabled && instance == quad->prepared_instance &&
+            system == quad->prepared_system && (quad_active() || quad->change.phase() != uevr::quadview::Change::idle)) {
+            quad->view_changes.observe(edb, system);
+        }
+#endif
         if (bh->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             this->frame_controller_profiles.invalidate();
         }

@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace uevr::quadview {
 namespace {
 constexpr auto valid_flags = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
 
 bool usable(const XrViewConfigurationView& v) {
-    return v.type == XR_TYPE_VIEW_CONFIGURATION_VIEW &&
+    return v.type == XR_TYPE_VIEW_CONFIGURATION_VIEW && !v.next &&
         v.recommendedImageRectWidth >= 64 && v.recommendedImageRectWidth <= 16384 &&
         v.recommendedImageRectHeight >= 64 && v.recommendedImageRectHeight <= 16384 &&
         v.recommendedImageRectWidth <= v.maxImageRectWidth &&
@@ -38,6 +39,30 @@ bool same_rotation(const XrQuaternionf& a, const XrQuaternionf& b) {
 }
 } // namespace
 
+LayerSupport support(std::span<const XrExtensionProperties> properties) {
+    unsigned quad{}, change{};
+    for (const auto& ext : properties) {
+        const auto* end = std::find(std::begin(ext.extensionName), std::end(ext.extensionName), '\0');
+        if (ext.type != XR_TYPE_EXTENSION_PROPERTIES || end == std::end(ext.extensionName)) { return {}; }
+        const std::string_view name{ext.extensionName, size_t(end - ext.extensionName)};
+        if (name == XR_VARJO_QUAD_VIEWS_EXTENSION_NAME) {
+            if (ext.extensionVersion != 1) { return {}; }
+            ++quad;
+        } else if (name == view_change_name) {
+            change += ext.extensionVersion == 1 ? 1 : 2;
+        }
+    }
+    return {quad == 1, quad == 1 && change == 1};
+}
+
+bool view_change_for(const XrEventDataBuffer& event, XrSystemId system) {
+    if (!system || event.type != view_change_type) { return false; }
+    ViewChangeEvent change{};
+    static_assert(sizeof(change) <= sizeof(event));
+    std::memcpy(&change, &event, sizeof(change));
+    return change.systemId == system && change.viewConfigurationType == configuration;
+}
+
 std::optional<Config> query(const Runtime& api, XrInstance instance, XrSystemId system) {
     std::array<XrViewConfigurationType, 32> types{};
     uint32_t count{};
@@ -55,10 +80,38 @@ std::optional<Config> query(const Runtime& api, XrInstance instance, XrSystemId 
     return cfg;
 }
 
-// Respect all four independent recommendations, fit into the existing single-slice target.
-// Quantize down for Unreal's scene buffer alignment. Never enlarge the headset target.
-std::optional<Atlas> pack(const Config& cfg, uint32_t width, uint32_t height) {
+std::optional<Config> scaled_views(const Config& original, ViewScale scale) {
+    if (!scale.valid()) { return {}; }
+    auto changed = original;
+    for (size_t i = 0; i < changed.size(); ++i) {
+        auto& v = changed[i];
+        if (!usable(v)) { return {}; }
+        const auto percent = uint32_t(i < 2 ? scale.wide : scale.focus);
+        v.recommendedImageRectWidth = v.recommendedImageRectWidth * percent / 100;
+        v.recommendedImageRectHeight = v.recommendedImageRectHeight * percent / 100;
+        if (!usable(v)) { return {}; }
+    }
+    return changed;
+}
+
+bool compatible_views(const Config& original, const Config& changed) {
+    for (size_t i = 0; i < original.size(); ++i) {
+        const auto& a = original[i];
+        const auto& b = changed[i];
+        if (!usable(b) || a.maxImageRectWidth != b.maxImageRectWidth ||
+            a.maxImageRectHeight != b.maxImageRectHeight ||
+            a.maxSwapchainSampleCount != b.maxSwapchainSampleCount ||
+            a.recommendedSwapchainSampleCount != b.recommendedSwapchainSampleCount) { return false; }
+    }
+    return true;
+}
+
+// Preserve the session's initial density. Otherwise changing the wide
+// recommendation could also resize the focus pair or undo a uniform shrink.
+std::optional<Atlas> pack(const Config& cfg, uint32_t width, uint32_t height, const Config* changed) {
     if (width > 16384 || height > 16384 || !std::all_of(cfg.begin(), cfg.end(), usable)) { return {}; }
+    if (changed && !compatible_views(cfg, *changed)) { return {}; }
+    const auto& views = changed ? *changed : cfg;
     const auto w = [&](int i) { return cfg[i].recommendedImageRectWidth; };
     const auto h = [&](int i) { return cfg[i].recommendedImageRectHeight; };
     const double scale = std::min({1., double(width) / std::max(w(0)+w(1),w(2)+w(3)),
@@ -68,8 +121,8 @@ std::optional<Atlas> pack(const Config& cfg, uint32_t width, uint32_t height) {
         auto& s = slots[i];
         s.x = (i & 1) ? slots[i-1].w : 0;
         s.y = i < 2 ? 0 : std::max(slots[0].h, slots[1].h);
-        s.w = uint32_t(scale*w(i)) & ~7u;
-        s.h = uint32_t(scale*h(i)) & ~7u;
+        s.w = uint32_t(scale*views[i].recommendedImageRectWidth) & ~7u;
+        s.h = uint32_t(scale*views[i].recommendedImageRectHeight) & ~7u;
         if (s.w < 64 || s.h < 64 || !s.inside(width,height)) { return {}; }
     }
     return slots;

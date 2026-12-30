@@ -49,6 +49,12 @@ actor filters or LOD edits.
   **Return to Native to resize**, adjust the slider once Native is ready, then switch back in
   **VR > Unreal** after the replacement target is verified. No reinjection is required.
   The separate **Reinitialize Runtime** action requires restarting the game while the layer is prepared.
+- **VR > Runtime > OpenXR Options** shows the actual wide and focus dimensions for each eye.
+  With the pinned 2.0.1 layer, **Wide scale** and **Focus scale** reduce each pair independently
+  to 50-100% of its initial recommendation. Click **Apply view scales** once after adjusting.
+  **Reset to 100%** undoes both changes. They are temporary and reset when leaving Quad.
+  Changing pixel count can briefly stall the engine. It does not change field of view,
+  the full target, sharpening, gaze, exposure or the underlying OpenXR session.
 - **Desktop Spectator View** can stay enabled. During Quad, **Desktop Spectator Eye** chooses
   the left or right wide view (Auto: right), center-cropped to the desktop aspect ratio. This is
   the scene, not a copy of the layer's final focus composite or separate UI. Native resumes
@@ -89,12 +95,20 @@ requires the original located pose to be within one period ahead or two periods 
 runtime's display time. The first unverified frames after a switch can therefore be withheld;
 the submitted/withheld counts in VR > Unreal are not a headset FPS counter.
 
-The fixed-focus layout is cached until dimensions or recommendations change. This build
-does not enable live resolution events or speak a private settings IPC protocol. Changing
-resolution inside a running session is separate from changing the primary view configuration.
-Settings and composition belong to the layer. A future integration must verify extension
-support, filter notifications by system and configuration, and replace all four recommendations
-together at a frame boundary, after retiring any work using the previous layout.
+The embedded layer must advertise [XR_EXT_view_configuration_views_change v1](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/extensions/ext/ext_view_configuration_views_change.adoc)
+itself to replace these temporary controls with layer-driven sizing. The current pinned
+archive does **not** advertise it. A future layer needs separate review, updated package
+hashes and an integration test. No private settings IPC is assumed. Layer composition,
+blending and sharpening remain the layer's responsibility.
+
+On a matching event the presentation owner re-queries all four recommendations, not the
+stereo pair. Duplicate events are coalesced. We retain the session's original pixel density
+and fit aligned rectangles inside the existing atlas. Bad counts, different limits, unsupported
+sample counts or oversized layouts retain the previous sizes. A valid change takes effect
+on the next pose sample, not halfway through an Unreal Draw. Queued frames can only submit
+with their own original rectangles and matching poses. No swapchain is resized or destroyed.
+The event path is covered by mock OpenXR tests; the manual controls exercise the same layout
+handoff with the pinned layer.
 
 Pilot builds also serialize installation and removal on shared SafetyHook pages. This lock
 is separate from the exception handler and is not taken by the draw or presentation callbacks.

@@ -3241,6 +3241,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 m_openxr->system = c->system;
                 trial->prepared_instance = c->instance;
                 trial->prepared_system = c->system;
+                trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
             trial->candidate = false; // Begin in Native. Only the user may request a four-view session.
                 // m_quad_attempted admits one attachment per VR lifetime.
@@ -8734,14 +8735,15 @@ void VR::service_quad_switch() {
     }
     const auto phase = change.phase();
     if (phase == Change::failed) { return; }
+    auto& views = trial.view_changes;
     if (phase == Change::idle) {
         if (!trial.native_return.ticket()) { trial.drain_attempts = 0; }
         else if (xr.frame_state.shouldRender && ++trial.drain_attempts > 600) {
             fail("No fresh Native frame after session change");
         }
-        return;
-    }
-    if (++trial.drain_attempts > 600) {
+        if (!views.due() || !trial.active() || !trial.submits.load()) { return; }
+        if (++views.attempts > 120) { views.complete(uevr::quadview::ViewUpdate::busy); return; }
+    } else if (++trial.drain_attempts > 600) {
         if (change.requested()) {
             change.leaving(false);
             trial.drain_attempts = 0;
@@ -8752,7 +8754,7 @@ void VR::service_quad_switch() {
         return;
     }
     // STOPPING, EXITING and READY are driven by xrPollEvent, not by Present.
-    if (!change.requested() && phase != Change::drained) { return; }
+    if (phase != Change::idle && !change.requested() && phase != Change::drained) { return; }
     if (m_native_openxr_async_worker.busy()) { return; }
     std::unique_lock reset{m_reinitialize_mtx, std::try_to_lock};
     if (!reset) { return; }
@@ -8775,6 +8777,29 @@ void VR::service_quad_switch() {
     const auto& hook = g_framework->get_d3d12_hook();
     const bool binding_ok = hook && graphics.binding.device && graphics.binding.queue &&
         graphics.binding.device == hook->get_device() && graphics.binding.queue == hook->get_command_queue();
+    if (phase == Change::idle) {
+        // Use the session switch leases, but never replace or release a GPU
+        // object here. Earlier copies keep their own allocator and fences.
+        constexpr auto index = uint32_t(runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE);
+        const auto ctx = graphics.contexts.find(index);
+        const auto chain = xr.swapchains.find(index);
+        const auto width = get_hmd_width(), height = get_hmd_height();
+        if (!binding_ok || !xr.session_ready || !xr.session || !trial.active() || trial.suspended.load() ||
+            xr.instance != trial.prepared_instance || xr.system != trial.prepared_system ||
+            !width || width > 8192 || !height || height > 16384 ||
+            ctx == graphics.contexts.end() || !ctx->second.quad || ctx->second.quad->fault ||
+            chain == xr.swapchains.end() || !chain->second.handle ||
+            chain->second.width != int32_t(width * 2) || chain->second.height != int32_t(height)) {
+            views.complete(uevr::quadview::ViewUpdate::invalid);
+            return;
+        }
+        const auto& image = ctx->second.quad->access;
+        if (image.acquired || image.release_pending || image.failed) { return; }
+        const auto status = views.apply(trial.journal, uevr::quadview::loader(), xr.instance, xr.system, width * 2, height);
+        spdlog::info("[QuadViews] {} view update result={} target={}x{}",
+            views.enabled ? "OpenXR" : "Manual", int(status), width * 2, height);
+        return;
+    }
     if (change.requested()) {
         trial.drain_attempts = 0;
         const bool to_quad = phase == Change::to_quad;
@@ -8809,6 +8834,7 @@ void VR::service_quad_switch() {
         }
         const auto result = xrRequestExitSession(xr.session);
         const bool exiting = change.leaving(result == XR_SUCCESS);
+        if (exiting) { views.reset(); }
         if (exiting && cfg) {
             trial.missed_deadline.store(false);
             trial.journal.configure(*cfg);
@@ -9159,6 +9185,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
         m_2d_screen_mode->draw("2D Screen Mode");
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (get_runtime()->is_openxr() && m_openxr->quad_active()) {
+            if (const auto layout = m_openxr->quad->journal.layout()) {
+                const auto& v = *layout;
+                ImGui::Text("Wide L/R:  %u x %u / %u x %u", v[0].w, v[0].h, v[1].w, v[1].h);
+                ImGui::Text("Focus L/R: %u x %u / %u x %u", v[2].w, v[2].h, v[3].w, v[3].h);
+            } else { ImGui::TextDisabled("Waiting for the four-view layout\n "); }
+        } else
+#endif
         ImGui::TextWrapped("Render Resolution (per-eye): %d x %d", get_runtime()->get_width(), get_runtime()->get_height());
         ImGui::TextWrapped("Total Render Resolution: %d x %d", get_runtime()->get_width() * 2, get_runtime()->get_height());
 

@@ -262,6 +262,9 @@ public:
     static inline XrInstance instance{XR_NULL_HANDLE};
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::shared_ptr<uevr::quadview::Session> quad{};
+    uint64_t quad_edit_epoch{};
+    uevr::quadview::ViewScale quad_edit_scale{};
+    void draw_quad_scales();
     bool quad_active() const { return quad && quad->active(); }
     uevr::quadview::Input pilot_input() const {
         return uevr::quadview::Input{quad ? &quad->change : nullptr};

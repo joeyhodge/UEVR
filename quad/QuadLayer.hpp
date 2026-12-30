@@ -15,7 +15,7 @@ public:
     LayerScope& operator=(const LayerScope&) = delete;
 
     bool prepare(const std::filesystem::path& directory) noexcept;
-    bool discover() const;
+    LayerSupport discover() const;
     void reset() noexcept;
     bool owns_path() const noexcept;
 private:
@@ -26,6 +26,7 @@ struct Candidate {
     XrInstance instance{};
     XrSystemId system{};
     Config config{};
+    bool view_changes{};
 };
 const Runtime& loader();
 // Only returns an instance after exact layer, system, configuration and size checks.
