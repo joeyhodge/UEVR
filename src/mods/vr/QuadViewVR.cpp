@@ -293,8 +293,8 @@ void VR::draw_quad_view_ui() {
     const ImVec4 good{0.4f, 0.9f, 0.4f, 1.0f};
 
     if (m_quad_view_instancing.load() == uevr::quadview::Instancing::On) {
-        ImGui::TextWrapped("This game draws its views in pairs (instanced stereo), so the sharp area can differ in brightness "
-            "from the rest. If it does, use Freeze auto-exposure.");
+        ImGui::TextColored(warn, "Quad View is experimental in this game: it draws its views in pairs (instanced stereo).\nScenery may flicker or go missing; if it does, use Native Stereo.");
+        ImGui::TextDisabled("If the sharp area differs in brightness from the rest, use Freeze auto-exposure.");
     }
     if (m_extreme_compat_mode->value()) {
         ImGui::TextColored(warn, "Quad View is off: Extreme Compatibility Mode renders one view at a time.");

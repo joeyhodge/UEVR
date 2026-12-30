@@ -479,8 +479,13 @@ The game then stopped with "Missing uniform buffer ... stage SF_Vertex" for many
 shaders, most likely because they were compiled for instanced stereo.
 
 **Fix.** Leave it on and give Unreal two pairs: both left views are primaries.
-The sharp pair then has its own exposure; *Freeze auto-exposure* evens it out. Not
-tested in a headset yet.
+The sharp pair then has its own exposure; *Freeze auto-exposure* evens it out.
+
+**Still open.** The crash is gone, but in Assetto Corsa Rally trees in the wide
+views flicker black and scenery goes missing, with UEVR's own output and with the
+Quad-Views-Foveated layer. The cause is not known. That engine also has its own
+triple-stereo code. The panel calls Quad View experimental in such games; use
+Native Stereo there.
 
 The same game also asks for a view with an index of 2 of its own.
 `ExtraViewFilter` keeps it apart from Quad View's left sharp view.
