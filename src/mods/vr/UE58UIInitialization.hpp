@@ -64,6 +64,7 @@ public:
         const uint64_t generation;
         const uint32_t width, height;
         std::shared_ptr<Owner> owner{};
+        bool recovery_requested{}; // Only accessed under m_gate.
         Request(uint64_t serial, uint32_t w, uint32_t h) : generation{serial}, width{w}, height{h} {}
     };
     using Ticket = std::shared_ptr<Request>;
@@ -75,7 +76,7 @@ public:
 
     std::shared_ptr<const Request> try_retain_published(uint32_t width, uint32_t height) const {
         std::unique_lock lock{m_gate, std::try_to_lock};
-        if (!lock || m_state.stage != Stage::Published || !m_current ||
+        if (!lock || m_state.stage != Stage::Published || !m_current || m_current->recovery_requested ||
             m_current->width != width || m_current->height != height)
         {
             return {};
@@ -83,9 +84,23 @@ public:
         return m_current;
     }
 
+    // Present may reject one published resource, but must not tear down an
+    // engine target or cancel a newer publication from the submission thread.
+    bool request_recovery(uint64_t generation, uint64_t now) {
+        std::unique_lock lock{m_gate, std::try_to_lock};
+        if (!lock || !generation || !m_current || m_state.stage != Stage::Published ||
+            m_current->generation != generation || m_current->recovery_requested || now < m_next_recovery_ms) {
+            return false;
+        }
+        m_current->recovery_requested = true;
+        m_state.reason = "waiting for dedicated UI recovery";
+        m_next_recovery_ms = now + retry_delay_ms;
+        return true;
+    }
+
     bool pending() const {
         std::scoped_lock lock{m_gate};
-        return m_current != nullptr && m_state.stage != Stage::Published;
+        return m_current != nullptr && (m_state.stage != Stage::Published || m_current->recovery_requested);
     }
 
     Ticket begin(uint32_t width, uint32_t height, Source source, uint64_t now) {
@@ -209,16 +224,18 @@ public:
     }
 
     template<class Predicate, class Mutation>
-    bool cancel_if(Predicate&& should_cancel, const char* reason, Mutation&& mutate_target) {
+    bool cancel_if(Predicate&& should_cancel, const char* reason, Mutation&& mutate_target,
+        bool consume_recovery = false) {
         Ticket retired;
         {
             std::scoped_lock lock{m_gate};
-            if (!should_cancel()) return false;
+            const bool recover = consume_recovery && m_current && m_current->recovery_requested;
+            if (!should_cancel() && !recover) return false;
             retired = std::move(m_current);
             m_next_creation_ms = 0;
             if (m_state.engaged) {
                 m_state.stage = Stage::Cancelled;
-                m_state.reason = reason;
+                m_state.reason = recover ? "dedicated UI recovery" : reason;
             }
             mutate_target();
         }
@@ -239,7 +256,7 @@ private:
     mutable std::mutex m_gate{};
     Ticket m_current{};
     Snapshot m_state{};
-    uint64_t m_serial{}, m_next_creation_ms{}, m_round_started_ms{};
+    uint64_t m_serial{}, m_next_creation_ms{}, m_round_started_ms{}, m_next_recovery_ms{};
 };
 
 } // namespace uevr::ue58_ui
