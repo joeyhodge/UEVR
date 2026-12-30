@@ -499,6 +499,32 @@ constexpr bool should_reuse_bodycam_primary_pre_exposure(
         primary.observation == secondary.observation - 1;
 }
 
+// Which view a stereo hook call is about, from the index the engine passed.
+enum class StereoView : uint8_t {
+    ByHistory, // the numbering must be inferred from the calls seen so far
+    LeftEye,
+    RightEye,
+    NotAnEye,  // an extra view the game added
+};
+
+struct StereoViewInputs {
+    int32_t index{};
+    bool ue5{};             // UE5 (double precision) passes a zero-based view index
+    bool one_eye_per_frame{}; // AFR and Synchronized Sequential pick the eye by frame
+    bool other_numbering{}; // UEVR's own one-based calls, or a title with its own rule
+};
+
+// UE4 passes the stereo pass (0 full, 1 left, 2 right), so there an index of 2
+// means 0 is not an eye. In UE5 the eyes are always 0 and 1, whatever other
+// index turns up: Assetto Corsa Rally (UE5.6) also passes 2.
+constexpr StereoView classify_stereo_view(const StereoViewInputs& in) noexcept {
+    if (!in.ue5 || in.one_eye_per_frame || in.other_numbering || in.index < 0) {
+        return StereoView::ByHistory;
+    }
+    return in.index == 0 ? StereoView::LeftEye :
+        in.index == 1 ? StereoView::RightEye : StereoView::NotAnEye;
+}
+
 struct UE58RenderPoseFallbackInputs {
     bool exact_ue58{};
     bool d3d12{};

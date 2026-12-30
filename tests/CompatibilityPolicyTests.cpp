@@ -921,6 +921,23 @@ void test_stalker2_lazy_ghost_bootstrap() {
         "leaving Synced must restore the legacy prerequisite, not leak the lazy capability into Native");
 }
 
+void test_stereo_view_numbering() {
+    using namespace uevr::vr_compatibility;
+    const auto ue5 = [](int32_t index) { return classify_stereo_view({.index = index, .ue5 = true}); };
+
+    expect(ue5(0) == StereoView::LeftEye && ue5(1) == StereoView::RightEye, "UE5 eyes are view 0 and 1");
+    expect(ue5(2) == StereoView::NotAnEye && ue5(3) == StereoView::NotAnEye, "a further UE5 view is not an eye");
+    expect(ue5(0) == StereoView::LeftEye, "view 0 is still the left eye after an index of 2");
+    expect(ue5(-1) == StereoView::ByHistory, "a UE5 mono pass keeps its own handling");
+    for (int32_t index = -1; index < 4; ++index) {
+        expect(classify_stereo_view({.index = index}) == StereoView::ByHistory, "UE4 numbering is unchanged");
+        expect(classify_stereo_view({.index = index, .ue5 = true, .one_eye_per_frame = true}) == StereoView::ByHistory,
+            "AFR and Synchronized Sequential are unchanged");
+        expect(classify_stereo_view({.index = index, .ue5 = true, .other_numbering = true}) == StereoView::ByHistory,
+            "one-based calls are unchanged");
+    }
+}
+
 void test_ue58_render_pose_fallback() {
     using namespace uevr::vr_compatibility;
 
@@ -2748,6 +2765,7 @@ int main(int argc, char** argv) {
     test_borderlands4_slate_inputs();
     test_ghost_bootstrap_projection_readiness();
     test_stalker2_lazy_ghost_bootstrap();
+    test_stereo_view_numbering();
     test_ue58_render_pose_fallback();
     test_bodycam_owned_texture_layout();
     test_hellraiser_owned_capture_layout();

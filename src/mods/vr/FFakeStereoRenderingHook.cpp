@@ -32556,6 +32556,27 @@ bool FFakeStereoRenderingHook::is_stereo_enabled(FFakeStereoRendering* stereo) {
     return result;
 }
 
+// Which view a stereo hook call is about. In UE5 the eyes are always 0 and 1.
+static uevr::vr_compatibility::StereoView classify_stereo_view_call(int32_t index, bool one_based_call = false) {
+    return uevr::vr_compatibility::classify_stereo_view({
+        .index = index,
+        .ue5 = g_hook->has_double_precision(),
+        .one_eye_per_frame = VR::get()->is_using_afr(),
+        .other_numbering = one_based_call || medium_is_current_game() || uevr::nascar::is_target(),
+    });
+}
+
+// Logs the first call with each view index and the game code it came from.
+static void log_first_stereo_view_index(std::atomic<uint32_t>& seen, const char* what, int32_t index, uintptr_t caller) {
+    const uint32_t bit = 1u << std::clamp(index + 1, 0, 31);
+    if ((seen.load(std::memory_order_relaxed) & bit) != 0 || (seen.fetch_or(bit) & bit) != 0) {
+        return;
+    }
+    const auto module = utility::get_module_within(caller);
+    SPDLOG_INFO("[StereoIndex] first {} call for view index {} from {:x} (module offset {:x})", what, index, caller,
+        module ? caller - (uintptr_t)*module : 0);
+}
+
 // The view index (0..3) of a stereo hook call, or -1 when Quad View is not
 // running or the call is not one of the four views. UE5 hands the hooks the
 // view index (INDEX_NONE = -1 for a mono pass); UE4 hands them the stereo
@@ -32644,8 +32665,16 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     static thread_local uevr::quadview::CallOrder quad_rect_order{};
     const int32_t quad_index = resolve_quad_view_index(index, quad_rect_order);
     const bool quad_view = quad_index >= 0;
+    static std::atomic<uint32_t> seen_indices{};
+    log_first_stereo_view_index(seen_indices, "AdjustViewRect", index, (uintptr_t)_ReturnAddress());
 
-    if (quad_view) {
+    using uevr::vr_compatibility::StereoView;
+    const auto stereo_view = classify_stereo_view_call(index);
+    if (!quad_view && stereo_view == StereoView::NotAnEye) {
+        return; // leave the game's own rectangle
+    }
+
+    if (quad_view || stereo_view != StereoView::ByHistory) {
         // Leave the stereo index detection untouched for when Quad View is turned off.
     } else if (!medium_one_based_eye_pass) {
         if (index == 2) {
@@ -32705,7 +32734,9 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
 
     *w = *w / 2;
 
-    const auto true_index = medium_one_based_eye_pass
+    const auto true_index = stereo_view != StereoView::ByHistory
+        ? (stereo_view == StereoView::RightEye ? 1 : 0)
+        : medium_one_based_eye_pass
         ? index - 1
         : (index_starts_from_one ? ((index + 1) % 2) : (index % 2));
 
@@ -32778,6 +32809,20 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         return;
     }
 
+    using uevr::vr_compatibility::StereoView;
+    // UEVR's own calls (SceneView compatibility) pass 1 and 2. Once there has been
+    // one, keep inferring the numbering, as that mode relies on it.
+    static bool manual_calls_seen = false;
+    manual_calls_seen |= g_hook->m_inside_manual_view_offset;
+    const auto stereo_view = classify_stereo_view_call(view_index, manual_calls_seen);
+    if (!g_hook->m_inside_manual_view_offset) {
+        static std::atomic<uint32_t> seen_indices{};
+        log_first_stereo_view_index(seen_indices, "CalculateStereoViewOffset", view_index, (uintptr_t)_ReturnAddress());
+    }
+    if (!quad_view && stereo_view == StereoView::NotAnEye) {
+        return; // no head pose for a view that is not an eye
+    }
+
     if (medium_one_based_eye_pass && (view_index < 1 || view_index > 2)) {
         vr->set_world_to_meters(world_to_meters);
         return;
@@ -32797,14 +32842,14 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
     }
 
     // This is eSSP_FULL, we don't care. It will cause the view to become monoscopic if we do anything.
-    if (!quad_view && index_was_ever_two && view_index == 0 && !synced_ue56_zero_view_is_eye) {
+    if (!quad_view && stereo_view == StereoView::ByHistory && index_was_ever_two && view_index == 0 && !synced_ue56_zero_view_is_eye) {
         SPDLOG_INFO_ONCE("calculate stereo view offset called with view index 0 after 2, ignoring.");
         return;
     }
 
     vr->set_world_to_meters(world_to_meters);
 
-    if (!medium_one_based_eye_pass && !quad_view) {
+    if (!medium_one_based_eye_pass && !quad_view && stereo_view == StereoView::ByHistory) {
         if (view_index == 2) {
             index_starts_from_one = true;
             index_was_ever_two = true;
@@ -32822,7 +32867,9 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         !g_hook->m_has_double_precision &&
         !synced_ue56_zero_view_is_eye;
 
-    auto true_index = medium_one_based_eye_pass
+    auto true_index = stereo_view != StereoView::ByHistory
+        ? (stereo_view == StereoView::RightEye ? 1 : 0)
+        : medium_one_based_eye_pass
         ? view_index - 1
         : (index_starts_from_one ? ((view_index + 1) % 2) : (view_index % 2));
     if (quad_view) {
@@ -33332,6 +33379,11 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
     static thread_local uevr::quadview::CallOrder quad_projection_order{};
     const int32_t quad_index = resolve_quad_view_index(view_index, quad_projection_order);
     const bool quad_view = quad_index >= 0; // -1: Quad View off, or a mono pass
+    static std::atomic<uint32_t> seen_indices{};
+    log_first_stereo_view_index(seen_indices, "CalculateStereoProjectionMatrix", view_index, (uintptr_t)_ReturnAddress());
+
+    using uevr::vr_compatibility::StereoView;
+    const auto stereo_view = classify_stereo_view_call(view_index);
 
     // This is eSSP_FULL, we don't care. It will cause the view to become monoscopic if we do anything.
     // or maybe we should, this could be used for WorldToScreen.
@@ -33340,7 +33392,7 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
         return out;
     }*/
 
-    if (!medium_one_based_projection_pass && !quad_view) {
+    if (!medium_one_based_projection_pass && !quad_view && stereo_view == StereoView::ByHistory) {
         if (view_index == 2) {
             index_starts_from_one = true;
             index_was_ever_two = true;
@@ -33398,7 +33450,10 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
     // SPDLOG_INFO("NearZ: {}", old_znear);
 
     if (out != nullptr) {
-        auto true_index = medium_one_based_projection_pass
+        // A view that is not an eye still needs a valid matrix: use the left eye's.
+        auto true_index = stereo_view != StereoView::ByHistory
+            ? (stereo_view == StereoView::RightEye ? 1 : 0)
+            : medium_one_based_projection_pass
             ? view_index - 1
             : (index_starts_from_one ? ((view_index + 1) % 2) : (view_index % 2));
     
