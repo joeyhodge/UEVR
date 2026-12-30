@@ -32715,7 +32715,7 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     }
 
     if (quad_view) {
-        // The layout of the frame being built; the compose reads the same
+        // The layout of the frame being built; the submit reads the same
         // frame's snapshot when it presents it.
         const auto layout = VR::get()->get_quad_view_frame_game().layout;
         const auto slot = uevr::quadview::slot_for_view(quad_index, false, VR::get()->is_quad_view_sharp_first());

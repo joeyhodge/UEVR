@@ -245,20 +245,6 @@ static void lod_offset_tests() {
     expect(latch.observe(b.data(), b.size()).has_value(), "a scaled factor is still recognised");
 }
 
-static void compose_tests() {
-    const q::Tangents rendered{-1.0, 1.0, 1.0, -1.0};
-    const q::Tangents centre{-0.3, 0.3, 0.3, -0.3};
-    auto r = q::focus_dest_rect(rendered, centre, 0, 2000, 2000);
-    expect(near(r.x, 700) && near(r.y, 700) && near(r.w, 600) && near(r.h, 600), "centred window lands in the middle");
-    const q::Tangents upper_right{0.4, 1.0, 1.0, 0.4};
-    r = q::focus_dest_rect(rendered, upper_right, 2000, 2000, 2000);
-    expect(near(r.x, 3400) && near(r.y, 0), "up-right window lands top-right of the right eye image");
-    expect(near(q::edge_alpha(0.5, 0.5, 0.2), 1.0), "the middle is fully sharp");
-    expect(near(q::edge_alpha(0.0, 0.5, 0.2), 0.0), "the edge is fully wide");
-    expect(near(q::edge_alpha(0.1, 0.5, 0.2), 0.5), "half way through the blend band is half");
-    expect(near(q::edge_alpha(0.01, 0.5, 0.0), 1.0), "no blend gives a hard edge");
-}
-
 static void order_tests() {
     const auto a = q::slot_for_view(0, false, true);
     const auto b = q::slot_for_view(1, false, true);
@@ -301,45 +287,6 @@ static void culling_tests() {
     // 10 cm object, 50 m away, 1000 px per tangent unit -> 2 px
     expect(near(q::wide_pixel_size(5.0, 5000.0, 1000.0), 2.0), "pixel size of a small far object");
     expect(q::wide_pixel_size(50.0, 20.0, 1000.0) > 1e6, "standing inside the bounds never culls");
-}
-
-static void shape_tests() {
-    using S = q::FocusShape;
-    for (double u : {0.05, 0.1, 0.3, 0.5}) {
-        expect(near(q::shape_alpha(S::RECTANGLE, u, 0.5, 0.2), q::edge_alpha(u, 0.5, 0.2)), "rectangle matches the old edge fade");
-    }
-    expect(near(q::shape_alpha(S::ELLIPSE, 0.5, 0.5, 0.2), 1.0), "ellipse centre is sharp");
-    expect(near(q::shape_alpha(S::ELLIPSE, 0.05, 0.05, 0.2), 0.0), "ellipse corner is wide");
-    expect(q::shape_alpha(S::ELLIPSE, 0.05, 0.5, 0.2) > 0.0, "ellipse side is inside the shape");
-    expect(near(q::shape_alpha(S::ROUNDED, 0.02, 0.02, 0.2), 0.0), "rounded corner is cut");
-    expect(near(q::shape_alpha(S::ROUNDED, 0.5, 0.5, 0.2), 1.0), "rounded centre is sharp");
-    expect(near(q::shape_alpha(S::ROUNDED, 0.1, 0.5, 0.2), q::edge_alpha(0.1, 0.5, 0.2)), "rounded sides fade like the rectangle");
-
-    for (int shape = 0; shape < 3; ++shape) {
-        for (bool outline : {false, true}) {
-            for (float blend : {0.0f, 0.1f, 0.25f, 0.5f}) {
-                const auto u = q::unpack_sprite_settings(q::pack_sprite_settings((S)shape, outline, blend));
-                expect((int)u.shape == shape && u.outline == outline && std::abs(u.blend - blend) < 0.002f,
-                    "sprite settings survive the layer depth packing");
-                const float packed = q::pack_sprite_settings((S)shape, outline, blend);
-                expect(packed >= 0.0f && packed < 1.0f, "packed settings stay in the depth range");
-
-                for (float sharpen : {0.0f, 0.3f, 0.7f, 1.0f}) {
-                    const auto s = q::unpack_sprite_settings(q::pack_sprite_settings(
-                        q::SpriteSettings{(S)shape, outline, blend, false, sharpen}));
-                    expect((int)s.shape == shape && s.outline == outline && !s.wide &&
-                        std::abs(s.blend - blend) < 0.002f && std::abs(s.sharpen - sharpen) < 0.01f,
-                        "sharpening survives the packing with the other settings");
-                    const float p = q::pack_sprite_settings(q::SpriteSettings{(S)shape, outline, blend, false, sharpen});
-                    expect(p >= 0.0f && p < 1.0f, "packed settings with sharpening stay in the depth range");
-                }
-            }
-        }
-    }
-
-    const auto wide = q::unpack_sprite_settings(q::pack_sprite_settings(q::SpriteSettings{S::ELLIPSE, true, 0.3f, true, 0.5f}));
-    expect(wide.wide && !wide.outline && wide.shape == S::RECTANGLE && wide.blend == 0.0f,
-        "a wide sprite ignores the sharp-area shape, outline and blend");
 }
 
 static void instanced_stereo_tests() {
@@ -385,7 +332,7 @@ static void outline_tests() {
     for (const auto& e : r) {
         const double u0 = double(e.x - view.x) / view.w, v0 = double(e.y - view.y) / view.h;
         const double u1 = double(e.x + e.w - view.x) / view.w, v1 = double(e.y + e.h - view.y) / view.h;
-        expect(q::edge_alpha(u0, v0, 0.2) > 0.999 && q::edge_alpha(u1, v1, 0.2) > 0.999, "every corner of the frame is fully opaque");
+        expect(u0 >= 0.2 && v0 >= 0.2 && u1 <= 0.8 && v1 <= 0.8, "the whole frame is inside the blend");
     }
 
     r = q::outline_rects(view, 0.2, 3, 2.0, 0.5);
@@ -425,8 +372,6 @@ int main() {
         projection_tests();
         gaze_direction_tests();
         lod_offset_tests();
-        compose_tests();
-        shape_tests();
         offset_tests();
         order_tests();
         call_order_tests();

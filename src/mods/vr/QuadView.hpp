@@ -25,7 +25,7 @@
 //   Eye tracking              Quat, gaze_to_eye_tangent
 //   Wide-view LOD             find_lod_factor_offset, LodOffsetLatch
 //   Per-frame state           FrameSnapshot, projection_from_tangents, to_angles
-//   Composition               focus_dest_rect, shapes, SpriteSettings packing
+//   Outline and culling sizes outline_rects, wide_pixel_size, pixel_share
 //
 // Where the rest lives: docs/quad-view-integration.md.
 // (std::min)/(std::max) are parenthesised so Windows.h min/max macros cannot break them.
@@ -506,10 +506,10 @@ struct LodOffsetLatch {
 // --- Per-frame state and projection ------------------------------------------
 
 // Everything that must agree between the game thread (view rects and
-// projections) and the render thread (compose and submit) for one frame: the
+// projections) and the render thread (submit) for one frame: the
 // atlas layout and the two sharp windows. It is captured once, with the frame's
 // pose sample, and both threads look it up by that frame's number, so a slider
-// drag or a gaze update between render and compose can never split them.
+// drag or a gaze update between render and submit can never split them.
 struct FrameSnapshot {
     Layout layout{};
     Tangents focus[2]{};
@@ -541,31 +541,7 @@ inline Angles to_angles(const Tangents& t) {
     return {float(std::atan(t.left)), float(std::atan(t.right)), float(std::atan(t.up)), float(std::atan(t.down))};
 }
 
-// --- Composition --------------------------------------------------------------
-// The compositor turns the atlas back into a plain stereo image: each eye's
-// wide view stretched over the whole eye image, its sharp view on top where the
-// focus window lies. Rows go down while tangents go up, hence the flip in y.
-struct RectF {
-    double x{0}, y{0}, w{0}, h{0};
-};
-
-inline RectF focus_dest_rect(const Tangents& rendered, const Tangents& focus, double eye_x0, double eye_w, double eye_h) {
-    const double sx = eye_w / rendered.width();
-    const double sy = eye_h / rendered.height();
-    return {eye_x0 + (focus.left - rendered.left) * sx, (rendered.up - focus.up) * sy, focus.width() * sx, focus.height() * sy};
-}
-
-// Alpha of the sharp view at a point of its own image (u, v in 0..1): 1 inside,
-// easing to 0 over the outer `blend` share of each side (smoothstep). This is
-// what the compose pixel shader computes; kept here so it is tested.
-inline double edge_alpha(double u, double v, double blend) {
-    const double d = (std::min)((std::min)(u, 1.0 - u), (std::min)(v, 1.0 - v));
-    if (d <= 0) return 0.0;
-    if (blend <= 0) return 1.0;
-    const double t = std::clamp(d / blend, 0.0, 1.0);
-    return t * t * (3 - 2 * t);
-}
-
+// --- Outline and culling sizes ------------------------------------------------
 // Four thin rectangles (top, bottom, left, right) framing the part of a sharp
 // view that is fully opaque after an edge blend of `blend`: whatever sits in
 // the outer blend share fades out, so a frame on the very edge would not show.
@@ -590,83 +566,6 @@ inline std::array<Rect, 4> outline_rects(const Rect& view, double blend, uint32_
 inline double wide_pixel_size(double radius, double distance, double px_per_tangent) {
     if (!(distance > radius)) return 1e9;
     return 2.0 * radius / distance * px_per_tangent;
-}
-
-// Shape of the sharp area as the compositor blends it (the sharp view itself
-// is always rendered as a rectangle).
-enum class FocusShape : int { RECTANGLE = 0, ROUNDED = 1, ELLIPSE = 2 };
-
-// Distance from (u, v) (0..1 across the sharp sprite) to the shape's edge, as
-// a share of the sprite size: 0 on the edge, 0.5 in the centre, negative
-// outside. Mirrors quad_view_compose.fx.
-inline double shape_edge_share(FocusShape shape, double u, double v) {
-    const double px = std::abs(u - 0.5) * 2.0; // 0 centre .. 1 sprite edge
-    const double py = std::abs(v - 0.5) * 2.0;
-    switch (shape) {
-    case FocusShape::ELLIPSE:
-        return (1.0 - std::sqrt(px * px + py * py)) * 0.5;
-    case FocusShape::ROUNDED: {
-        constexpr double r = 0.5; // corner radius, share of the half size
-        const double qx = px - (1.0 - r);
-        const double qy = py - (1.0 - r);
-        const double ox = (std::max)(qx, 0.0);
-        const double oy = (std::max)(qy, 0.0);
-        const double d = std::sqrt(ox * ox + oy * oy) + (std::min)((std::max)(qx, qy), 0.0) - r;
-        return -d * 0.5;
-    }
-    default:
-        return (std::min)(1.0 - px, 1.0 - py) * 0.5;
-    }
-}
-
-inline double shape_alpha(FocusShape shape, double u, double v, double blend) {
-    const double d = shape_edge_share(shape, u, v);
-    if (d <= 0) return 0.0;
-    if (blend <= 0) return 1.0;
-    const double t = std::clamp(d / blend, 0.0, 1.0);
-    return t * t * (3 - 2 * t);
-}
-
-// The compositors pass each sprite's settings through SpriteBatch's layer
-// depth (see quad_view_compose.hlsli):
-//   (code + blend * 2) / 128, code = base + 8 * sharpen level
-//   base 0..5 = shape * 2 + outline (sharp sprite), 6 = wide sprite (bicubic)
-//   sharpen level 0..10 in tenths, blend share 0..0.5
-inline constexpr float SPRITE_PACK_SCALE = 128.0f;
-inline constexpr int SPRITE_WIDE_BASE = 6;
-
-struct SpriteSettings {
-    FocusShape shape{FocusShape::RECTANGLE};
-    bool outline{false};
-    float blend{0.0f};
-    bool wide{false};     // wide view: bicubic upscale, opaque
-    float sharpen{0.0f};  // 0..1, in steps of 0.1
-};
-
-inline float pack_sprite_settings(const SpriteSettings& s) {
-    const int level = (int)std::lround(std::clamp(s.sharpen, 0.0f, 1.0f) * 10.0f);
-    const int base = s.wide ? SPRITE_WIDE_BASE : (int)s.shape * 2 + (s.outline ? 1 : 0);
-    const float b = s.wide ? 0.0f : std::clamp(s.blend, 0.0f, 0.5f) * 2.0f * 0.998f;
-    return ((float)(base + 8 * level) + b) / SPRITE_PACK_SCALE;
-}
-
-inline float pack_sprite_settings(FocusShape shape, bool outline, float blend) {
-    return pack_sprite_settings(SpriteSettings{shape, outline, blend, false, 0.0f});
-}
-
-inline SpriteSettings unpack_sprite_settings(float packed) {
-    const float v = packed * SPRITE_PACK_SCALE;
-    const float code = std::floor(v + 0.0005f);
-    SpriteSettings s{};
-    s.blend = std::clamp(v - code, 0.0f, 1.0f) * 0.5f;
-    const int c = (int)code;
-    const int level = c / 8;
-    const int base = c % 8;
-    s.sharpen = (float)level * 0.1f;
-    s.wide = base == SPRITE_WIDE_BASE;
-    s.outline = !s.wide && (base % 2) != 0;
-    s.shape = s.wide ? FocusShape::RECTANGLE : (FocusShape)(base / 2);
-    return s;
 }
 
 // Share of the eye's pixels the four views cost, versus plain stereo at

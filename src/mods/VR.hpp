@@ -557,24 +557,12 @@ public:
     // there the engine's live exposure is shared (see update_quad_view_cvars).
     bool is_quad_view_exposure_frozen() const;
     bool is_quad_view_ue4() const;
-    float get_quad_view_exposure_bias() const { return m_quad_view_exposure_bias->value(); }
     float get_quad_view_edge_blend() const { return m_quad_view_edge_blend->value(); }
-    uevr::quadview::FocusShape get_quad_view_focus_shape() const {
-        return (uevr::quadview::FocusShape)std::clamp(m_quad_view_focus_shape->value(), 0, 2);
-    }
-    bool is_quad_view_outline_enabled() const { return m_quad_view_show_outline->value(); }
-    // The outline for a frame the OpenXR layer composes: eight thin rectangles
+    // The outline of the sharp areas: eight thin rectangles
     // (four per sharp view) in pixels of a w x h swapchain image. Empty when off.
     std::vector<uevr::quadview::Rect> get_quad_view_layer_outline(uint32_t w, uint32_t h) const;
     bool is_quad_view_layer_outline_wanted() const;
-    // UEVR's own compose. Off while the OpenXR layer composes (QuadViewLayer.hpp).
-    bool is_quad_view_compositor_enabled() const {
-        return m_quad_view_compose->value() && !(m_openxr != nullptr && m_openxr->quad_layer_session.load());
-    }
-    bool is_quad_view_wide_only_debug() const { return m_quad_view_debug_wide_only->value(); }
-    bool is_quad_view_sharp_only_debug() const { return m_quad_view_debug_sharp_only->value(); }
     float get_quad_view_sharpen() const { return std::clamp(m_quad_view_sharpen->value(), 0.0f, 1.0f); }
-    bool is_quad_view_wide_bicubic() const { return m_quad_view_wide_bicubic->value(); }
 
     // Where the four views sit in the render target, from the current settings.
     // Rendering code should use the per-frame snapshot instead
@@ -586,8 +574,8 @@ public:
 
     // Quad View: the layout and sharp windows of one frame. The OpenXR runtime
     // captures them with each pose sample. The game thread (view rects and
-    // projections) reads the frame it is building; the compose and submit read
-    // the frame they present. Both are the same snapshot for the same frame, so
+    // projections) reads the frame it is building; the submit reads the frame
+    // it presents. Both are the same snapshot for the same frame, so
     // the sharp content cannot land offset from its window even when the render
     // thread runs a frame behind. Without a snapshot (startup, OpenVR) the live
     // values are used.
@@ -1551,12 +1539,6 @@ private:
         DESKTOP_MIRROR_SCENE_ONLY = 1,
     };
 
-    static const inline std::vector<std::string> s_quad_view_focus_shape_names{
-        "Rectangle",
-        "Rounded rectangle",
-        "Ellipse",
-    };
-
     static const inline std::vector<std::string> s_desktop_mirror_mode_names{
         "Full",
         "Scene Only",
@@ -1765,23 +1747,14 @@ private:
     // when this froze exposure everywhere does not keep the freeze.
     const ModToggle::Ptr m_quad_view_shared_exposure{ ModToggle::create(generate_name("QuadViewSharedExposure"), true) };
     const ModToggle::Ptr m_quad_view_freeze_exposure{ ModToggle::create(generate_name("QuadViewFreezeExposure"), false) };
-    const ModSlider::Ptr m_quad_view_exposure_bias{ ModSlider::create(generate_name("QuadViewExposureBias"), 0.5f, 2.0f, 1.0f) };
+    // Edge blend and sharpening are done by the layer, which reads them when OpenXR starts.
     const ModSlider::Ptr m_quad_view_edge_blend{ ModSlider::create(generate_name("QuadViewEdgeBlend"), 0.0f, 0.5f, 0.2f) };
     const ModToggle::Ptr m_quad_view_show_outline{ ModToggle::create(generate_name("QuadViewShowOutline"), false) };
-    // Compose through mbucchia's OpenXR API layer instead. Read when OpenXR starts.
-    const ModToggle::Ptr m_quad_view_use_layer{ ModToggle::create(generate_name("QuadViewUseLayer"), false) };
-    const ModToggle::Ptr m_quad_view_compose{ ModToggle::create(generate_name("QuadViewCompose"), true) };
-    const ModToggle::Ptr m_quad_view_debug_wide_only{ ModToggle::create(generate_name("QuadViewDebugWideOnly"), false) };
-    const ModToggle::Ptr m_quad_view_debug_sharp_only{ ModToggle::create(generate_name("QuadViewDebugSharpOnly"), false) };
     const ModToggle::Ptr m_quad_view_disable_vignette{ ModToggle::create(generate_name("QuadViewDisableVignette"), true) };
     std::optional<int> m_quad_view_saved_tonemapper_quality{};
     const ModSlider::Ptr m_quad_view_offset_x{ ModSlider::create(generate_name("QuadViewOffsetX"), -0.25f, 0.25f, 0.0f) };
     const ModSlider::Ptr m_quad_view_offset_y{ ModSlider::create(generate_name("QuadViewOffsetY"), -0.25f, 0.25f, 0.0f) };
-    const ModCombo::Ptr m_quad_view_focus_shape{ ModCombo::create(generate_name("QuadViewFocusShape"), s_quad_view_focus_shape_names, 1) };
-    // Contrast-adaptive sharpening of the sharp views in the compose (0 = off).
     const ModSlider::Ptr m_quad_view_sharpen{ ModSlider::create(generate_name("QuadViewSharpen"), 0.0f, 1.0f, 0.5f) };
-    // Bicubic (Catmull-Rom) upscaling of the wide views in the compose; off = bilinear.
-    const ModToggle::Ptr m_quad_view_wide_bicubic{ ModToggle::create(generate_name("QuadViewWideBicubic"), true) };
     // 0 = off. Objects smaller than this many pixels in the wide views are culled
     // (foliage and instanced meshes, through foliage.MinimumScreenSize).
     const ModSlider::Ptr m_quad_view_wide_min_pixels{ ModSlider::create(generate_name("QuadViewWideMinPixels"), 0.0f, 8.0f, 0.0f) };
@@ -2140,15 +2113,9 @@ public:
             *m_quad_view_wide_lod_scale,
             *m_quad_view_shared_exposure,
             *m_quad_view_freeze_exposure,
-            *m_quad_view_exposure_bias,
             *m_quad_view_edge_blend,
             *m_quad_view_show_outline,
-            *m_quad_view_compose,
-            *m_quad_view_use_layer,
-            *m_quad_view_debug_wide_only,
-            *m_quad_view_debug_sharp_only,
             *m_quad_view_disable_vignette,
-            *m_quad_view_focus_shape,
             *m_quad_view_offset_x,
             *m_quad_view_offset_y,
             *m_quad_view_wide_min_pixels,
@@ -2158,7 +2125,6 @@ public:
             *m_quad_view_ue4_keep_occlusion,
             *m_quad_view_sharp_first,
             *m_quad_view_sharpen,
-            *m_quad_view_wide_bicubic,
             *m_quad_view_fixed_width,
             *m_quad_view_fixed_height,
             *m_native_stereo_fix_preserve_secondary_pass,

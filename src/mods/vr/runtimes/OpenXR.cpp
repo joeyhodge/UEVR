@@ -4058,10 +4058,9 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
     XrCompositionLayerProjection dummy_projection_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     std::array<XrCompositionLayerProjectionView, 2> dummy_projection_layer_views{};
-    // Quad View: the sharp views go out as a second projection layer on top
-    // of the wide one. Each covers only its own (narrow) field of view.
+    // Quad View: the wide and sharp pairs go out together, in one four-view
+    // layer. Each sharp view covers only its own (narrow) field of view.
     std::array<XrCompositionLayerProjectionView, 2> quad_focus_views{};
-    // Through the API layer both pairs go out together, in one four-view layer.
     const bool quad_layer_session = this->quad_layer_session.load();
     std::array<XrCompositionLayerProjectionView, 4> quad_layer_views{};
     std::array<XrCompositionLayerProjectionView, 4> dummy_quad_layer_views{};
@@ -4108,11 +4107,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
 
-        // When the compositor ran, the swapchain already holds plain stereo and
-        // the ordinary submit below is right; otherwise submit the atlas rects.
         const bool quad_submit =
-            FFakeStereoRenderingHook::is_quad_view_active() &&
-            (quad_layer_session || !this->quad_composed.load(std::memory_order_acquire)) &&
+            FFakeStereoRenderingHook::is_quad_view_active() && quad_layer_session &&
             !is_afr && !has_native_stereo_array && !stalker_pair &&
             projection_layer_views.size() == 2;
         // The submitted frame's own snapshot, so the rects match what was rendered.
@@ -4120,7 +4116,6 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             ? (submit_state.quad_set ? submit_state.quad : VR::get()->get_quad_view_frame_render())
             : uevr::quadview::FrameSnapshot{};
         const auto& quad_layout = quad_frame.layout;
-        const bool quad_focus_only = quad_submit && !quad_layer_session && VR::get()->is_quad_view_sharp_only_debug();
         // The layout is in render-target pixels (two eyes wide, one eye high);
         // scale it in case the swapchain was sized differently.
         const auto quad_scale = [&](const Swapchain& sc) {
@@ -4231,10 +4226,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             for (uint32_t eye = 0; eye < 2; ++eye) {
                 auto& view = quad_focus_views[eye];
                 view = projection_layer_views[eye];
-                view.next = nullptr; // no depth for the overlay
+                view.next = nullptr; // no depth for the sharp views
                 // Same pose as the wide view of this eye (one sample per frame);
                 // only the field of view narrows to the sharp window. Use the
-                // frame's submit state so the overlay matches the rendered view.
+                // frame's submit state so the window matches the rendered view.
                 const auto a = uevr::quadview::to_angles(quad_frame.focus[eye]);
                 view.fov = {a.left, a.right, a.up, a.down};
 
@@ -4242,16 +4237,6 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 const auto ox = (int32_t)(r.x * sx), oy = (int32_t)(r.y * sy);
                 view.subImage.imageRect.offset = {ox, oy};
                 view.subImage.imageRect.extent = {(int32_t)((r.x + r.w) * sx) - ox, (int32_t)((r.y + r.h) * sy) - oy};
-            }
-
-            if (!quad_layer_session) {
-                auto& focus_layer = projection_layer_cache.emplace_back();
-                focus_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-                focus_layer.next = nullptr;
-                focus_layer.space = this->stage_space;
-                focus_layer.viewCount = (uint32_t)quad_focus_views.size();
-                focus_layer.views = quad_focus_views.data();
-                focus_layer.layerFlags = 0;
             }
 
             SPDLOG_INFO_EVERY_N_SEC(2,
@@ -4298,11 +4283,6 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
         if (!movie_override) {
             for (auto& l : projection_layer_cache) {
-                // Debug: drop the wide layer so the sharp layer can be judged on
-                // its own (does the low-res wide image live in the sharp view?).
-                if (quad_focus_only && &l == &projection_layer_cache.front()) {
-                    continue;
-                }
                 layers.push_back((XrCompositionLayerBaseHeader*)&l);
             }
         }
@@ -4690,7 +4670,7 @@ void OpenXR::update_quad_view_gaze(XrTime display_time, PipelineState& state) {
     this->quad_gaze_tracking = mask == 3u;
 
     // The frame's layout is captured here too, so a slider drag cannot give
-    // AdjustViewRect, the compose and the submit different rects.
+    // AdjustViewRect and the submit different rects.
     this->quad_current.layout = vr->get_quad_view_layout();
     for (uint32_t eye = 0; eye < 2; ++eye) {
         this->quad_current.focus[eye] = q::focus_window_for(full[eye], settings,

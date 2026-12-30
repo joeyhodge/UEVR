@@ -300,6 +300,15 @@ void VR::draw_quad_view_ui() {
     }
     if (get_runtime() != nullptr && !get_runtime()->is_openxr()) {
         ImGui::TextColored(warn, "Quad View needs the OpenXR runtime. On OpenVR this game renders plain Native Stereo.");
+    } else if (is_quad_view_layer_running()) {
+        ImGui::TextColored(good, "The Quad-Views-Foveated layer is running.");
+    } else if (!m_openxr->quad_layer_problem.empty()) {
+        ImGui::TextColored(warn, "Quad View is off, this game renders Native Stereo.");
+        ImGui::TextWrapped("%s", m_openxr->quad_layer_problem.c_str());
+    } else if (m_openxr->quad_layer_requested) {
+        ImGui::TextDisabled("Quad View starts once the headset is ready.");
+    } else {
+        ImGui::TextColored(warn, "Restart the game to start Quad View. Until then it renders Native Stereo.");
     }
     if (is_sceneview_compatibility_enabled() || is_splitscreen_compatibility_enabled()) {
         ImGui::TextColored(warn, "Quad View is off while SceneView or Splitscreen compatibility is on.");
@@ -384,38 +393,10 @@ void VR::draw_quad_view_ui() {
     }
 
     if (ImGui::TreeNodeEx("Blending", ImGuiTreeNodeFlags_DefaultOpen)) {
-        m_quad_view_use_layer->draw("Compose with the Quad-Views-Foveated layer (experimental, restart the game)");
-        const bool layer_session = has_quad_view_openxr() && m_openxr->quad_layer_session.load();
-        if (layer_session) {
-            ImGui::TextColored(good, "The Quad-Views-Foveated layer composes the image.");
-            if (!m_quad_view_use_layer->value()) {
-                ImGui::TextColored(warn, "Restart the game to go back to UEVR's own compose.");
-            }
-            m_quad_view_edge_blend->draw("Edge blend (applies after a restart)");
-            m_quad_view_sharpen->draw("Sharpen the sharp views (applies after a restart)");
-            m_quad_view_show_outline->draw("Show sharp area outline");
-            ImGui::TextDisabled("The outline marks the fully sharp part, inside the edge blend.");
-            ImGui::TextDisabled("Window size, resolution, gaze and offsets above still apply right away. Shapes,\nbicubic upscaling and brightness only exist in UEVR's own compose.");
-        } else if (m_quad_view_use_layer->value()) {
-            const auto problem = m_openxr != nullptr ? m_openxr->quad_layer_problem : std::string{};
-            ImGui::TextColored(warn, "Layer not in use: %s", problem.empty() ? "restart the game to start it" : problem.c_str());
-        }
-
-        if (!layer_session) {
-            m_quad_view_compose->draw("Compose into one image (enables edge blend)");
-        }
-        if (!layer_session && m_quad_view_compose->value()) {
-            m_quad_view_edge_blend->draw("Edge blend");
-            m_quad_view_focus_shape->draw("Sharp area shape");
-            m_quad_view_sharpen->draw("Sharpen the sharp views (0 = off)");
-            m_quad_view_wide_bicubic->draw("Smooth wide-view upscaling (bicubic)");
-            ImGui::TextDisabled("Bicubic upscaling hides the low resolution of the periphery better than plain\nfiltering, so the wide views can usually run at a lower resolution.");
-            m_quad_view_show_outline->draw("Show sharp area outline");
-            m_quad_view_debug_wide_only->draw("Debug: show wide views only (see the periphery quality)");
-        }
-        if (!layer_session) {
-            m_quad_view_debug_sharp_only->draw("Debug: submit the sharp layer only (wide layer off)");
-        }
+        m_quad_view_edge_blend->draw("Edge blend (applies after a restart)");
+        m_quad_view_sharpen->draw("Sharpen the sharp views (applies after a restart, 0 = off)");
+        m_quad_view_show_outline->draw("Show sharp area outline");
+        ImGui::TextDisabled("The outline marks the fully sharp part, inside the edge blend.");
         m_quad_view_disable_vignette->draw("Remove vignette (otherwise each sharp view gets its own dark edges)");
         if (is_quad_view_ue4()) {
             m_quad_view_shared_exposure->draw("Same exposure in the four views (freezes auto-exposure)");
@@ -426,15 +407,8 @@ void VR::draw_quad_view_ui() {
                 ? "Exposure adapts as the game intends. With \"Render sharp views first\" on, it follows\nwhat the left sharp view sees."
                 : "Exposure adapts as the game intends: the left wide view sets it for all four views.");
         }
-        if (!layer_session && is_quad_view_exposure_frozen()) {
-            m_quad_view_exposure_bias->draw("Brightness (while exposure is frozen)");
-        }
         m_quad_view_sharp_first->draw("Render sharp views first (experimental)");
         ImGui::TextDisabled("For games whose hair (Groom) only draws in the first two views. The left sharp view then drives\nexposure and shadows, which may look different. Takes effect on the next frame.");
-        const bool composed = m_openxr->quad_composed.load();
-        ImGui::TextDisabled(layer_session ? "Output: four views sent to the Quad-Views-Foveated layer"
-                                     : composed ? "Output: composed by UEVR (wide + sharp, blended)"
-                                     : "Output: sharp views sent to the headset as an overlay layer (hard edge)");
         ImGui::TreePop();
     }
 
@@ -483,8 +457,7 @@ bool VR::is_quad_view_exposure_frozen() const {
 }
 
 bool VR::is_quad_view_layer_outline_wanted() const {
-    return m_quad_view_show_outline->value() && m_openxr != nullptr && m_openxr->quad_layer_session.load() &&
-        FFakeStereoRenderingHook::is_quad_view_active();
+    return m_quad_view_show_outline->value() && FFakeStereoRenderingHook::is_quad_view_active();
 }
 
 std::vector<uevr::quadview::Rect> VR::get_quad_view_layer_outline(uint32_t w, uint32_t h) const {
@@ -557,7 +530,7 @@ uevr::quadview::FrameSnapshot VR::get_quad_view_frame_game() const {
 }
 
 uevr::quadview::FrameSnapshot VR::get_quad_view_frame_render() const {
-    // The frame being composed and presented: the same snapshot its views
+    // The frame being presented: the same snapshot its views
     // were rendered with on the game thread.
     if (has_quad_view_openxr()) {
         if (const auto snapshot = m_openxr->get_render_quad_snapshot()) {

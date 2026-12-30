@@ -301,11 +301,6 @@ public:
         return quad_gaze_tracking;
     }
 
-    // Set by the D3D12 compositor each frame: true when this frame's atlas was
-    // composed into plain stereo (submit as ordinary stereo), false when the
-    // raw atlas was copied (submit wide rects plus the sharp overlay layer).
-    std::atomic<bool> quad_composed{false};
-
     // Quad View through the Quad-Views-Foveated API layer (QuadViewLayer.hpp).
     // requested: the instance has the layer. session: the running session is a
     // quad views session, so every projection layer must carry four views.
@@ -352,8 +347,8 @@ public:
         bool coherent_complete{};
         bool coherent_matches_render{};
         // Quad View: the layout and sharp windows this frame is rendered with.
-        // The game thread reads them by the frame it builds, the compose and
-        // the submit by the frame they present (see get_quad_snapshot).
+        // The game thread reads them by the frame it builds, the submit by
+        // the frame it presents (see get_quad_snapshot_locked).
         uevr::quadview::FrameSnapshot quad{};
         bool quad_set{};
     };
@@ -464,7 +459,7 @@ public:
     }
 
     // Render thread: the frame about to be presented, without the side effects
-    // of get_submit_state() (for the compositors).
+    // of get_submit_state() (for the outline).
     std::optional<uevr::quadview::FrameSnapshot> get_render_quad_snapshot() {
         std::scoped_lock _{this->sync_assignment_mtx};
         if (!this->has_render_frame_count) return std::nullopt;

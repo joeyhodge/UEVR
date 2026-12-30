@@ -4,12 +4,12 @@
 // https://github.com/mbucchia/Quad-Views-Foveated
 //
 // UEVR still renders the four views and places the sharp windows (gaze,
-// per-frame snapshot, atlas). With this option on it submits the four atlas
-// rects as one XR_VARJO_quad_views projection layer and the API layer does the
-// upscaling, blending and sharpening instead of UEVR's own compose.
+// per-frame snapshot, atlas). It submits the four atlas rects as one
+// XR_VARJO_quad_views projection layer, and the API layer does the upscaling,
+// blending and sharpening.
 //
 // The layer is looked for in `quad-views-layer` next to UEVRBackend.dll, or as
-// an installed copy. If anything is missing UEVR falls back to its own compose.
+// an installed copy. If anything is missing the game renders Native Stereo.
 //
 // This header is portable (unit tested); the Windows side is in the .cpp.
 

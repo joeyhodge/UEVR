@@ -21,7 +21,6 @@
 
 #include "d3d12/CommandContext.hpp"
 #include "d3d12/TextureContext.hpp"
-#include "d3d12/QuadViewCompositor.hpp"
 #include "DispatchMovieOpenXR.hpp"
 #include "DesktopSpectator.hpp"
 #include "Stalker2NativeD3D12.hpp"
@@ -117,6 +116,7 @@ private:
     friend class render::FrameResourceInspector;
 
     bool setup();
+    bool draw_quad_layer_outline(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* destination);
     std::unique_ptr<DirectX::DX12::SpriteBatch> setup_sprite_batch_pso(
         DXGI_FORMAT output_format, 
         std::span<const uint8_t> vs = {}, std::span<const uint8_t> ps = {},
@@ -257,7 +257,7 @@ private:
     ComPtr<ID3D12Fence> m_ue58_converted_ui_consumer_fence{};
     uint64_t m_ue58_converted_ui_consumer_fence_value{};
     d3d12::TextureContext m_game_tex{};
-    d3d12::QuadViewCompositor m_quad_compositor{}; // Quad View: atlas -> plain stereo
+    ComPtr<ID3D12DescriptorHeap> m_quad_outline_rtv_heap{};
     // SW Zero Company renders its separate viewport target as R10 HDR, while
     // the OpenXR runtime accepts BGRA. Keep descriptors for the borrowed engine
     // source, snapshot it into an owned R10 texture, then convert to m_game_tex.
