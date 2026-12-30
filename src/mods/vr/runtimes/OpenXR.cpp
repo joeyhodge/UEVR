@@ -1910,7 +1910,7 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                 // With the API layer the session is quad views, while view_config
                 // stays stereo: the poses, sizes and fields of view UEVR asks for
                 // are the eyes' own, and the sharp windows are UEVR's.
-                this->quad_layer_session = false;
+                bool quad_layer_started = false;
                 if (this->quad_layer_requested) {
                     session_begin_info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO;
                 }
@@ -1919,17 +1919,19 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
 
                 if (this->quad_layer_requested) {
                     if (result == XR_SUCCESS) {
-                        this->quad_layer_session = true;
+                        quad_layer_started = true;
                         spdlog::info("[QuadView][Layer] Quad views session started: the API layer composes the image");
                     } else {
                         // Layer versions before 2.0 refuse D3D12 here.
-                        spdlog::warn("[QuadView][Layer] Quad views session refused ({}); using UEVR's own compose", this->get_result_string(result));
+                        spdlog::warn("[QuadView][Layer] Quad views session refused ({}); rendering Native Stereo", this->get_result_string(result));
                         this->quad_layer_requested = false;
-                        this->quad_layer_problem = "the layer refused the session (an old installed version?)";
+                        this->quad_layer_problem = "The Quad-Views-Foveated layer refused to start. If an older version is installed, uninstall it, then restart the game.";
                         session_begin_info.primaryViewConfigurationType = this->view_config;
                         result = xrBeginSession(this->session, &session_begin_info);
                     }
                 }
+                // Stored once: the game thread starts or stops the four views on it.
+                this->quad_layer_session = quad_layer_started;
 
                 if (result != XR_SUCCESS) {
                     this->error = std::string{"xrBeginSessionFailed: "} + this->get_result_string(result);

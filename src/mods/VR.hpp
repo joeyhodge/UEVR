@@ -595,6 +595,10 @@ public:
     uevr::quadview::FrameSnapshot get_quad_view_frame_render() const;
     uevr::quadview::FrameSnapshot get_quad_view_frame_live() const;
     bool has_quad_view_openxr() const;
+    // The session is a quad views session of the Quad-Views-Foveated layer.
+    bool is_quad_view_layer_running() const {
+        return has_quad_view_openxr() && m_openxr->quad_layer_session.load();
+    }
 
     bool is_using_quad_view() const {
         return m_rendering_method->value() == RenderingMethod::QUAD_VIEW && !is_using_afr() &&

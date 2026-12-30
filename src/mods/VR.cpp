@@ -3135,7 +3135,7 @@ std::optional<std::string> VR::initialize_openxr() {
         // Quad View through the Quad-Views-Foveated API layer (QuadViewLayer.hpp).
         std::vector<const char*> api_layers{};
         const auto extensions_without_quad_layer = extensions;
-        if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW && m_quad_view_use_layer->value()) {
+        if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW) {
             namespace layer = uevr::quadview::layer;
             layer::Config config{};
             config.sharpen = get_quad_view_sharpen();
@@ -3215,7 +3215,7 @@ std::optional<std::string> VR::initialize_openxr() {
             // Never lose VR over the layer: start again without it.
             spdlog::warn("[QuadView][Layer] xrCreateInstance failed with the layer ({}); starting without it", static_cast<int32_t>(result));
             m_openxr->quad_layer_requested = false;
-            m_openxr->quad_layer_problem = "OpenXR did not start with the layer";
+            m_openxr->quad_layer_problem = "OpenXR did not start with the Quad-Views-Foveated layer. The log has the error code.";
             instance_create_info.enabledApiLayerCount = 0;
             instance_create_info.enabledApiLayerNames = nullptr;
             instance_create_info.enabledExtensionCount = (uint32_t)extensions_without_quad_layer.size();

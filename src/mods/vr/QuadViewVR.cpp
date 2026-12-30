@@ -227,8 +227,7 @@ void VR::update_quad_view_cvars() {
         // once they have been off for a while, so no query issued for the old
         // two-view setup is still in flight when the views (and their view
         // states) change. Turning both on at once crashed Last Hope on inject.
-        const bool ue4_quad_wanted = is_using_quad_view() && m_quad_view_allow_ue4->value() &&
-            m_fake_stereo_hook != nullptr && !m_fake_stereo_hook->has_double_precision();
+        const bool ue4_quad_wanted = is_quad_view_ue4() && FFakeStereoRenderingHook::is_quad_view_wanted();
         // Without occlusion queries Unreal draws everything inside each view's
         // frustum, hidden or not, which costs a lot in dense scenes. The
         // "keep occlusion culling" option leaves them on for games that run

@@ -32632,16 +32632,11 @@ bool FFakeStereoRenderingHook::is_quad_view_wanted() {
         return false;
     }
 
-    // The composed image and the sharp layer are OpenXR features. On OpenVR
-    // the game renders plain Native Stereo instead of a half-working atlas
-    // (the panel says so). The four view states may already be declared by
-    // then, which is harmless: only two views are requested.
-    if (const auto runtime = VR::get()->get_runtime(); runtime != nullptr && runtime->loaded && !runtime->is_openxr()) {
-        SPDLOG_WARN_ONCE("[QuadView] OpenVR runtime: Quad View is not supported, rendering Native Stereo instead");
-        return false;
-    }
-
-    return true;
+    // Only the Quad-Views-Foveated layer can put the four views together. Until
+    // its session runs (or when it is missing, or on OpenVR) the game renders
+    // plain Native Stereo and the panel says why. The four view states may
+    // already be declared by then, which is harmless: two views are requested.
+    return VR::get()->is_quad_view_layer_running();
 }
 
 bool FFakeStereoRenderingHook::is_quad_view_active() {

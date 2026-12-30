@@ -49,8 +49,8 @@ Startup prepare(const std::filesystem::path& backend_dir, const Config& config) 
 
     if (!found) {
         // The loader ignores XR_API_LAYER_PATH in a process run as administrator.
-        out.problem = bundled ? "the layer was not loaded (is the game running as administrator?)"
-                              : "the layer is not next to UEVRBackend.dll and not installed";
+        out.problem = bundled ? "The Quad-Views-Foveated layer did not load. Do not run the game as administrator, then restart it."
+                              : "The Quad-Views-Foveated layer is missing. Put the quad-views-layer folder next to UEVRBackend.dll, then restart the game.";
     }
     spdlog::info("[QuadView][Layer] bundled={} found={} {}", bundled, found, out.problem);
     return out;
