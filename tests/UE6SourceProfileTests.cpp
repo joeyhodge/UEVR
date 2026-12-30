@@ -10,6 +10,8 @@
 #include <sdk/ObjectLivenessPolicy.hpp>
 #include "mods/vr/UECompatibility.hpp"
 #include "mods/vr/UE60Slate.hpp"
+#include "mods/vr/UE60TargetRecovery.hpp"
+#include "utility/GpuRetirement.hpp"
 #include "mods/vr/UE60Glory.hpp"
 #include "mods/vr/UE59NativeFix.hpp"
 #include "mods/vr/UE58OwnedUITexture.hpp"
@@ -34,6 +36,36 @@ struct Code {
         }};
     }
 };
+void test_target_recovery() {
+    namespace r = uevr::ue60;
+    using Target = r::PendingTarget;
+    expect(r::missing_slate(false, 0) == r::MissingSlate::Legacy &&
+        r::missing_slate(false, 12) == r::MissingSlate::Legacy, "unmanaged paths keep the legacy policy");
+    expect(r::missing_slate(true, 0) == r::MissingSlate::Retry, "no ticket is not proof of owner loss");
+    expect(r::missing_slate(true, 12) == r::MissingSlate::RecoverPublished, "lost owner requests UI recovery only");
+
+    int first{}, second{};
+    expect(!r::replacing_borrowed_scene(nullptr, &first, false), "first bind needs no retirement");
+    expect(!r::replacing_borrowed_scene(&first, &first, true), "stable resource and views");
+    expect(r::replacing_borrowed_scene(&first, &first, false), "same resource with missing descriptors");
+    const bool replacement = r::replacing_borrowed_scene(&first, &second, true);
+    expect(replacement, "same extent does not imply same borrowed resource");
+    unsigned polls{};
+    uint64_t completed = 8;
+    const auto retired = [&] {
+        ++polls;
+        return utility::gpu::references_retired(false, true, false, true, 9, [&] { return completed; });
+    };
+    expect(r::pending_target(false, false, retired) == Target::None && polls == 0,
+        "steady frames never poll consumers");
+    expect(r::pending_target(replacement, false, retired) == Target::Scene, "scene protected even without UI");
+    expect(r::pending_target(false, true, retired) == Target::Slate, "UI alone protected");
+    expect(r::pending_target(true, true, retired) == Target::Scene && polls == 3, "simultaneous change polls once");
+    completed = UINT64_MAX;
+    expect(r::pending_target(true, false, retired) == Target::Scene, "device removal is not completion");
+    completed = 9;
+    expect(r::pending_target(true, true, retired) == Target::None, "completed consumers allow replacement");
+}
 void test_glory_family() {
     namespace g = uevr::ue60::glory;
     constexpr uintptr_t base = 0x140000000;
@@ -231,4 +263,4 @@ void test_texture() {
     expect(sdk::ue6::valid_texture_desc(desc), "explicit 2D array accepted");
 }
 }
-int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); test_glory(); test_glory_family(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
+int main() { test_profiles(); test_helpers(); test_slate(); test_texture(); test_glory(); test_glory_family(); test_target_recovery(); ue6_november_tests::run(expect); return failures ? 1 : 0; }
