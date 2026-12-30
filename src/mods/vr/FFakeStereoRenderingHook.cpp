@@ -195,6 +195,16 @@ thread_local int32_t t_quad_view_next_slot = -1;
 // earlier in the frame cannot shift the views (see quadview::CallOrder).
 static uint64_t g_quad_view_draw_epoch{0};
 
+// Quad View: whether the current viewport draw renders four views, decided once
+// when it starts so a setting changed meanwhile cannot split a frame. -1 until
+// the first draw (or without a draw hook): the live answer is used.
+static std::atomic<int32_t> g_quad_view_draw_active{-1};
+
+// Quad View: how many view states a UE4.25/4.26 LocalPlayer has (0 = not known).
+static std::atomic<int32_t> g_quad_view_state_count{0};
+
+static bool quad_view_can_run();
+
 uint32_t g_frame_count{};
 
 static_assert(static_cast<int32_t>(VR::NATIVE_STEREO) ==
@@ -12522,6 +12532,7 @@ void publish_quad_view_states(const LegacyLocalPlayerViewStatesSnapshot& snapsho
     }
 
     g_quad_view_states = states;
+    g_quad_view_state_count = snapshot.header.count;
 }
 
 std::optional<LegacyLocalPlayerViewStatesSnapshot> resolve_ue425_426_view_states(uintptr_t localplayer) {
@@ -22890,6 +22901,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
     g_hook->m_in_viewport_client_draw = true;
     g_hook->m_was_in_viewport_client_draw = false;
     ++g_quad_view_draw_epoch;
+    g_quad_view_draw_active = quad_view_can_run() ? 1 : 0;
     g_hook->get_render_target_manager()->set_viewport(viewport);
     if (viewport != nullptr) {
         shf_force_scene_viewport_separate_rt(*viewport, "UGameViewportClient::Draw");
@@ -32639,12 +32651,25 @@ bool FFakeStereoRenderingHook::is_quad_view_wanted() {
     return VR::get()->is_quad_view_layer_running();
 }
 
-bool FFakeStereoRenderingHook::is_quad_view_active() {
-    // The view states are declared early, but the four views only start once
-    // the instanced stereo setting is known and, on UE4, the game's own queries
-    // have been off for a while.
-    return is_quad_view_wanted() && VR::get()->get_quad_view_instancing() != uevr::quadview::Instancing::Unknown &&
+bool FFakeStereoRenderingHook::quad_view_needs_restart() {
+    const auto count = g_quad_view_state_count.load();
+    return is_quad_view_wanted() && count > 0 && count < (int32_t)uevr::quadview::VIEW_COUNT;
+}
+
+// The view states are declared early, but the four views only start once the
+// game is known to ask UEVR for its view count and to have four view states,
+// the instanced stereo setting is known and, on UE4, the game's own queries
+// have been off for a while.
+static bool quad_view_can_run() {
+    using Hook = FFakeStereoRenderingHook;
+    return Hook::is_quad_view_wanted() && Hook::s_quad_view_count_asked && !Hook::quad_view_needs_restart() &&
+        VR::get()->get_quad_view_instancing() != uevr::quadview::Instancing::Unknown &&
         (g_hook->has_double_precision() || VR::get()->is_quad_view_ue4_ready());
+}
+
+bool FFakeStereoRenderingHook::is_quad_view_active() {
+    const auto draw = g_quad_view_draw_active.load();
+    return draw < 0 ? quad_view_can_run() : draw == 1;
 }
 
 void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
@@ -33800,6 +33825,7 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
         return 1;
     }
 
+    s_quad_view_count_asked = true;
     if (is_quad_view_active()) {
         SPDLOG_INFO_ONCE("[QuadView] Requesting four views (wide L, wide R, sharp L, sharp R)");
         // The log is only flushed on errors; keep this if the game crashes.

@@ -4031,8 +4031,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
     if (stalker_pair && stalker_pair->reused) { has_depth = false; }
     // Quad View: the depth buffer has the atlas layout, not the stereo layout
-    // the runtime would reproject with. Leave depth out rather than mislead it.
-    if (FFakeStereoRenderingHook::is_quad_view_active()) { has_depth = false; }
+    // the runtime would reproject with. Leave depth out rather than mislead it,
+    // also for the frames around switching Quad View on or off.
+    const bool quad_layer_session = this->quad_layer_session.load();
+    if (quad_layer_session) { has_depth = false; }
     const auto debug_submit_empty = this->debug_submit_empty_frame->value();
     const bool keep_independent_ui = omit_native_fix_scene && !debug_submit_empty &&
         pipelined_frame_state.shouldRender == XR_TRUE && pipelined_stage_views.size() == 2;
@@ -4061,7 +4063,6 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // Quad View: the wide and sharp pairs go out together, in one four-view
     // layer. Each sharp view covers only its own (narrow) field of view.
     std::array<XrCompositionLayerProjectionView, 2> quad_focus_views{};
-    const bool quad_layer_session = this->quad_layer_session.load();
     std::array<XrCompositionLayerProjectionView, 4> quad_layer_views{};
     std::array<XrCompositionLayerProjectionView, 4> dummy_quad_layer_views{};
 

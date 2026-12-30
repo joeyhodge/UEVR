@@ -302,6 +302,11 @@ void VR::draw_quad_view_ui() {
         ImGui::TextColored(warn, "Quad View needs the OpenXR runtime. On OpenVR this game renders plain Native Stereo.");
     } else if (is_quad_view_layer_running()) {
         ImGui::TextColored(good, "The Quad-Views-Foveated layer is running.");
+        if (FFakeStereoRenderingHook::quad_view_needs_restart()) {
+            ImGui::TextColored(warn, "Restart the game to start Quad View: it set itself up for two views.");
+        } else if (!FFakeStereoRenderingHook::s_quad_view_count_asked) {
+            ImGui::TextColored(warn, "Waiting for the game to ask how many views to draw. If this stays, Quad View cannot\nrun in this game and it renders Native Stereo.");
+        }
     } else if (!m_openxr->quad_layer_problem.empty()) {
         ImGui::TextColored(warn, "Quad View is off, this game renders Native Stereo.");
         ImGui::TextWrapped("%s", m_openxr->quad_layer_problem.c_str());

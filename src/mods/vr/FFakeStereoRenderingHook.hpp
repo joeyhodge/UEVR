@@ -852,6 +852,13 @@ public:
     // The same, before the gates that wait for engine settings to settle.
     static bool is_quad_view_wanted();
 
+    // The game set itself up for two views before Quad View was selected.
+    static bool quad_view_needs_restart();
+
+    // The game has asked UEVR how many views to draw. In a game that never does,
+    // Quad View cannot run.
+    static inline std::atomic<bool> s_quad_view_count_asked{false};
+
     // Wide-view LOD: 0 = learning the init-options layout, 1 = active,
     // 2 = unavailable in this game (layout not recognised), 3 = constructor not hooked,
     // 4 = off (the LOD scale is 1.0, nothing is scanned or written).
