@@ -355,8 +355,25 @@ void VR::draw_quad_view_ui() {
     }
 
     if (ImGui::TreeNodeEx("Blending", ImGuiTreeNodeFlags_DefaultOpen)) {
-        m_quad_view_compose->draw("Compose into one image (enables edge blend)");
-        if (m_quad_view_compose->value()) {
+        m_quad_view_use_layer->draw("Compose with the Quad-Views-Foveated layer (experimental, restart the game)");
+        const bool layer_session = has_quad_view_openxr() && m_openxr->quad_layer_session.load();
+        if (layer_session) {
+            ImGui::TextColored(good, "The Quad-Views-Foveated layer composes the image.");
+            if (!m_quad_view_use_layer->value()) {
+                ImGui::TextColored(warn, "Restart the game to go back to UEVR's own compose.");
+            }
+            m_quad_view_edge_blend->draw("Edge blend (applies after a restart)");
+            m_quad_view_sharpen->draw("Sharpen the sharp views (applies after a restart)");
+            ImGui::TextDisabled("Window size, resolution, gaze and offsets above still apply right away. Shapes, outline,\nbicubic upscaling and brightness only exist in UEVR's own compose.");
+        } else if (m_quad_view_use_layer->value()) {
+            const auto problem = m_openxr != nullptr ? m_openxr->quad_layer_problem : std::string{};
+            ImGui::TextColored(warn, "Layer not in use: %s", problem.empty() ? "restart the game to start it" : problem.c_str());
+        }
+
+        if (!layer_session) {
+            m_quad_view_compose->draw("Compose into one image (enables edge blend)");
+        }
+        if (!layer_session && m_quad_view_compose->value()) {
             m_quad_view_edge_blend->draw("Edge blend");
             m_quad_view_focus_shape->draw("Sharp area shape");
             m_quad_view_sharpen->draw("Sharpen the sharp views (0 = off)");
@@ -365,16 +382,19 @@ void VR::draw_quad_view_ui() {
             m_quad_view_show_outline->draw("Show sharp area outline");
             m_quad_view_debug_wide_only->draw("Debug: show wide views only (see the periphery quality)");
         }
-        m_quad_view_debug_sharp_only->draw("Debug: submit the sharp layer only (wide layer off)");
+        if (!layer_session) {
+            m_quad_view_debug_sharp_only->draw("Debug: submit the sharp layer only (wide layer off)");
+        }
         m_quad_view_disable_vignette->draw("Remove vignette (otherwise each sharp view gets its own dark edges)");
         m_quad_view_shared_exposure->draw("Share exposure across the four views (freezes auto-exposure)");
-        if (m_quad_view_shared_exposure->value()) {
+        if (!layer_session && m_quad_view_shared_exposure->value()) {
             m_quad_view_exposure_bias->draw("Brightness (composed image)");
         }
         m_quad_view_sharp_first->draw("Render sharp views first (experimental)");
         ImGui::TextDisabled("For games whose hair (Groom) only draws in the first two views. The left sharp view then drives\nexposure and shadows, which may look different. Takes effect on the next frame.");
         const bool composed = m_openxr->quad_composed.load();
-        ImGui::TextDisabled(composed ? "Output: composed by UEVR (wide + sharp, blended)"
+        ImGui::TextDisabled(layer_session ? "Output: four views sent to the Quad-Views-Foveated layer"
+                                     : composed ? "Output: composed by UEVR (wide + sharp, blended)"
                                      : "Output: sharp views sent to the headset as an overlay layer (hard edge)");
         ImGui::TextDisabled("Each view adapts exposure to its own field of view; sharing freezes that so the sharp\nwindow and the wide periphery keep the same brightness.");
         ImGui::TreePop();

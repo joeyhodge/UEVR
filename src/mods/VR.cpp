@@ -3132,8 +3132,35 @@ std::optional<std::string> VR::initialize_openxr() {
             spdlog::error("[VR] Unknown error while enumerating OpenXR extensions");
         }
 
+        // Quad View through the Quad-Views-Foveated API layer (QuadViewLayer.hpp).
+        std::vector<const char*> api_layers{};
+        const auto extensions_without_quad_layer = extensions;
+        if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW && m_quad_view_use_layer->value()) {
+            namespace layer = uevr::quadview::layer;
+            layer::Config config{};
+            config.sharpen = get_quad_view_sharpen();
+            config.edge_blend = get_quad_view_edge_blend();
+            // The new runtime object has not loaded its own settings yet.
+            const utility::Config cfg{Framework::get_persistent_dir("config.txt").string()};
+            const auto resolution_scale = cfg.get<float>(m_openxr->resolution_scale->get_config_name()).value_or(1.0f);
+            config.output_scale = resolution_scale * m_quad_view_focus_density->value();
+
+            const auto backend = utility::get_module_pathw(g_framework->get_framework_module());
+            const auto startup = layer::prepare(backend ? std::filesystem::path{*backend}.parent_path() : std::filesystem::path{}, config);
+            m_openxr->quad_layer_problem = startup.problem;
+            if (startup.available) {
+                m_openxr->quad_layer_requested = true;
+                extensions.push_back(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
+                if (startup.name_layer) {
+                    api_layers.push_back(layer::NAME);
+                }
+            }
+        }
+
         XrInstanceCreateInfo instance_create_info{XR_TYPE_INSTANCE_CREATE_INFO};
         instance_create_info.next = nullptr;
+        instance_create_info.enabledApiLayerCount = (uint32_t)api_layers.size();
+        instance_create_info.enabledApiLayerNames = api_layers.data();
         instance_create_info.enabledExtensionCount = (uint32_t)extensions.size();
         instance_create_info.enabledExtensionNames = extensions.data();
 
@@ -3181,6 +3208,18 @@ std::optional<std::string> VR::initialize_openxr() {
             spdlog::info("[KTJL][OpenXR][FactoryRepair] Corrected create result={}, instance={}",
                 static_cast<int32_t>(result), (void*)m_openxr->instance);
             ktjl_factory_repair->finish(result == XR_SUCCESS && m_openxr->instance != XR_NULL_HANDLE);
+        }
+
+        if (result != XR_SUCCESS && m_openxr->quad_layer_requested) {
+            // Never lose VR over the layer: start again without it.
+            spdlog::warn("[QuadView][Layer] xrCreateInstance failed with the layer ({}); starting without it", static_cast<int32_t>(result));
+            m_openxr->quad_layer_requested = false;
+            m_openxr->quad_layer_problem = "OpenXR did not start with the layer";
+            instance_create_info.enabledApiLayerCount = 0;
+            instance_create_info.enabledApiLayerNames = nullptr;
+            instance_create_info.enabledExtensionCount = (uint32_t)extensions_without_quad_layer.size();
+            instance_create_info.enabledExtensionNames = extensions_without_quad_layer.data();
+            result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
         }
 
         // we can't convert the result to a string here

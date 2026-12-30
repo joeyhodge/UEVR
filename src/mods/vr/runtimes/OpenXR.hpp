@@ -32,6 +32,7 @@
 
 #include "VRRuntime.hpp"
 #include "../QuadView.hpp"
+#include "../QuadViewLayer.hpp"
 #include "OpenXREyeTrackingFB.hpp"
 
 namespace runtimes{
@@ -304,6 +305,13 @@ public:
     // composed into plain stereo (submit as ordinary stereo), false when the
     // raw atlas was copied (submit wide rects plus the sharp overlay layer).
     std::atomic<bool> quad_composed{false};
+
+    // Quad View through the Quad-Views-Foveated API layer (QuadViewLayer.hpp).
+    // requested: the instance has the layer. session: the running session is a
+    // quad views session, so every projection layer must carry four views.
+    bool quad_layer_requested{false};
+    std::atomic<bool> quad_layer_session{false};
+    std::string quad_layer_problem{};
     XrFormFactor form_factor{XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
     XrViewConfigurationType view_config{XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
     XrEnvironmentBlendMode blend_mode{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};

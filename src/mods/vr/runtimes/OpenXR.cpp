@@ -1907,7 +1907,29 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                 XrSessionBeginInfo session_begin_info{XR_TYPE_SESSION_BEGIN_INFO};
                 session_begin_info.primaryViewConfigurationType = this->view_config;
 
+                // With the API layer the session is quad views, while view_config
+                // stays stereo: the poses, sizes and fields of view UEVR asks for
+                // are the eyes' own, and the sharp windows are UEVR's.
+                this->quad_layer_session = false;
+                if (this->quad_layer_requested) {
+                    session_begin_info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO;
+                }
+
                 result = xrBeginSession(this->session, &session_begin_info);
+
+                if (this->quad_layer_requested) {
+                    if (result == XR_SUCCESS) {
+                        this->quad_layer_session = true;
+                        spdlog::info("[QuadView][Layer] Quad views session started: the API layer composes the image");
+                    } else {
+                        // Layer versions before 2.0 refuse D3D12 here.
+                        spdlog::warn("[QuadView][Layer] Quad views session refused ({}); using UEVR's own compose", this->get_result_string(result));
+                        this->quad_layer_requested = false;
+                        this->quad_layer_problem = "the layer refused the session (an old installed version?)";
+                        session_begin_info.primaryViewConfigurationType = this->view_config;
+                        result = xrBeginSession(this->session, &session_begin_info);
+                    }
+                }
 
                 if (result != XR_SUCCESS) {
                     this->error = std::string{"xrBeginSessionFailed: "} + this->get_result_string(result);
@@ -4037,6 +4059,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // Quad View: the sharp views go out as a second projection layer on top
     // of the wide one. Each covers only its own (narrow) field of view.
     std::array<XrCompositionLayerProjectionView, 2> quad_focus_views{};
+    // Through the API layer both pairs go out together, in one four-view layer.
+    const bool quad_layer_session = this->quad_layer_session.load();
+    std::array<XrCompositionLayerProjectionView, 4> quad_layer_views{};
+    std::array<XrCompositionLayerProjectionView, 4> dummy_quad_layer_views{};
 
     if (should_push_dummy) {
         const auto& vd_swapchain = this->swapchains[(uint32_t)OpenXR::SwapchainIndex::DUMMY_VIRTUAL_DESKTOP];
@@ -4058,6 +4084,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         dummy_projection_layer.views = dummy_projection_layer_views.data();
         dummy_projection_layer.space = this->stage_space;
         dummy_projection_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+
+        if (quad_layer_session) {
+            dummy_quad_layer_views = uevr::quadview::layer::four_views(
+                dummy_projection_layer_views.data(), (const XrCompositionLayerProjectionView*)nullptr);
+            dummy_projection_layer.viewCount = (uint32_t)dummy_quad_layer_views.size();
+            dummy_projection_layer.views = dummy_quad_layer_views.data();
+        }
     }
 
     // we CANT push the layers every time, it cause some layer error
@@ -4077,7 +4110,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         // the ordinary submit below is right; otherwise submit the atlas rects.
         const bool quad_submit =
             FFakeStereoRenderingHook::is_quad_view_active() &&
-            !this->quad_composed.load(std::memory_order_acquire) &&
+            (quad_layer_session || !this->quad_composed.load(std::memory_order_acquire)) &&
             !is_afr && !has_native_stereo_array && !stalker_pair &&
             projection_layer_views.size() == 2;
         // The submitted frame's own snapshot, so the rects match what was rendered.
@@ -4085,7 +4118,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             ? (submit_state.quad_set ? submit_state.quad : VR::get()->get_quad_view_frame_render())
             : uevr::quadview::FrameSnapshot{};
         const auto& quad_layout = quad_frame.layout;
-        const bool quad_focus_only = quad_submit && VR::get()->is_quad_view_sharp_only_debug();
+        const bool quad_focus_only = quad_submit && !quad_layer_session && VR::get()->is_quad_view_sharp_only_debug();
         // The layout is in render-target pixels (two eyes wide, one eye high);
         // scale it in case the swapchain was sized differently.
         const auto quad_scale = [&](const Swapchain& sc) {
@@ -4209,13 +4242,15 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 view.subImage.imageRect.extent = {(int32_t)((r.x + r.w) * sx) - ox, (int32_t)((r.y + r.h) * sy) - oy};
             }
 
-            auto& focus_layer = projection_layer_cache.emplace_back();
-            focus_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-            focus_layer.next = nullptr;
-            focus_layer.space = this->stage_space;
-            focus_layer.viewCount = (uint32_t)quad_focus_views.size();
-            focus_layer.views = quad_focus_views.data();
-            focus_layer.layerFlags = 0;
+            if (!quad_layer_session) {
+                auto& focus_layer = projection_layer_cache.emplace_back();
+                focus_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+                focus_layer.next = nullptr;
+                focus_layer.space = this->stage_space;
+                focus_layer.viewCount = (uint32_t)quad_focus_views.size();
+                focus_layer.views = quad_focus_views.data();
+                focus_layer.layerFlags = 0;
+            }
 
             SPDLOG_INFO_EVERY_N_SEC(2,
                 "[QuadView][OpenXR] atlas {}x{} | wide L {}x{}@{},{} base rect {}x{}@{},{} | focus L {}x{}@{},{} rect {}x{}@{},{} fov {:.3f},{:.3f},{:.3f},{:.3f}",
@@ -4232,6 +4267,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 quad_focus_views[0].subImage.imageRect.offset.y,
                 quad_focus_views[0].fov.angleLeft, quad_focus_views[0].fov.angleRight,
                 quad_focus_views[0].fov.angleUp, quad_focus_views[0].fov.angleDown);
+        }
+
+        if (quad_layer_session && projection_layer_views.size() == 2) {
+            quad_layer_views = uevr::quadview::layer::four_views(
+                projection_layer_views.data(), quad_submit ? quad_focus_views.data() : nullptr);
+            projection_layer_cache.front().viewCount = (uint32_t)quad_layer_views.size();
+            projection_layer_cache.front().views = quad_layer_views.data();
         }
 
         if (movie_eligible && dispatch_movie.allow_handoff && !dispatch_movie.epoch &&

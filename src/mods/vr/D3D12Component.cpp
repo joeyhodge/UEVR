@@ -5588,6 +5588,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         auto* const xr = vr->get_openxr_runtime();
                         if (xr == nullptr || !FFakeStereoRenderingHook::is_quad_view_active() ||
                             !vr->is_quad_view_compositor_enabled() || backbuffer == nullptr) {
+                            // The raw atlas is copied below, whatever the last frame held.
+                            if (xr != nullptr) { xr->quad_composed.store(false, std::memory_order_release); }
                             return false;
                         }
 

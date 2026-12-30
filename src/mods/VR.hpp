@@ -40,6 +40,7 @@
 #include "vr/NativeOpenXRAsyncWorker.hpp"
 #include "vr/NativeOpenXRWaitOnly.hpp"
 #include "vr/QuadView.hpp"
+#include "vr/QuadViewLayer.hpp"
 
 #undef max
 #include <tracy/Tracy.hpp>
@@ -557,7 +558,10 @@ public:
         return (uevr::quadview::FocusShape)std::clamp(m_quad_view_focus_shape->value(), 0, 2);
     }
     bool is_quad_view_outline_enabled() const { return m_quad_view_show_outline->value(); }
-    bool is_quad_view_compositor_enabled() const { return m_quad_view_compose->value(); }
+    // UEVR's own compose. Off while the OpenXR layer composes (QuadViewLayer.hpp).
+    bool is_quad_view_compositor_enabled() const {
+        return m_quad_view_compose->value() && !(m_openxr != nullptr && m_openxr->quad_layer_session.load());
+    }
     bool is_quad_view_wide_only_debug() const { return m_quad_view_debug_wide_only->value(); }
     bool is_quad_view_sharp_only_debug() const { return m_quad_view_debug_sharp_only->value(); }
     float get_quad_view_sharpen() const { return std::clamp(m_quad_view_sharpen->value(), 0.0f, 1.0f); }
@@ -1748,6 +1752,8 @@ private:
     const ModSlider::Ptr m_quad_view_exposure_bias{ ModSlider::create(generate_name("QuadViewExposureBias"), 0.5f, 2.0f, 1.0f) };
     const ModSlider::Ptr m_quad_view_edge_blend{ ModSlider::create(generate_name("QuadViewEdgeBlend"), 0.0f, 0.5f, 0.2f) };
     const ModToggle::Ptr m_quad_view_show_outline{ ModToggle::create(generate_name("QuadViewShowOutline"), false) };
+    // Compose through mbucchia's OpenXR API layer instead. Read when OpenXR starts.
+    const ModToggle::Ptr m_quad_view_use_layer{ ModToggle::create(generate_name("QuadViewUseLayer"), false) };
     const ModToggle::Ptr m_quad_view_compose{ ModToggle::create(generate_name("QuadViewCompose"), true) };
     const ModToggle::Ptr m_quad_view_debug_wide_only{ ModToggle::create(generate_name("QuadViewDebugWideOnly"), false) };
     const ModToggle::Ptr m_quad_view_debug_sharp_only{ ModToggle::create(generate_name("QuadViewDebugSharpOnly"), false) };
@@ -2120,6 +2126,7 @@ public:
             *m_quad_view_edge_blend,
             *m_quad_view_show_outline,
             *m_quad_view_compose,
+            *m_quad_view_use_layer,
             *m_quad_view_debug_wide_only,
             *m_quad_view_debug_sharp_only,
             *m_quad_view_disable_vignette,

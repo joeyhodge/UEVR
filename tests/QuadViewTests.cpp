@@ -1,4 +1,5 @@
 #include "mods/vr/QuadView.hpp"
+#include "mods/vr/QuadViewLayer.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -341,6 +342,26 @@ static void shape_tests() {
         "a wide sprite ignores the sharp-area shape, outline and blend");
 }
 
+static void layer_tests() {
+    namespace l = q::layer;
+
+    const auto text = l::config_text({0.5f, 0.2f, 1.25f});
+    expect(text.find("sharpen_focus_view=0.500\n") != std::string::npos, "sharpening is written");
+    expect(text.find("smoothen_focus_view_edges=0.200\n") != std::string::npos, "edge blend is written");
+    expect(text.find("focus_multiplier=1.250\n") != std::string::npos, "output size is written");
+    expect(text.find("force_no_eye_tracking=1\n") != std::string::npos, "the layer must leave the gaze to UEVR");
+    expect(l::config_text({9.0f, 9.0f, 0.0f}).find("smoothen_focus_view_edges=0.500\n") != std::string::npos, "values are clamped");
+
+    expect(l::add_search_path(L"", L"C:\\a") == L"C:\\a", "an empty path becomes the folder");
+    expect(l::add_search_path(L"D:\\x", L"C:\\a") == L"C:\\a;D:\\x", "an existing path is kept");
+    expect(l::add_search_path(L"D:\\x;C:\\a", L"C:\\a") == L"D:\\x;C:\\a", "restarting OpenXR does not add the folder twice");
+    expect(l::add_search_path(L"C:\\ab", L"C:\\a") == L"C:\\a;C:\\ab", "a longer folder name is not a match");
+
+    const int wide[2]{10, 11}, sharp[2]{20, 21};
+    expect(l::four_views(wide, sharp) == std::array<int, 4>{10, 11, 20, 21}, "wide pair first, then the sharp pair");
+    expect(l::four_views(wide, (const int*)nullptr) == std::array<int, 4>{10, 11, 10, 11}, "without sharp views the wide pair repeats");
+}
+
 int main() {
     try {
         slot_tests();
@@ -357,6 +378,7 @@ int main() {
         order_tests();
         call_order_tests();
         culling_tests();
+        layer_tests();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';
         return 1;

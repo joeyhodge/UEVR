@@ -30,6 +30,7 @@ These are new files. They can be taken as they are.
 | `src/mods/vr/QuadView.hpp` | Portable math and bookkeeping: slots, atlas layout, sharp window, gaze filter, UE4 call order, LOD offset finder, per-frame snapshot, projection, compose rects, sprite settings packing. No Windows, D3D or UESDK includes. |
 | `src/mods/vr/QuadViewVR.cpp` | The `VR` member functions that exist only for Quad View: cvar overrides, culling driver, snapshot accessors, settings panel. |
 | `src/mods/vr/QuadViewCulling.hpp/.cpp` | Experimental small-actor culling for the wide views (off by default). |
+| `src/mods/vr/QuadViewLayer.hpp/.cpp` | Prototype: finds and configures the Quad-Views-Foveated API layer (see below). |
 | `src/mods/vr/d3d12/QuadViewCompositor.hpp/.cpp` | D3D12 compose of the atlas into the stereo swapchain image. |
 | `src/mods/vr/shaders/quad_view_compose.hlsli` | The compose pixel logic shared by D3D11 and D3D12. |
 | `src/mods/vr/shaders/quad_view_compose.fx` | D3D12 wrapper (DXC, `ps_6_0`/`vs_6_0`), with its own root signature. |
@@ -125,6 +126,34 @@ Each block is marked with a `Quad View:` comment. Searching for `quad_view`,
 
 Steps 2 and 4 use the same snapshot for the same frame number. That is the
 invariant that keeps the sharp image and its window together.
+
+## Prototype: compose with the Quad-Views-Foveated API layer
+
+`VR_QuadViewUseLayer` (off by default, read when OpenXR starts) hands steps 4
+and 5 to mbucchia's [OpenXR API layer](https://github.com/mbucchia/Quad-Views-Foveated)
+(MIT). UEVR copies the raw atlas and submits its four rects as one
+`XR_VARJO_quad_views` projection layer; the layer upscales, blends and sharpens.
+Everything before step 4 is unchanged, including UEVR's gaze and frame snapshot,
+so the window size, resolution, density and gaze sliders stay live.
+
+To bundle the layer, take the x64 files of its `Embed` download and put them in
+`quad-views-layer` next to `UEVRBackend.dll`:
+
+- `XR_APILAYER_MBUCCHIA_quad_views_foveated.dll` and `.json`
+- `LICENSE` and `THIRD_PARTY`
+
+Leave the `-32` files out: their manifest has the same layer name. UEVR writes
+`settings-quadviews.cfg` there each time OpenXR starts.
+
+Known limits:
+
+- Sharpening, edge blend and the composed image size apply when OpenXR starts.
+  A density or resolution change made later resizes the views, not the output.
+- An installed copy of the layer is used instead of the bundled one, with its own settings.
+- A game running as administrator cannot load the bundled copy.
+- No bicubic upscaling, window shapes, outline or brightness.
+- If the layer is missing or refuses to start, UEVR composes as before; the
+  panel and the `[QuadView][Layer]` log lines say why.
 
 ## Engine state Quad View changes, and restores
 
