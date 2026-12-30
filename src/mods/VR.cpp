@@ -96,6 +96,9 @@ bool VR::on_openxr_resolution_scale_changed(
     uint32_t old_height,
     uint32_t new_width,
     uint32_t new_height) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (m_openxr && m_openxr->quad && !m_openxr->quad->begin_native_resize()) { return false; }
+#endif
     bool ue57_invalidated = false;
 
     if (m_fake_stereo_hook != nullptr) {
@@ -9173,9 +9176,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
     if (selected_page == PAGE_UNREAL) {
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
             const auto* const prepared = get_openxr_runtime();
-            const bool changing = prepared && prepared->quad &&
-                (prepared->quad_active() || prepared->quad->native_return.ticket() ||
-                 prepared->quad->change.phase() != uevr::quadview::Change::idle);
+        const bool changing = prepared && prepared->quad && !prepared->quad->native_controls_available();
 #endif
         if (uevr::nascar::is_target()) {
             ImGui::TextWrapped("NASCAR: Native or Synced (Skip Tick) + UI. Ghost Fix uses engine-owned histories in Synced. Native Fix uses validated linked families without image hooks. Reinject after changing HMD resolution while testing Native Fix.");
@@ -9209,6 +9210,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     ImGui::TextWrapped("%s", m_quad_status.load());
                 } else if (const char* reason = quad_blocker()) {
                     ImGui::TextWrapped("Quad unavailable: %s", reason);
+                } else if (xr->resolution_scale_reconfigure_pending) {
+                    ImGui::TextWrapped("Finish the Resolution Scale change under VR > Runtime before switching.");
                 } else {
                     if (q.missed_deadline.load()) {
                         ImGui::TextWrapped("Returned to Native: no complete four-view frame arrived in time. No automatic retry.");
@@ -10218,9 +10221,23 @@ void VR::on_draw_ui() {
         recenter_horizon();
     }
 	
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // A prepared instance owns the embedded layer for this process. Only
+    // the session switch protocol can safely replace its live XR handles.
+    const bool prepared_runtime = quad_attached() && get_runtime()->is_openxr();
+    if (prepared_runtime) { ImGui::BeginDisabled(); }
+#endif
     if (ImGui::Button("Reinitialize Runtime")) {
         get_runtime()->wants_reinitialize = true;
     }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (prepared_runtime) {
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Restart the game to reinitialize a prepared Quad runtime.");
+        }
+    }
+#endif
 }
 
 Vector4f VR::get_position(uint32_t index, bool grip) const {

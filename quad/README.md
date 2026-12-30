@@ -45,6 +45,10 @@ actor filters or LOD edits.
   OpenXR session; expect a brief pause, not a seamless frame. Preparation persists, the live
   selection does not. A missing, conflicting, elevated or unverified layer leaves Native selected.
   Do not combine the embedded layer with a system-install variant. No frontend update is required.
+- **VR > Runtime > Resolution Scale** rebuilds the whole render target. In Quad, use
+  **Return to Native to resize**, adjust the slider once Native is ready, then switch back in
+  **VR > Unreal** after the replacement target is verified. No reinjection is required.
+  The separate **Reinitialize Runtime** action requires restarting the game while the layer is prepared.
 - **Desktop Spectator View** can stay enabled. During Quad, **Desktop Spectator Eye** chooses
   the left or right wide view (Auto: right), center-cropped to the desktop aspect ratio. This is
   the scene, not a copy of the layer's final focus composite or separate UI. Native resumes

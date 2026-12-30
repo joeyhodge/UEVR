@@ -372,12 +372,19 @@ struct Session {
     PairProof verified_pair{};
     std::atomic<unsigned> submits{}, withheld{};
     bool active() const { return lifecycle.active(); }
+    bool native_controls_available() const {
+        return change.phase() == Change::idle && !suspended.load() && !active() && !native_return.ticket();
+    }
+    bool begin_native_resize() {
+        if (!native_controls_available()) { return false; }
+        // A Draw that began before the resize cannot prove the replacement target.
+        verified_pair.retire();
+        return true;
+    }
     // Caller holds the input lease. Never lend a replaceable four-view
     // session: a client retaining it could prevent even the safety return.
     bool lend_native_handle() {
-        if (active() || suspended.load() || change.phase() != Change::idle || native_return.ticket()) {
-            return false;
-        }
+        if (!native_controls_available()) { return false; }
         borrowed.store(true);
         return true;
     }

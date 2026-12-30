@@ -445,11 +445,26 @@ void OpenXR::on_draw_ui() {
             this->last_applied_resolution_height = this->get_height();
         }
 
-        if (this->resolution_scale->draw("Resolution Scale")) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        const bool can_resize = !quad || quad->native_controls_available();
+        if (!can_resize) {
+            ImGui::TextDisabled("Resolution Scale: %.3f (full target)", this->last_applied_resolution_scale);
+            if (quad_active() && !quad->suspended.load() && !quad->borrowed.load() &&
+                quad->change.phase() == uevr::quadview::Change::idle) {
+                ImGui::TextWrapped("Resize the full target in Native, then switch back under VR > Unreal.");
+                if (ImGui::Button("Return to Native to resize")) { quad->change.request(false); }
+            } else {
+                ImGui::TextWrapped("Resolution Scale requires a stable Native session. See VR > Unreal.");
+            }
+        }
+#else
+        constexpr bool can_resize = true;
+#endif
+        if (can_resize && this->resolution_scale->draw("Resolution Scale")) {
             this->resolution_scale_reconfigure_pending = true;
         }
 
-        if (this->resolution_scale_reconfigure_pending && !ImGui::IsItemActive()) {
+        if (can_resize && this->resolution_scale_reconfigure_pending && !ImGui::IsItemActive()) {
             this->resolution_scale_reconfigure_pending = false;
 
             if (auto vr = VR::get(); vr != nullptr) {
@@ -586,6 +601,9 @@ void OpenXR::on_system_properties_acquired(const XrSystemProperties& system_prop
 
 void OpenXR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     for (IModValue& option : this->options) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (&option == resolution_scale.get() && quad && !quad->native_controls_available()) { continue; }
+#endif
         option.config_load(cfg, set_defaults);
     }
     this->guard_native_fix_stereo_submit.store(!set_defaults && cfg.get<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY).value_or(false),

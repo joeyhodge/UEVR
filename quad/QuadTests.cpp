@@ -302,16 +302,28 @@ void protocol() {
     {
         Session q;
         Input lease{&q.change};
+        const auto old_target = q.verified_pair.ticket();
+        REQUIRE(q.verified_pair.confirm(old_target) && q.native_controls_available());
+        REQUIRE(q.begin_native_resize() && !q.verified_pair.load() && !q.verified_pair.confirm(old_target));
+        REQUIRE(q.verified_pair.confirm(q.verified_pair.ticket()));
         REQUIRE(lease && q.lifecycle.begin(api,session,info,true) == XR_SUCCESS);
+        REQUIRE(!q.begin_native_resize() && q.verified_pair.load());
         REQUIRE(!q.lend_native_handle() && !q.borrowed.load());
         q.stop();
         REQUIRE(q.change.request(true) && !q.lend_native_handle() && !q.borrowed.load());
+        REQUIRE(!q.begin_native_resize());
         REQUIRE(!q.change.leaving(false));
         q.native_return.arm();
-        REQUIRE(!q.lend_native_handle() && !q.borrowed.load());
+        REQUIRE(!q.begin_native_resize() && !q.lend_native_handle() && !q.borrowed.load());
         q.native_return.rendered(q.native_return.ticket(), 10, 42, 9, true);
         REQUIRE(q.native_return.accept(10, 42, 9));
+        REQUIRE(q.begin_native_resize());
         REQUIRE(q.lend_native_handle() && q.borrowed.load());
+        q.suspended.store(true);
+        REQUIRE(!q.native_controls_available());
+        q.suspended.store(false);
+        q.change.fail();
+        REQUIRE(!q.native_controls_available());
     }
 
     Sample sample{};
