@@ -343,33 +343,20 @@ static void shape_tests() {
 }
 
 static void instanced_stereo_tests() {
-    using Gate = q::InstancedStereoGate;
-    using State = Gate::State;
-
-    Gate off{};
-    expect(!off.step(true, 0.0f) && off.state == State::Ready, "a game without instanced stereo starts at once");
-    Gate none{};
-    expect(!none.step(true, std::nullopt) && none.state == State::Ready, "so does a game without the setting");
-
-    Gate on{};
-    expect(on.step(true, 1.0f) && on.state == State::Waiting, "with it on, it is turned off first");
-    uint32_t frames = 0;
-    while (on.state != State::Ready && frames < 100) {
-        expect(on.step(true, 0.0f), "it is held off while waiting");
-        ++frames;
-    }
-    expect(frames > Gate::SETTLE_FRAMES && frames < 10, "the views start a few frames after it went off");
-    expect(on.step(true, 0.0f) && on.state == State::Ready, "it stays held off while they run");
-    expect(on.step(true, 1.0f) && on.state == State::Waiting, "the views stop if something turns it back on");
-    expect(on.step(true, 0.0f) && on.state == State::Waiting, "and wait again");
-    expect(!on.step(false, std::nullopt) && on.state == State::Off, "leaving Quad View releases it");
-
-    Gate stuck{};
-    for (uint32_t i = 0; i <= Gate::GIVE_UP_FRAMES; ++i) {
-        stuck.step(true, 1.0f);
-        expect(stuck.state != State::Ready, "the views never start with it on");
-    }
-    expect(stuck.state == State::Refused && !stuck.step(true, 1.0f), "a setting that does not budge is given up on");
+    // Unreal pairs a primary with the secondary right after it, and takes a
+    // second secondary along as a third view.
+    const auto followers = [](bool pairs, int32_t view) {
+        int32_t count = 0;
+        while (view + count + 1 < (int32_t)q::VIEW_COUNT && !q::is_primary_view(view + count + 1, pairs)) {
+            ++count;
+        }
+        return count;
+    };
+    expect(q::is_primary_view(0, true) && !q::is_primary_view(1, true), "the first two views are a pair");
+    expect(q::is_primary_view(2, true) && !q::is_primary_view(3, true), "so are the last two");
+    expect(!q::is_primary_view(-1, true), "a mono pass is no primary of a pair");
+    expect(followers(true, 0) == 1 && followers(true, 2) == 1, "each pair has exactly one follower");
+    expect(followers(false, 0) == 3, "without pairs, all follow view 0");
 }
 
 static void extra_view_tests() {

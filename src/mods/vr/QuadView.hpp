@@ -113,52 +113,9 @@ struct CallOrder {
     }
 };
 
-// Holds the four views back until Unreal's instanced stereo is off. It draws a
-// left and a right eye in one go and expects exactly that pair; a game that
-// ships with it on (Assetto Corsa Rally, UE5.6) crashed on four views.
-struct InstancedStereoGate {
-    enum class State : uint8_t { Off, Waiting, Ready, Refused };
-    static constexpr uint32_t SETTLE_FRAMES = 3; // frames drawn without it first
-    static constexpr uint32_t GIVE_UP_FRAMES = 30;
-
-    State state{State::Off};
-    bool changed{false}; // the game had it on
-    uint32_t frames{0};
-
-    // Once per frame. `value` is what the game's setting reads now, or nullopt
-    // when the game has no such setting. Returns true while it must be set to 0.
-    bool step(bool wanted, std::optional<float> value) {
-        if (!wanted) {
-            *this = {};
-            return false;
-        }
-        const bool on = value && *value != 0.0f;
-        if (state == State::Refused) {
-            return false;
-        }
-        if (on) {
-            // Also when something turns it back on while the views run.
-            changed = true;
-            settling = false;
-            frames = state == State::Waiting ? frames + 1 : 0;
-            state = frames >= GIVE_UP_FRAMES ? State::Refused : State::Waiting;
-            return state == State::Waiting;
-        }
-        if (!changed) {
-            state = State::Ready; // off from the start: nothing to do
-            return false;
-        }
-        if (state != State::Ready) {
-            frames = settling ? frames + 1 : 0;
-            settling = true;
-            state = frames >= SETTLE_FRAMES ? State::Ready : State::Waiting;
-        }
-        return true;
-    }
-
-private:
-    bool settling{false};
-};
+// Whether the game draws its eyes with instanced stereo. Read before the four
+// views start, since it decides which of them are primaries.
+enum class Instancing : uint8_t { Unknown, Off, On };
 
 // Tells UE5's own eye views from an extra view a game adds with an index of its
 // own. The engine always asks for a view's rectangle right before its offset
@@ -179,8 +136,12 @@ struct ExtraViewFilter {
 };
 
 // Only the first view drives the frame (shadows, exposure, history setup);
-// every other view is a secondary of it.
-inline bool is_primary_view(int32_t view_index) { return view_index == 0; }
+// every other view is a secondary of it. Instanced stereo draws a primary with
+// the secondaries right after it, in one go, and has no room for a fourth view:
+// there each left view is a primary, which makes a wide and a sharp pair.
+inline bool is_primary_view(int32_t view_index, bool pairs = false) {
+    return pairs ? view_index >= 0 && view_index % 2 == 0 : view_index == 0;
+}
 
 // --- Atlas layout ------------------------------------------------------------
 

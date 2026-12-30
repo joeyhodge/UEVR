@@ -32646,9 +32646,9 @@ bool FFakeStereoRenderingHook::is_quad_view_wanted() {
 
 bool FFakeStereoRenderingHook::is_quad_view_active() {
     // The view states are declared early, but the four views only start once
-    // instanced stereo is off and, on UE4, the game's own queries have been
-    // off for a while.
-    return is_quad_view_wanted() && VR::get()->is_quad_view_instancing_off() &&
+    // the instanced stereo setting is known and, on UE4, the game's own queries
+    // have been off for a while.
+    return is_quad_view_wanted() && VR::get()->get_quad_view_instancing() != uevr::quadview::Instancing::Unknown &&
         (g_hook->has_double_precision() || VR::get()->is_quad_view_ue4_ready());
 }
 
@@ -33807,6 +33807,8 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
 
     if (is_quad_view_active()) {
         SPDLOG_INFO_ONCE("[QuadView] Requesting four views (wide L, wide R, sharp L, sharp R)");
+        // The log is only flushed on errors; keep this if the game crashes.
+        [[maybe_unused]] static const bool flushed = (spdlog::default_logger()->flush(), true);
         return 4;
     }
 
@@ -33924,9 +33926,10 @@ EStereoscopicPass FFakeStereoRenderingHook::get_view_pass_for_index_hook(FFakeSt
         return EStereoscopicPass::eSSP_FULL;
     }
 
-    // Quad View: only the left wide view is primary. Every other view is a
+    // Quad View: only the first view is primary. Every other view is a
     // secondary of it, which makes Unreal share its eye adaptation (exposure)
-    // across all four views, the fix BeamNG needed by hand.
+    // across all four views, the fix BeamNG needed by hand. With instanced
+    // stereo the views go in two pairs instead (see is_primary_view).
     if (is_quad_view_active()) {
         // UE4 hands the pass (not the view index) to AdjustViewRect and the
         // view offset/projection calls, so every view needs its own pass to
@@ -33936,7 +33939,8 @@ EStereoscopicPass FFakeStereoRenderingHook::get_view_pass_for_index_hook(FFakeSt
             return (EStereoscopicPass)(1 + (int32_t)(std::min<uint32_t>)(view_index, 3));
         }
 
-        return view_index == 0 ? EStereoscopicPass::eSSP_PRIMARY : EStereoscopicPass::eSSP_SECONDARY;
+        const bool pairs = VR::get()->get_quad_view_instancing() == uevr::quadview::Instancing::On;
+        return uevr::quadview::is_primary_view(view_index, pairs) ? EStereoscopicPass::eSSP_PRIMARY : EStereoscopicPass::eSSP_SECONDARY;
     }
 
     return view_index % 2 == 0 ? EStereoscopicPass::eSSP_PRIMARY : EStereoscopicPass::eSSP_SECONDARY;

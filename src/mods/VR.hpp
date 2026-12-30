@@ -548,8 +548,8 @@ public:
     // Follow gaze is on and the runtime started with eye tracking.
     bool is_quad_view_gaze_available() const;
     bool is_quad_view_ue4_allowed() const { return m_quad_view_allow_ue4->value(); }
-    // Instanced stereo is off, so four views can run (see InstancedStereoGate).
-    bool is_quad_view_instancing_off() const { return m_quad_view_instancing.load() == uevr::quadview::InstancedStereoGate::State::Ready; }
+    // The game's instanced stereo setting, read before the four views start.
+    uevr::quadview::Instancing get_quad_view_instancing() const { return m_quad_view_instancing.load(); }
     bool is_quad_view_ue4_ready() const { return m_quad_view_ue4_settle_frames >= QUAD_VIEW_UE4_SETTLE_FRAMES; }
     bool is_quad_view_sharp_first() const { return m_quad_view_sharp_first->value(); }
     float get_quad_view_wide_lod_scale() const { return m_quad_view_wide_lod_scale->value(); }
@@ -1785,7 +1785,7 @@ private:
     const ModToggle::Ptr m_quad_view_sharp_first{ ModToggle::create(generate_name("QuadViewSharpFirst"), false) };
     static constexpr uint32_t QUAD_VIEW_UE4_SETTLE_FRAMES = 60;
     uint32_t m_quad_view_ue4_settle_frames{0};
-    std::atomic<uevr::quadview::InstancedStereoGate::State> m_quad_view_instancing{};
+    std::atomic<uevr::quadview::Instancing> m_quad_view_instancing{uevr::quadview::Instancing::Unknown};
     const ModToggle::Ptr m_quad_view_allow_ue4{ ModToggle::create(generate_name("QuadViewAllowUE4"), false) };
     // UE4: leave the game's occlusion queries (and so its occlusion culling)
     // on. Turning them off was the first workaround for a D3D11 query crash,

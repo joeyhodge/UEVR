@@ -169,7 +169,7 @@ while the value is still the one Quad View set.
 | `r.DefaultFeature.AutoExposure`, `r.EyeAdaptationQuality` → 0 | UE5: *Freeze auto-exposure* (off by default). UE4: *Same exposure* (on by default) | Fallback when the four views adapt to different brightness. |
 | `foliage.MinimumScreenSize` | *Cull objects smaller than* > 0 | Culls tiny foliage in the wide views. |
 | `r.EmitterSpawnRateScale` | *CPU particles* < 1 | Thins Cascade particles. |
-| `vr.InstancedStereo` → 0 | Only in games that ship with it on | It draws the eyes as one pair, which four views break. The four views start a few frames later; if it stays on, the game renders Native Stereo. |
+| `vr.InstancedStereo` (read only) | UE5 | With it on, the views are drawn as a wide and a sharp pair, each with its own primary. |
 | `r.AllowOcclusionQueries`, `r.GPUStatsEnabled` → 0 | UE4 only | Query crash on the first four-view frame. |
 
 ## Building and testing

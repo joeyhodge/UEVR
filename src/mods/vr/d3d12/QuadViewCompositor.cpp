@@ -364,6 +364,7 @@ bool QuadViewCompositor::record(ID3D12Device* device, ID3D12GraphicsCommandList*
     }
 
     SPDLOG_INFO_ONCE("[QuadView][D3D12] Composed the first quad view frame ({})", direct ? "direct" : "copy");
+    [[maybe_unused]] static const bool flushed = (spdlog::default_logger()->flush(), true);
     return true;
 }
 }

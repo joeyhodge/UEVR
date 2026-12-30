@@ -130,10 +130,9 @@ struct QuadViewCVarOverride {
     }
 };
 
-// Unreal draws both eyes in one go with this on, which cannot work with four
-// views. FSceneView's constructor reads it again for every view.
+// Read only: Unreal draws both eyes in one go with this on. Turning it off is
+// no way out: Assetto Corsa Rally's shaders then miss the other eye's data.
 QuadViewCVarOverride g_quad_instanced_stereo{L"vr.InstancedStereo"};
-uevr::quadview::InstancedStereoGate g_quad_instanced_stereo_gate{};
 QuadViewCVarOverride g_quad_foliage_min_screen_size{L"foliage.MinimumScreenSize"};
 // Read only: the game's resolution scale, which shrinks all four views.
 QuadViewCVarOverride g_quad_screen_percentage{L"r.ScreenPercentage"};
@@ -161,21 +160,17 @@ QuadViewCVarOverride g_quad_eye_adaptation_quality{L"r.EyeAdaptationQuality"};
 void VR::update_quad_view_cvars() {
     // Before anything that asks whether the four views run.
     {
-        using Gate = uevr::quadview::InstancedStereoGate;
-        const bool wanted = FFakeStereoRenderingHook::is_quad_view_wanted();
-        const auto previous = m_quad_view_instancing.load();
-        const bool hold = g_quad_instanced_stereo_gate.step(wanted, wanted ? g_quad_instanced_stereo.read() : std::nullopt);
-        const auto state = g_quad_instanced_stereo_gate.state;
-        // Stop the four views before the game gets its setting back.
-        m_quad_view_instancing.store(state);
-        g_quad_instanced_stereo.update(hold ? std::optional<float>{0.0f} : std::nullopt);
-
-        if (state != previous && g_quad_instanced_stereo_gate.changed) {
-            if (state == Gate::State::Ready) {
-                spdlog::info("[QuadView] Instanced stereo is off: starting the four views");
-            } else if (state == Gate::State::Refused) {
-                spdlog::warn("[QuadView] Instanced stereo could not be turned off; rendering Native Stereo instead");
-            }
+        using uevr::quadview::Instancing;
+        auto state = Instancing::Unknown;
+        if (FFakeStereoRenderingHook::is_quad_view_wanted()) {
+            const auto value = g_quad_instanced_stereo.read();
+            state = value && *value != 0.0f ? Instancing::On : Instancing::Off;
+        }
+        if (m_quad_view_instancing.exchange(state) != state && state != Instancing::Unknown) {
+            spdlog::info("[QuadView] Instanced stereo is {}: {}", state == Instancing::On ? "on" : "off",
+                state == Instancing::On ? "drawing a wide and a sharp pair" : "one primary view");
+            // The log is only flushed on errors; keep this if the game crashes.
+            spdlog::default_logger()->flush();
         }
     }
 
@@ -297,8 +292,9 @@ void VR::draw_quad_view_ui() {
     const ImVec4 warn{1.0f, 0.6f, 0.2f, 1.0f};
     const ImVec4 good{0.4f, 0.9f, 0.4f, 1.0f};
 
-    if (m_quad_view_instancing.load() == uevr::quadview::InstancedStereoGate::State::Refused) {
-        ImGui::TextColored(warn, "Quad View is off: this game draws both eyes in one go (instanced stereo) and it could\nnot be turned off. The game renders plain Native Stereo.");
+    if (m_quad_view_instancing.load() == uevr::quadview::Instancing::On) {
+        ImGui::TextWrapped("This game draws its views in pairs (instanced stereo), so the sharp area can differ in brightness "
+            "from the rest. If it does, use Freeze auto-exposure.");
     }
     if (m_extreme_compat_mode->value()) {
         ImGui::TextColored(warn, "Quad View is off: Extreme Compatibility Mode renders one view at a time.");

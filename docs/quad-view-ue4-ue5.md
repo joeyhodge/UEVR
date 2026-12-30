@@ -468,16 +468,19 @@ returns `eSSP_FULL` for it, which is what later UE5 versions do themselves.
 **Symptom.** Assetto Corsa Rally (UE5.6.1, D3D12) crashed in its own renderer
 right after the first four-view frame.
 
-**Cause.** The game has `vr.InstancedStereo` on. Unreal then draws a primary
-view together with the one after it, as a left/right pair. In the same game,
-modes that give the engine a single view crashed because that second view was
-missing. That instanced stereo also causes the four-view crash is likely, not
-proven.
+**Cause.** The game has `vr.InstancedStereo` on. Unreal then fills the
+per-object visibility table of a primary view and copies it to the one or two
+secondaries right after it. With one primary and three secondaries the fourth
+view got no table, and the first pass that read it crashed (the registers show
+view 3). In the same game, modes that give the engine a single view crashed
+because the second view was missing.
+**What did not work.** Setting `vr.InstancedStereo` to 0 before the four views.
+The game then stopped with "Missing uniform buffer ... stage SF_Vertex" for many
+shaders, most likely because they were compiled for instanced stereo.
 
-**Fix.** `InstancedStereoGate` sets the variable to 0, checks that it reads 0,
-and starts the four views a few frames later. The `FSceneView` constructor
-reads it again for every view. The game gets its value back when Quad View is
-turned off. Not tested in a headset yet.
+**Fix.** Leave it on and give Unreal two pairs: both left views are primaries.
+The sharp pair then has its own exposure; *Freeze auto-exposure* evens it out. Not
+tested in a headset yet.
 
 The same game also asks for a view with an index of 2 of its own.
 `ExtraViewFilter` keeps it apart from Quad View's left sharp view.
