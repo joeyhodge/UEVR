@@ -69,21 +69,28 @@ void test_target_recovery() {
 void test_glory_family() {
     namespace g = uevr::ue60::glory;
     constexpr uintptr_t base = 0x140000000;
-    constexpr uintptr_t context = base + g::context_table;
-    constexpr uintptr_t table = base + g::family_table;
+    constexpr g::Runtime image{base, g::original.size, g::original.slate, &g::original};
+    constexpr g::Runtime update{base, g::december_update.size, g::december_update.slate, &g::december_update};
+    constexpr uintptr_t context = base + g::original.renderer.context_table;
+    constexpr uintptr_t table = base + g::original.renderer.family_table;
     Code source{std::vector<uint8_t>(0x1c0)};
     auto put = [&](size_t offset, uintptr_t value) { std::memcpy(source.bytes.data() + offset, &value, 8); };
     put(0,context); put(0x30,0x50000); put(0x60,0x60000); put(0x180,0x70000);
     source.bytes[0xd6] = 1;
-    expect(g::viewport_family(source.memory(), base, 0x1000), "Glory fresh viewport family");
+    expect(g::viewport_family(source.memory(), image, 0x1000), "Glory fresh viewport family");
+    expect(!g::viewport_family(source.memory(), update, 0x1000), "reject previous family with updated build");
+    put(0, base + update.renderer().context_table);
+    expect(g::viewport_family(source.memory(), update, 0x1000) &&
+           !g::viewport_family(source.memory(), image, 0x1000), "new context is not interchangeable with previous build");
+    put(0, context);
     for (size_t offset : {0x38,0x40,0x48,0x178,0x188,0x190,0x198,0x1a0}) {
         put(offset, 1);
-        expect(!g::viewport_family(source.memory(), base, 0x1000), "reject depth, requests, renderer or late interfaces");
+        expect(!g::viewport_family(source.memory(), image, 0x1000), "reject depth, requests, renderer or late interfaces");
         put(offset, 0);
     }
     for (size_t offset : {0xd0,0xd6,0xd7}) {
         source.bytes[offset] ^= 1;
-        expect(!g::viewport_family(source.memory(), base, 0x1000), "reject additional, non-first or consumed family");
+        expect(!g::viewport_family(source.memory(), image, 0x1000), "reject additional, non-first or consumed family");
         source.bytes[offset] ^= 1;
     }
     static std::array<uintptr_t, 2> views{0x80000,0x90000}, copied{};
@@ -95,7 +102,7 @@ void test_glory_family() {
     const auto copy = +[](void* data, const void* family) -> void* {
         std::memcpy(data, family, 0x1c0);
         copied = views;
-        uintptr_t header[]{0x140000000ull + g::family_table, reinterpret_cast<uintptr_t>(copied.data())};
+        uintptr_t header[]{0x140000000ull + g::original.renderer.family_table, reinterpret_cast<uintptr_t>(copied.data())};
         std::memcpy(data, header, sizeof(header));
         return data;
     };
@@ -121,18 +128,55 @@ void test_glory_family() {
     }
     expect(destroyed && source.bytes == original, "clone releases no borrowed owner and leaves original intact");
 }
+void test_glory_relocation() {
+    namespace g = uevr::ue60::glory;
+    constexpr auto v1 = g::reviewed(0xf7748022);
+    constexpr auto v2 = g::reviewed(0x3471855b);
+    static_assert(v1 && v2 && v1 != v2 && !g::reviewed(0xf7748023));
+    static_assert(v1->slate.lookup() == 0x45ac4e2 && v2->slate.lookup() == 0x45ac722 &&
+        v2->slate.getter == 0x6193e50 && v2->renderer.renderer == 0x5318970);
+    constexpr g::Runtime ui_only{0x1000, v2->size, v2->slate};
+    expect(!g::linked_renderer({}, ui_only) && !ui_only.renderer().renderer &&
+           !g::layered_window({}, ui_only, ui_only.base + v1->slate.window),
+           "UI-only proof does not authorize the renderer or a different Slate owner");
+    expect(!g::valid_range(UINTPTR_MAX - 10, 11, 0, 1) && !g::valid_range(1, 5, 2, 4),
+           "reject overflowing or incomplete image ranges");
+    Code page{std::vector<uint8_t>(0x80010)};
+    constexpr g::Runtime r{0x1000, 0x80010};
+    constexpr uint64_t key = 0x0102030405060708ull;
+    const auto search = [&] {
+        return g::find_unique(page.memory(), r, 0x40000, key, [](uintptr_t) { return true; });
+    };
+    std::memcpy(page.bytes.data() + 4094, &key, sizeof(key));
+    expect(search() == 4094, "unique anchor spanning two chunks");
+    std::memcpy(page.bytes.data() + 0x70000, &key, sizeof(key));
+    expect(!search(), "two proven candidates are ambiguous");
+    page.bytes.resize(8192);
+    expect(!search(), "unreadable remainder cannot establish uniqueness");
+    std::array<uint8_t, 8> bytes{0x4c,0x89,0xe9,0xe8,0,0,0,0};
+    const auto signature = g::fingerprint(bytes);
+    std::array<uintptr_t, 1> targets{};
+    auto validate = [&] { return g::relocated(page.memory(), r, 0x1000, bytes, {4}, targets, signature); };
+    bytes[4] = 0x34;
+    expect(validate() && targets[0] == 0x103c, "only the call displacement may relocate");
+    bytes[2] ^= 1;
+    expect(!validate(), "a changed source register invalidates relocation");
+    bytes[2] ^= 1;
+    bytes[7] = 0x70;
+    expect(!validate(), "out-of-image callback rejected");
+}
+
 void test_glory() {
     namespace g = uevr::ue60::glory;
     namespace rt = uevr::ue58_owned_ui;
-    expect(g::matches_image(0x60000, 0, 0xf7748022, g::image_size) &&
-        !g::matches_image(0x60000, 0, 0xf7748023, g::image_size) &&
-        !g::matches_image(0x60000, 1, 0xf7748022, g::image_size), "Glory identity is build-specific");
+    test_glory_relocation();
+    constexpr g::Runtime image{0x1000, 4};
     Code range{{1,2,3,4}};
     const auto digest = g::fingerprint(range.bytes);
-    expect(g::code<4>(range.memory(), 0x1000, 0, digest) &&
-        !g::code<4>(range.memory(), 0x1000, 1, digest), "code must be readable and executable in full");
+    expect(g::code<4>(range.memory(), image, 0, digest) &&
+        !g::code<4>(range.memory(), image, 1, digest), "code must be readable and executable in full");
     range.bytes[1] ^= 0x40;
-    expect(!g::code<4>(range.memory(), 0x1000, 0, digest), "changed ownership code fails closed");
+    expect(!g::code<4>(range.memory(), image, 0, digest), "changed ownership code fails closed");
     const g::Window scope{12, 13};
     expect(scope.accepts(12,13,14,14,14) && !scope.accepts(11,13,14,14,14) &&
         !scope.accepts(12,15,14,14,14) && !scope.accepts(12,13,14,15,14) &&
