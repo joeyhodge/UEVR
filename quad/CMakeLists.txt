@@ -1,4 +1,4 @@
-set(UEVR_QV_EMBED_ZIP "" CACHE FILEPATH "Official Quad-Views-Foveated v2.0.1 ReleaseEmbed archive (optional)")
+set(UEVR_QV_EMBED_ZIP "" CACHE FILEPATH "Official Quad-Views-Foveated v2.0.1 Embed archive (optional)")
 add_library(quad-protocol STATIC QuadLayer.cpp QuadProtocol.cpp)
 target_compile_features(quad-protocol PUBLIC cxx_std_23)
 target_include_directories(quad-protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -12,10 +12,12 @@ target_sources(uevr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/QuadEngine.cpp")
 
 # Never download or install a layer, write registry keys or modify a user's settings.
 if(UEVR_QV_EMBED_ZIP)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${UEVR_QV_EMBED_ZIP}")
     file(SHA256 "${UEVR_QV_EMBED_ZIP}" archive_sha)
     if(NOT archive_sha STREQUAL "8c66601a3e403605690d74461c08187da9770443ac2f06660205032921e4ae69")
-        message(FATAL_ERROR "Expected the unmodified Quad-Views-Foveated v2.0.1 ReleaseEmbed archive")
+        message(FATAL_ERROR "Expected the unmodified Quad-Views-Foveated v2.0.1 Embed archive")
     endif()
+    configure_file(README.md "${CMAKE_BINARY_DIR}/bin/uevr/Quad-Views.md" COPYONLY)
     file(ARCHIVE_EXTRACT INPUT "${UEVR_QV_EMBED_ZIP}"
         DESTINATION "${CMAKE_BINARY_DIR}/bin/uevr/quad-views-layer"
         PATTERNS LICENSE THIRD_PARTY XR_APILAYER_MBUCCHIA_quad_views_foveated.dll
@@ -34,5 +36,8 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
     if(UEVR_QV_EMBED_ZIP)
         add_test(NAME quad-layer-tests COMMAND quad-contract-tests
             "${CMAKE_BINARY_DIR}/bin/uevr/quad-views-layer")
+        add_test(NAME quad-package-tests COMMAND "${CMAKE_COMMAND}"
+            "-Darchive=${UEVR_QV_EMBED_ZIP}" "-Dexpected=${archive_sha}"
+            "-Doutput=${CMAKE_BINARY_DIR}/bin/uevr" -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyPackage.cmake")
     endif()
 endif()

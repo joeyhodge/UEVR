@@ -12,12 +12,16 @@ actor filters or LOD edits.
 
 ## Build and run
 
+- On the `quad` branch, download **uevr-quad-experimental** from the Dev Release workflow.
+  The separate **uevr** artifact is the ordinary control, compiled without Quad Views.
+  The experimental build includes the layer but does not opt any profile in automatically.
 - The CMake switch `UEVR_ENABLE_QUAD_VIEWS` defaults to OFF. Use a separate x64 Release build directory.
   To include the development pilot, configure with `-DUEVR_ENABLE_QUAD_VIEWS=ON` and
-  `-DUEVR_QV_EMBED_ZIP=<absolute path to ReleaseEmbed.zip>` using the official
+  `-DUEVR_QV_EMBED_ZIP=<absolute path to OpenXR-Quad-Views-Foveated-Embed-2.0.1.zip>` using the official
   [2.0.1 release](https://github.com/mbucchia/Quad-Views-Foveated/releases/tag/2.0.1).
   Keep the packaged `quad-views-layer` directory including the notices next to UEVRBackend.dll.
-  The build does not fetch or register a layer. A missing layer cannot enable Quad.
+  Only the pilot CI job downloads this pinned archive. CMake checks it before extraction.
+  Nothing registers a layer system-wide. A missing layer cannot enable Quad.
 - Use the **reviewed Win64 UE5.8.4 Development build** only. The image identity and allocation
   proof are in QuadEngine.cpp. Neither the game name nor the engine version alone is sufficient.
   A different executable needs its own review. The first adapter is D3D12, non-instanced, one
