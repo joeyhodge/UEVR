@@ -80,6 +80,7 @@ private:
         const RECT& src_rect);
 
     bool ensure_ui_invert_resources();
+    void draw_quad_layer_outline(ID3D11Texture2D* destination);
     void render_ui_invert_to_rt(ID3D11Texture2D* render_target, TextureContext& srv, float invert_amount);
     bool ensure_daysgone_ui_key_resources();
     bool render_daysgone_ui_key_to_rt(

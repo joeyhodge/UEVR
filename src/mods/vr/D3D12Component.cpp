@@ -5593,7 +5593,18 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                 backbuffer.Get() == m_game_tex.texture.Get() &&
                                 (scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET || ue59_present_scene) &&
                                 openxr_runtime->frame_state.shouldRender == XR_TRUE;
-                            if (!omit_native_fix_scene) {
+                            if (!omit_native_fix_scene && vr->is_quad_view_layer_outline_wanted()) {
+                                // Quad View: mark the sharp area in the submitted copy, never
+                                // in the game's own texture.
+                                ID3D12Resource* image{};
+                                m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(),
+                                    [&image](d3d12::CommandContext&, ID3D12Resource* destination) { image = destination; },
+                                    [&](d3d12::CommandContext& commands) {
+                                        if (commands.ready() && draw_quad_layer_outline(device, commands.cmd_list.Get(), image)) {
+                                            commands.has_commands = true;
+                                        }
+                                    }, scene_source_state, nullptr);
+                            } else if (!omit_native_fix_scene) {
                                 m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
                             } else {
                                 m_last_native_fix_guarded_serial = stale_native_capture.serial;
@@ -6221,6 +6232,55 @@ void D3D12Component::log_openxr_swapchain_recreate(VR* vr, uint32_t reasons, uin
         swapchain_count);
 }
 
+// Quad View: thin green rectangles around the sharp areas, drawn into the
+// submitted swapchain image (in RENDER_TARGET state). True when it recorded.
+bool D3D12Component::draw_quad_layer_outline(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* destination) {
+    if (device == nullptr || destination == nullptr) {
+        return false;
+    }
+
+    const auto desc = destination->GetDesc();
+    const auto rects = VR::get()->get_quad_view_layer_outline((uint32_t)desc.Width, desc.Height);
+    if (rects.empty()) {
+        return false;
+    }
+
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) {
+        SPDLOG_WARN_ONCE("[QuadView][D3D12] Cannot draw the outline into the swapchain image (fmt {} flags 0x{:x})",
+            (uint32_t)desc.Format, (uint32_t)desc.Flags);
+        return false;
+    }
+
+    // One slot, rewritten each time: an RTV is read when the clear is recorded.
+    if (m_quad_outline_rtv_heap == nullptr) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+        if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_quad_outline_rtv_heap)))) {
+            return false;
+        }
+    }
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    switch (desc.Format) { // swapchain images can be typeless
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: rtv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+    default: rtv_desc.Format = desc.Format; break;
+    }
+    const auto rtv = m_quad_outline_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(destination, &rtv_desc, rtv);
+
+    std::vector<D3D12_RECT> native{};
+    native.reserve(rects.size());
+    for (const auto& r : rects) {
+        native.push_back({(LONG)r.x, (LONG)r.y, (LONG)(r.x + r.w), (LONG)(r.y + r.h)});
+    }
+    const float green[4]{0.0f, 1.0f, 0.0f, 1.0f};
+    cmd->ClearRenderTargetView(rtv, green, (UINT)native.size(), native.data());
+    return true;
+}
+
 std::unique_ptr<DirectX::DX12::SpriteBatch> D3D12Component::setup_sprite_batch_pso(
     DXGI_FORMAT output_format, 
     std::span<const uint8_t> ps, 
@@ -6829,6 +6889,7 @@ void D3D12Component::on_reset(VR* vr) {
     if (!reset_mirror_first) { m_game_ui_tex.reset(); }
     reset_ue58_converted_ui_textures();
     m_game_tex.reset();
+    m_quad_outline_rtv_heap.Reset();
     m_sw_zero_company_scene_source_tex.reset();
     m_sw_zero_company_scene_snapshot_tex.reset();
     if (!reset_mirror_first) { m_ue58_spectator_tex.reset(); }

@@ -65,6 +65,7 @@
 #include "UObjectHook.hpp"
 #include "GameSpecific.hpp"
 #include "vr/KtjLOpenXRFactory.hpp"
+#include "vr/QuadViewLayer.hpp"
 
 namespace {
 bool is_stalker2_executable_cached();
@@ -3102,12 +3103,21 @@ std::optional<std::string> VR::initialize_openxr() {
                     spdlog::info("[VR] Found OpenXR extension: {}", extension_property.extensionName);
                 }
 
-                const std::unordered_set<std::string> wanted_extensions {
+                std::unordered_set<std::string> wanted_extensions {
                     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
                     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME,
                     uevr::steam_frame::extension
                     // To be seen if we need more!
                 };
+
+                // Quad View: ask for eye tracking only when it will be used, so
+                // every other mode starts OpenXR exactly as before. (Settings are
+                // loaded before this runs; switching to Quad View needs a restart.)
+                if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW && m_quad_view_follow_gaze->value()) {
+                    wanted_extensions.insert(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+                    // Fallback for runtimes without EXT (Quest Pro on Meta's runtime).
+                    wanted_extensions.insert(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
+                }
 
                 for (const auto& extension_property : extension_properties) {
                     if (wanted_extensions.contains(extension_property.extensionName)) {
@@ -3121,8 +3131,36 @@ std::optional<std::string> VR::initialize_openxr() {
             spdlog::error("[VR] Unknown error while enumerating OpenXR extensions");
         }
 
+        // Quad View through the Quad-Views-Foveated API layer (QuadViewLayer.hpp).
+        std::vector<const char*> api_layers{};
+        const auto extensions_without_quad_layer = extensions;
+        if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW) {
+            namespace layer = uevr::quadview::layer;
+            layer::Config config{};
+            config.sharpen = get_quad_view_sharpen();
+            config.edge_blend = get_quad_view_edge_blend();
+            // The new runtime object has not loaded its own settings yet.
+            const utility::Config cfg{Framework::get_persistent_dir("config.txt").string()};
+            const auto resolution_scale = cfg.get<float>(m_openxr->resolution_scale->get_config_name()).value_or(1.0f);
+            config.output_scale = resolution_scale * m_quad_view_focus_density->value();
+
+            const auto backend = utility::get_module_pathw(g_framework->get_framework_module());
+            const auto startup = layer::prepare(backend ? std::filesystem::path{*backend}.parent_path() : std::filesystem::path{}, config);
+            m_openxr->quad_layer_problem = startup.problem;
+            if (startup.available) {
+                m_openxr->quad_layer_requested = true;
+                m_openxr->quad_layer_edge_blend = config.edge_blend;
+                extensions.push_back(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
+                if (startup.name_layer) {
+                    api_layers.push_back(layer::NAME);
+                }
+            }
+        }
+
         XrInstanceCreateInfo instance_create_info{XR_TYPE_INSTANCE_CREATE_INFO};
         instance_create_info.next = nullptr;
+        instance_create_info.enabledApiLayerCount = (uint32_t)api_layers.size();
+        instance_create_info.enabledApiLayerNames = api_layers.data();
         instance_create_info.enabledExtensionCount = (uint32_t)extensions.size();
         instance_create_info.enabledExtensionNames = extensions.data();
 
@@ -3170,6 +3208,18 @@ std::optional<std::string> VR::initialize_openxr() {
             spdlog::info("[KTJL][OpenXR][FactoryRepair] Corrected create result={}, instance={}",
                 static_cast<int32_t>(result), (void*)m_openxr->instance);
             ktjl_factory_repair->finish(result == XR_SUCCESS && m_openxr->instance != XR_NULL_HANDLE);
+        }
+
+        if (result != XR_SUCCESS && m_openxr->quad_layer_requested) {
+            // Never lose VR over the layer: start again without it.
+            spdlog::warn("[QuadView][Layer] xrCreateInstance failed with the layer ({}); starting without it", static_cast<int32_t>(result));
+            m_openxr->quad_layer_requested = false;
+            m_openxr->quad_layer_problem = "OpenXR did not start with the Quad-Views-Foveated layer. The log has the error code.";
+            instance_create_info.enabledApiLayerCount = 0;
+            instance_create_info.enabledApiLayerNames = nullptr;
+            instance_create_info.enabledExtensionCount = (uint32_t)extensions_without_quad_layer.size();
+            instance_create_info.enabledExtensionNames = extensions_without_quad_layer.data();
+            result = xrCreateInstance(&instance_create_info, &m_openxr->instance);
         }
 
         // we can't convert the result to a string here
@@ -3271,7 +3321,23 @@ std::optional<std::string> VR::initialize_openxr() {
     spdlog::info("[VR] Getting OpenXR system properties");
 
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemEyeGazeInteractionPropertiesEXT eye_gaze_properties{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+    XrSystemEyeTrackingPropertiesFB fb_eye_tracking_properties{XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB};
+    if (m_openxr->enabled_extensions.contains(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
+        eye_gaze_properties.next = system_properties.next;
+        system_properties.next = &eye_gaze_properties;
+    }
+    if (m_openxr->enabled_extensions.contains(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME)) {
+        fb_eye_tracking_properties.next = system_properties.next;
+        system_properties.next = &fb_eye_tracking_properties;
+    }
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
+    m_openxr->eye_gaze_supported = result == XR_SUCCESS && eye_gaze_properties.supportsEyeGazeInteraction == XR_TRUE;
+    m_openxr->fb_eye_tracking_supported = result == XR_SUCCESS && fb_eye_tracking_properties.supportsEyeTracking == XR_TRUE;
+    if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW) {
+        spdlog::info("[QuadView] Eye gaze interaction supported: {} (FB eye tracking fallback: {})",
+            m_openxr->eye_gaze_supported, m_openxr->fb_eye_tracking_supported);
+    }
 
     if (result != XR_SUCCESS) {
         m_openxr->error = "Could not get system properties: " + m_openxr->get_result_string(result);
@@ -4872,6 +4938,8 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     const bool hitch_diagnostics_enabled = m_enable_hitch_diagnostics->value();
 
     m_cvar_manager->on_pre_engine_tick(engine, delta);
+
+    update_quad_view_culling(engine, letterbox_runtime);
     if (!hitch_diagnostics_enabled) {
         if (m_hitch_diagnostics_enabled_last_frame) {
             stop_hitch_snapshot_writer();
@@ -5278,7 +5346,7 @@ void VR::update_subnautica2_native_water_compatibility(sdk::UGameEngine* engine)
         g_framework->is_dx12() &&
         is_hmd_active() &&
         m_compatibility_subnautica2_native_water->value() &&
-        m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
+        is_native_stereo_method() &&
         !m_native_stereo_fix->value();
 
     if (!active) {
@@ -5532,7 +5600,7 @@ void VR::update_1666amsterdam_native_postprocess_compatibility(sdk::UGameEngine*
         g_framework->is_dx12() &&
         is_hmd_active() &&
         m_compatibility_1666amsterdam_native_postprocess->value() &&
-        m_rendering_method->value() == RenderingMethod::NATIVE_STEREO &&
+        is_native_stereo_method() &&
         !m_native_stereo_fix->value();
 
     if (!active) {
@@ -6141,7 +6209,7 @@ void VR::set_windrose_meta_ui_2d_state_active(
     bool force_2d,
     bool active)
 {
-    if (m_rendering_method->value() != RenderingMethod::NATIVE_STEREO) {
+    if (!is_native_stereo_method()) {
         return;
     }
 
@@ -7537,6 +7605,8 @@ void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
         }
     }
 
+    update_quad_view_cvars();
+
     if (frame_count != 0 && is_using_afr() && frame_count % 2 == 0) {
         if (runtime->is_openxr()) {
             std::scoped_lock __{ m_openxr->sync_assignment_mtx };
@@ -8895,6 +8965,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     "UE6: using alternating eyes. A standalone viewport redraw has not been verified.");
             }
             m_synced_afr_method->draw("Synced Sequential Method");
+
+            if (m_rendering_method->value() == RenderingMethod::QUAD_VIEW) {
+                draw_quad_view_ui();
+            }
         }
 
         m_world_scale->draw("World Scale");
