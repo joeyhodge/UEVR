@@ -104,6 +104,29 @@ bool exchange_preset(const char* name, bool write, Transfer transfer) noexcept t
     return true;
 } catch (...) { return false; }
 
+inline void edit_focus(player_focus::Distances& settings) {
+    const auto slider = [](const char* label, std::atomic<unsigned>& target, unsigned initial) {
+        float meters = initial * 0.1f;
+        if (ImGui::SliderFloat(label, &meters, 3.0f, 10.0f, "%.1f m") && std::isfinite(meters)) {
+            target.store(unsigned(std::lround(std::clamp(meters, 3.0f, 10.0f) * 10)));
+        }
+    };
+    slider("Player Focus distance", settings.common, settings.get(parks));
+    ImGui::TextWrapped("Defensive Player Focus orbit only. Trigger / Life zoom stays manual. Default: 5.5 m.");
+    const auto park = settings.last_park.load(std::memory_order_relaxed);
+    if (park >= parks) { ImGui::TextDisabled("Park options unlock on a verified Player Focus orbit."); return; }
+    ImGui::PushID(int(park));
+    auto& row = settings.overrides[park];
+    bool custom = player_focus::valid_dm(row.load());
+    ImGui::Text("Last verified park: %u", park);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Override distance here", &custom)) {
+        row.store(custom ? settings.get(parks) : 0u);
+    }
+    if (custom) { slider("This park's distance", row, settings.get(park)); }
+    ImGui::PopID();
+}
+
 inline void edit_tv(State& state, tv::Tunings legacy) {
     static int park = parks, view = 0;
     static bool batting = false;
@@ -285,6 +308,14 @@ void VR::load_prospi_matchday(const utility::Config& cfg, bool defaults, bool pr
         md.comfort.turn.store(!defaults && cfg.get<bool>("VR_ProSpiEaseTurn").value_or(false));
         md.comfort.dim.store(!defaults && cfg.get<bool>("VR_ProSpiSeatDim").value_or(false));
         md.roof_check.store(!defaults && cfg.get<bool>("VR_ProSpiStadiumSingleCheck").value_or(false));
+        namespace pf = uevr::prospi::player_focus;
+        const auto dm = defaults ? pf::default_dm : day::read_number(cfg,"VR_ProSpiPlayerFocusDm",pf::default_dm);
+        md.focus.common.store(pf::valid_dm(dm) ? dm : pf::default_dm);
+        for (unsigned p=0; p<pf::parks; ++p) {
+            const auto value = defaults ? 0u : day::read_number(cfg,"VR_ProSpiPlayerFocusParkDm_"+std::to_string(p),0);
+            md.focus.overrides[p].store(pf::valid_dm(value) ? value : 0u);
+        }
+        md.preserve_plate.store(!defaults && cfg.get<bool>("VR_ProSpiSeatPreservePlate").value_or(false));
     }
     md.ease.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayEase").value_or(false));
     md.crowd.store(!defaults && cfg.get<bool>("VR_ProSpiMatchDayCrowd").value_or(false));
@@ -329,6 +360,13 @@ void VR::save_prospi_matchday(utility::Config& cfg, bool preset) {
         cfg.set<bool>("VR_ProSpiEaseTurn",md.comfort.turn.load());
         cfg.set<bool>("VR_ProSpiSeatDim",md.comfort.dim.load());
         cfg.set<bool>("VR_ProSpiStadiumSingleCheck",md.roof_check.load());
+        cfg.set<unsigned>("VR_ProSpiPlayerFocusDm",md.focus.common.load());
+        for (unsigned p=0; p<day::parks; ++p) {
+            if (const auto dm = md.focus.overrides[p].load()) {
+                cfg.set<unsigned>("VR_ProSpiPlayerFocusParkDm_"+std::to_string(p),dm);
+            }
+        }
+        cfg.set<bool>("VR_ProSpiSeatPreservePlate",md.preserve_plate.load());
     }
     cfg.set<bool>("VR_ProSpiMatchDayHaptics",md.haptics.load());
     cfg.set<int>("VR_ProSpiMatchDayGain",md.strength.load());
@@ -355,6 +393,7 @@ void VR::draw_prospi_matchday() {
     ImGui::TextWrapped("Stadium: reuse only the component check within one roof callback. No visibility rules change.");
     ImGui::TextWrapped("Camera tools require Mode 3 and the automatic camera. Match Day does not switch rendering modes.");
     if (baseball) {
+        day::edit_focus(md.focus);
         struct Options { bool ease, haptics, crowd, shadows; };
         static std::optional<Options> custom;
         const auto apply = [&](Options v) {
@@ -409,6 +448,20 @@ void VR::draw_prospi_matchday() {
     }
     if (ImGui::TreeNode("Spectator seat (Experimental)")) {
         ImGui::TextWrapped("For CPU exhibitions only. Pins the game camera, not head tracking. Travel or loss of camera ownership releases the seat.");
+        if (baseball) {
+            day::toggle("Keep catcher and plate umpire visible (Experimental)",md.preserve_plate);
+            if (md.preserve_plate.load()) {
+                ImGui::TextWrapped("Pinned seats only. Requires Balanced player preservation and the game's standard behind-plate pitch view. Field-level and close seats are excluded.");
+                if (m_prospi_player_visibility_mode.load() != uint8_t(ProSpiPlayerVisibilityMode::BALANCED)) {
+                    ImGui::TextDisabled("Waiting for Balanced player preservation.");
+                } else if (!m_prospi_player_native_ready.load(std::memory_order_acquire) || !md.plate_supported) {
+                    ImGui::TextDisabled("Plate player layout not verified.");
+                } else {
+                    ImGui::TextDisabled("Session restores: catcher %llu / plate umpire %llu",
+                        (unsigned long long)md.plate_restores[0].load(), (unsigned long long)md.plate_restores[1].load());
+                }
+            }
+        }
         const auto edition = m_prospi_subject_edition.load();
         if (!edition) { m_prospi_subject_validate_requested.store(true); }
         if (edition > 0 && uses_prospi_camera_cut_guard()) {

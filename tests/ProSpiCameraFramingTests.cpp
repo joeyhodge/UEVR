@@ -9,6 +9,7 @@
 #include "ProSpiSubjectFramingTests.hpp"
 #include "ProSpiTvPitchingTests.hpp"
 #include "ProSpiPlayerFocusTests.hpp"
+#include "ProSpiPlatePairTests.hpp"
 #include "mods/vr/ProSpiCameraCutGuard.hpp"
 
 #include <nlohmann/json.hpp>
@@ -1565,6 +1566,7 @@ int main(int argc, char** argv) {
         prospi_subject_framing_tests::run([](bool passed, const char* message) { require(passed, message); });
         prospi_tv_pitching_tests::run([](bool passed, const char* message) { require(passed, message); });
         prospi_player_focus_tests::run([](bool passed, const char* message) { require(passed, message); });
+        prospi_plate_pair_tests::run([](bool passed, const char* message) { require(passed, message); });
         captured_fixtures(fixtures); guards(fixtures); native_focus_guards(); current_near_home_height_guards(); close_focus_guards(); baseline_focus_guards(); cut_guards();
         current_marked_height_fixtures(read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-20261009-marked-height.json"));
         hokkaido_fixtures(read_json(std::filesystem::path{argv[1]}.parent_path() / "prospi-hokkaido-cut-framing.json"));

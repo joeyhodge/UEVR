@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ProSpiTvPitching.hpp"
+#include "ProSpiPlayerFocus.hpp"
+#include "ProSpiPlatePair.hpp"
 #include "ProSpiSpectatorSeats.hpp"
 #include "ProSpiBroadcast.hpp"
 #include "EBaseballSlowShots.hpp"
@@ -673,6 +675,11 @@ struct Shortcuts {
 };
 
 struct State {
+    player_focus::Distances focus;
+    std::atomic<bool> preserve_plate{};
+    bool plate_supported{}; // Published with the verified native player layout.
+    plate::Window plate_window; // Game thread only.
+    std::array<std::atomic<uint64_t>, 2> plate_restores{};
     Comfort comfort;
     Shortcuts shortcuts;
     std::future<bool> report;

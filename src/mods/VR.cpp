@@ -6524,6 +6524,7 @@ void VR::attempt_hook_prospi_player_visibility() {
             m_prospi_player_visibility_hook = std::move(hook);
             m_prospi_player_visibility_hook_address.store(address);
             m_prospi_player_visibility_hook_status.store(1);
+            m_matchday.plate_supported = uevr::prospi::plate::verify_roles(read_prospi_player_bytes, *m_prospi_player_layout);
             m_prospi_player_native_ready.store(true, std::memory_order_release);
             SPDLOG_INFO("[PROSPI_PLAYER_VISIBILITY] Validated {} native player bounds/transform/enabled/handoff contract; fixed 256-state cache, no object scan (RVA 0x{:x})",
                 get_prospi_game_variant_name(), m_prospi_player_layout->handoff);
@@ -6580,6 +6581,43 @@ void VR::attempt_hook_prospi_player_visibility() {
         get_prospi_game_variant_name(),
         hook_address,
         hook_address - module_base);
+}
+
+bool VR::preserve_prospi_plate_actor(const uevr::prospi::players::Layout& layout,
+    const uevr::prospi::players::State& state, uint64_t scope, uint64_t generation, int64_t now,
+    safetyhook::Context& ctx) {
+    using namespace uevr::prospi;
+    auto& md = m_matchday;
+    const auto pinned = [&] {
+        return md.stand.active.load(std::memory_order_acquire) &&
+            md.stand.command.load(std::memory_order_acquire) == matchday::Command::none;
+    };
+    if (!md.plate_supported || !pinned() || GetCurrentThreadId() != m_prospi_player_thread.load()) { return false; }
+    const auto tick = m_prospi_player_tick.load(std::memory_order_relaxed);
+    auto& window = md.plate_window;
+    if (!window.ready(tick, now, scope, generation, md.stand.park.load())) { return false; }
+
+    const auto actor = plate::identify(read_prospi_player_bytes, layout, state);
+    if (!actor || !window.observe(tick, actor->role, state.identity)) { return false; }
+    std::array<players::View, 2> views{};
+    {
+        std::unique_lock lock{m_prospi_player_views_mutex, std::try_to_lock};
+        if (!lock.owns_lock()) { return false; }
+        views = m_prospi_player_views;
+    }
+    if (!window.in_view(views, actor->bounds, now) || !uses_prospi_camera_cut_guard() || m_disable_vr) { return false; }
+    const auto current = players::read_state(read_prospi_player_bytes, layout, state.identity.state);
+    if (!current || *current != state || !md.preserve_plate.load() || !pinned() ||
+        !m_prospi_player_visibility_guard_enabled.load(std::memory_order_acquire) ||
+        m_prospi_player_visibility_mode.load() != uint8_t(ProSpiPlayerVisibilityMode::BALANCED) ||
+        m_prospi_player_scope.load() != scope || m_prospi_player_visibility_balanced_generation.load() != generation) {
+        return false;
+    }
+    // Change only this renderer handoff. Never edit +0x6e0 or teach the
+    // normal player cache that an intentionally hidden model was visible.
+    players::restore_visibility(ctx, layout.r15);
+    md.plate_restores[actor->role == 3 ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 void VR::prospi_player_visibility_hook(safetyhook::Context& ctx) {
@@ -6707,7 +6745,14 @@ void VR::prospi_player_visibility_hook(safetyhook::Context& ctx) {
             mode == ProSpiPlayerVisibilityMode::AGGRESSIVE, in_view, time_ms, generation,
             vr->m_prospi_player_tick.load(std::memory_order_relaxed));
         if (decision == Decision::natural) { ++pending.learned; }
-        else if (decision == Decision::intentional_off) { ++pending.intentional_off; }
+        else if (decision == Decision::intentional_off) {
+            ++pending.intentional_off;
+            if (!visible && mode == ProSpiPlayerVisibilityMode::BALANCED &&
+                vr->m_matchday.preserve_plate.load(std::memory_order_relaxed) &&
+                vr->preserve_prospi_plate_actor(*layout, *state, current_scope, generation, time_ms, ctx)) {
+                ++pending.forced;
+            }
+        }
         else if (decision == Decision::rejected) { ++pending.rejected; }
         else if (decision == Decision::unchanged) { ++pending.skipped; }
         if ((pending.observed & 63) == 0) { vr->m_prospi_player_tracked.store(static_cast<uint32_t>(cache.count(time_ms))); }
@@ -13604,6 +13649,12 @@ void VR::update_game_fov(uevr::prospi::slow_shots::Shot& shadow_shot) {
                 }
             }
             identify_prospi_subject_edition(prospi_native_layout);
+            if (is_ebaseball_pro_spirit && automatic && m_matchday.preserve_plate.load(std::memory_order_relaxed) &&
+                m_matchday.stand.active.load(std::memory_order_relaxed) &&
+                m_prospi_subject_edition.load() == int(uevr::prospi::subject::Edition::ebaseball) &&
+                m_prospi_native_focus_probe.validated_native_layout()) {
+                m_prospi_native_focus_probe.prepare_tv_pitching(m_prospi_subject_layout);
+            }
             uevr::prospi::shot::Identity shot_identity{};
             const auto published_at = uevr::prospi::trace::Recorder::clock_ns();
             if (prospi_identity_allowed && !is_decoupled_pitch_enabled() && !m_match_game_fov_prospi_cinematic_camera_assist->value() &&
@@ -13702,6 +13753,26 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                     result.repair_reason = {};
                 }
             } else if (primary_eye) { stand.reset(); }
+        }
+        if (md.preserve_plate.load(std::memory_order_relaxed) && m_prospi_player_thread.load() == GetCurrentThreadId()) {
+            namespace ps = uevr::prospi;
+            auto& window = md.plate_window;
+            if (result.seat && stand.active.load() && stand.command.load() == ps::matchday::Command::none &&
+                m_prospi_player_native_ready.load(std::memory_order_acquire) && md.plate_supported &&
+                m_prospi_player_visibility_mode.load() == uint8_t(ProSpiPlayerVisibilityMode::BALANCED) &&
+                snapshot->observation_world == m_prospi_player_world && stand.seat_park == stand.park.load() &&
+                stand.seat_park < ps::tv_pitching::park_count(false) && !m_prospi_cutscene_segment_active &&
+                result.status != ps::cut_guard::Status::discontinuity && !snapshot->player_focus &&
+                ps::plate::behind_plate(snapshot->camera, input) &&
+                (primary_eye || m_prospi_native_focus_probe.replay_at_cut(m_prospi_subject_layout,
+                    snapshot->observation_world, stand.seat_park) == ps::tv_pitching::Replay::live)) {
+                window.eye(primary_eye, {snapshot->observation_world, snapshot->observation_pcm,
+                    m_prospi_player_scope.load(), m_prospi_player_visibility_balanced_generation.load(), stand.seat_park},
+                    m_prospi_player_tick.load(), snapshot->epoch, frame, steady_clock_ms(),
+                    ps::matchday::seats::neutral(*result.seat));
+            } else {
+                window.close();
+            }
         }
         auto& comfort=md.comfort;
         if (comfort.vertical.load(std::memory_order_relaxed) || comfort.turn.load(std::memory_order_relaxed) ||
@@ -13840,10 +13911,19 @@ VR::CameraViewOffsets VR::get_camera_view_offsets(const uevr::prospi::trace::Pos
                 focus = uevr::prospi::player_focus::place(snapshot->camera, input, snapshot->identity, current,
                     native, sampled_at, decision.dolly, decision.lift,
                     m_match_game_fov_prospi_camera_safety_outfield_min_z->value(),
-                    m_match_game_fov_prospi_camera_safety_max_up_offset->value());
-                if (focus && !m_prospi_native_focus_probe.owns_player_focus(snapshot->native_layout, native, current.world.address)) {
-                    focus.reset();
-                }
+                    m_match_game_fov_prospi_camera_safety_max_up_offset->value(), [&](auto rig) noexcept {
+                        namespace pf = uevr::prospi::player_focus;
+                        pf::Owner owner;
+                        if (!m_prospi_native_focus_probe.owns_player_focus(snapshot->native_layout, native, current.world.address, owner)) {
+                            return 0u;
+                        }
+                        if (rig != pf::Rig::orbit) { return owner.role == 15 ? pf::default_dm : 0u; }
+                        auto& distances = m_matchday.focus;
+                        if (distances.last_park.load(std::memory_order_relaxed) != owner.park) {
+                            distances.last_park.store(owner.park, std::memory_order_relaxed);
+                        }
+                        return distances.get(owner.park);
+                    });
             }
             uevr::prospi::focus_guard::StereoWindow stereo{};
             std::optional<float> unscaled_margin;

@@ -42,7 +42,7 @@ inline const char* reason_name(Reason reason) noexcept {
     case Reason::center_replay_focus: return "Center-field replay focus corrected";
     case Reason::corner_dugout_focus: return "First-base dugout pan crossing corrected";
     case Reason::corner_pitcher_focus: return "Third-base pitcher pan height corrected";
-    case Reason::player_focus_orbit: return "Right-field Player Focus orbit / Life zoom";
+    case Reason::player_focus_orbit: return "Defensive Player Focus orbit / Life zoom";
     case Reason::player_focus_floor: return "Player Focus below-field cut corrected";
     default: return "Off / unsupported build";
     }

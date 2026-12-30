@@ -117,7 +117,30 @@ void run(Require require) {
         write(controller + 0x324, 0u);
         require(owns() && get().status == Status::no_owner, "Player Focus and TV routes mixed");
         write(match + baseball.role_offset, 7u);
-        require(!owns(), "Player Focus accepted a different role");
+        require(!owns(), "Player Focus expanded without a verified role table");
+        player_focus::Owner observed;
+        const auto expanded_owner = [&] { return player_focus::owns_view(read, layout, sample, world, live, true, &observed); };
+        for (unsigned park = 0; park < player_focus::parks; ++park) {
+            write(match + 0x40, park);
+            for (unsigned role = 7; role <= 15; ++role) {
+                write(match + baseball.role_offset, role);
+                for (unsigned side : {0u,1u}) {
+                    write(match + baseball.batting_offset, side);
+                    require(expanded_owner() && observed.park == park && observed.role == role,
+                        "defensive role or park not proven");
+                }
+            }
+        }
+        write(match + 0x40, player_focus::parks);
+        require(!expanded_owner() && !observed.role, "unknown park authorized Player Focus");
+        write(match + 0x40, 0u);
+        write(match + baseball.batting_offset, 2u);
+        require(!expanded_owner(), "unknown team authorized Player Focus");
+        write(match + baseball.batting_offset, 0u);
+        for (auto role : {0u,1u,6u,16u,UINT32_MAX}) {
+            write(match + baseball.role_offset, role);
+            require(!expanded_owner(), "non-defensive role authorized Player Focus");
+        }
         write(match + baseball.role_offset, 15u);
         write(match + 0x14, 1u);
         require(!owns(), "ordinary game matched Player Focus");
@@ -126,7 +149,7 @@ void run(Require require) {
         require(!owns(), "normal input owner matched Player Focus");
         write(focus_input, base + 0x0b312458);
         write(subsystem + 0x65, uint8_t{1});
-        require(!owns(), "Player Focus affected a replay");
+        require(!owns() && !expanded_owner(), "Player Focus affected a replay");
         write(subsystem + 0x65, uint8_t{0});
         write(manager + camera_cut_flags, camera_cut_mask);
         require(!owns(), "Player Focus accepted a cut");

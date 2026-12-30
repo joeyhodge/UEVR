@@ -2,23 +2,63 @@
 
 #include "ProSpiShotIdentity.hpp"
 #include "ProSpiTvPitching.hpp"
+#include <atomic>
 
 namespace uevr::prospi::player_focus {
+
+constexpr unsigned parks = tv_pitching::park_count(false);
+constexpr unsigned default_dm = 55;
+constexpr bool valid_dm(unsigned n) noexcept { return n >= 30 && n <= 100; }
+
+struct Owner {
+    unsigned park{parks}, role{};
+};
+
+struct Distances {
+    std::atomic<unsigned> common{default_dm};
+    std::array<std::atomic<unsigned>, parks> overrides{}; // zero inherits
+    std::atomic<unsigned> last_park{parks};
+
+    unsigned get(unsigned park) const noexcept {
+        const auto value = park < parks ? overrides[park].load(std::memory_order_relaxed) : 0;
+        if (valid_dm(value)) { return value; }
+        const auto fallback = common.load(std::memory_order_relaxed);
+        return valid_dm(fallback) ? fallback : default_dm;
+    }
+};
+
+// Check the fielding-side selector and its nine position -> role returns
+// once, independently of TV playback. A changed table cannot expand access.
+template<class Read>
+bool verify_roles(Read read, const trace::native::Layout& layout) noexcept {
+    if (tv_pitching::match_layout(layout) != &tv_pitching::baseball) { return false; }
+    constexpr native_code::Proof proofs[]{
+        {0x5a30f24, "8b876c04000085c00f95c33bdd0f851c01000085c0b96007000041bfc81900008bd6410f45cf4803cfe85eebffff83f8087765488d15a2f05cfa48988b8c828410a3054803caffe1"},
+        {0x5a31084, "4c10a3056c0fa305760fa305800fa3058a0fa305940fa3059e0fa305a80fa305b20fa305"},
+        {0x5a3104c, "b807000000"},
+        {0x5a30f6c, "b808000000e9f2000000b809000000e9e8000000b80a000000e9de000000b80b000000e9d4000000b80c000000e9ca000000b80d000000e9c0000000b80e000000e9b6000000b80f000000e9ac000000"}
+    };
+    for (const auto& proof : proofs) {
+        if (!native_code::matches(read, layout.base, layout.image_size, proof)) { return false; }
+    }
+    return true;
+}
 
 // Only the eBaseball Player Focus route observed with the right fielder.
 // The regular match owns a direct factory here, NOT the TV wrapper. Its TV
 // packet can still describe an earlier view; never use that packet to aim.
 template<class Read, class Live>
 bool owns_view(Read read, const trace::native::Layout& layout, const trace::NativeSource& source,
-    uintptr_t world, Live live) {
+    uintptr_t world, Live live, bool expanded = false, Owner* result = nullptr) {
     using namespace tv_pitching;
+    if (result) { *result = {}; }
     if (match_layout(layout) != &baseball || !trace::valid_source(source) ||
         !trace::native::pointer(source.camera_manager)) { return false; }
 
     constexpr uint32_t focus_input = 0x0b312458;
     const auto base = layout.base;
     trace::native::Snapshot<Read, 40> s{read};
-    uint32_t frame{}, role{}, batting{}, policy{}, cuts{};
+    uint32_t frame{}, role{}, batting{}, policy{}, cuts{}, park{};
     uint8_t active{}, phase{};
     uintptr_t match{}, input{}, bridge{}, scene{}, factory{}, controller{}, owner{}, vt{};
     std::array<uint32_t, 2> mode{}, state{};
@@ -26,9 +66,10 @@ bool owns_view(Read read, const trace::native::Layout& layout, const trace::Nati
         !s.value(base + baseball.live, active) || active != 1 ||
         !s.ptr(base + baseball.root, match) || !s.ptr(match, vt) || vt != base + baseball.regular ||
         !s.value(match + 0x10, mode) || mode[0] != 1 || mode[1] != 3 ||
-        !s.value(match + baseball.role_offset, role) || role != 15 ||
+        !s.value(match + baseball.role_offset, role) || role < (expanded ? 7u : 15u) || role > 15 ||
+        !s.value(match + 0x40, park) || park >= parks ||
         !s.value(match + baseball.phase_offset, phase) || phase != 0 ||
-        !s.value(match + baseball.batting_offset, batting) || batting != 0 ||
+        !s.value(match + baseball.batting_offset, batting) || batting > (expanded ? 1u : 0u) ||
         !s.ptr(match + baseball.input_offset, input) || !s.ptr(input, vt) || vt != base + focus_input ||
         !s.ptr(match + baseball.bridge_offset, bridge) || !s.ptr(bridge, owner) || owner != match ||
         !s.ptr(bridge + 0x70, scene) || !s.ptr(scene, vt) || vt != base + baseball.scene ||
@@ -42,8 +83,10 @@ bool owns_view(Read read, const trace::native::Layout& layout, const trace::Nati
         !s.value(source.camera_manager + camera_cut_flags, cuts) || (cuts & camera_cut_mask)) {
         return false;
     }
-    return replay_status(s, read, layout, baseball, world, live) == Replay::live && s.verify() &&
-        read(base + layout.frame_rva, &frame, sizeof(frame)) && frame == source.frame;
+    if (replay_status(s, read, layout, baseball, world, live) != Replay::live || !s.verify() ||
+        !read(base + layout.frame_rva, &frame, sizeof(frame)) || frame != source.frame) { return false; }
+    if (result) { *result = {park, role}; }
+    return true;
 }
 
 enum class Rig : uint8_t { none, orbit, introduction, long_lens };
@@ -51,8 +94,8 @@ enum class Rig : uint8_t { none, orbit, introduction, long_lens };
 // Cheap prefilter on the assist pose. The stereo callback must independently
 // classify the current producer pose, including its own lens.
 inline Rig candidate(const trace::Vector& p, float hfov) noexcept {
-    if (p[1] > -500 || p[1] < -14000) { return Rig::none; }
-    if (std::abs(hfov - 30.07864f) < 0.02f && p[2] >= 95 && p[2] <= 490) {
+    if (std::abs(hfov - 30.07864f) < 0.02f && p[2] >= 95 && p[2] <= 490 &&
+        std::abs(p[0]) <= 13000 && p[1] >= -14500 && p[1] <= 2400) {
         return Rig::orbit;
     }
     if (hfov >= 43 && hfov <= 53 && p[0] >= 3950 && p[0] <= 4550 &&
@@ -70,9 +113,12 @@ struct Placement {
     Rig rig{};
 };
 
+// Resolve the owner and distance only after the inexpensive lens, geometry
+// and shot checks. A rejected owner supplies zero, never a default placement.
+template<class Resolve>
 inline std::optional<Placement> place(const trace::Pose& previous, const trace::Pose& input,
     const shot::Identity& expected, const shot::Identity& current, const trace::NativeSource& source,
-    uint64_t now, float dolly, float lift, float floor, float max_lift) noexcept {
+    uint64_t now, float dolly, float lift, float floor, float max_lift, Resolve resolve_dm) noexcept {
     if (!trace::valid_pose(previous) || !input.valid || !expected.view_target.valid() || !current.view_target.valid() ||
         !current.cut_known || current.cut || shot::compare(expected, current) != shot::Change::unchanged ||
         !trace::source_matches_input(source, input, current.manager.address, now) ||
@@ -86,7 +132,6 @@ inline std::optional<Placement> place(const trace::Pose& previous, const trace::
     const auto& aim = source.look_at;
     const auto rig = candidate(p, source.pose.fov);
     if (rig == Rig::none || rig != candidate(previous.location, previous.fov)) { return {}; }
-    constexpr float stand_off = 550.0f;
     const auto distance = source.focus_distance;
     const float span = std::hypot(aim[0] - p[0], aim[1] - p[1]);
     if (span < 1 || std::abs(trace::distance(p, aim) - distance) > 0.1f) { return {}; }
@@ -111,11 +156,20 @@ inline std::optional<Placement> place(const trace::Pose& previous, const trace::
         const auto pivot_x = p[0] + (aim[0] - p[0]) * travel / span;
         const auto pivot_y = p[1] + (aim[1] - p[1]) * travel / span;
         const auto pivot_height = p[2] + (aim[2] - p[2]) * travel / span;
-        if (pivot_x < 0 || pivot_x > 11000 || pivot_y > -2400 || pivot_y < -12000 ||
+        if (std::abs(pivot_x) > 11000 || pivot_y > 500 || pivot_y < -12500 ||
             std::abs(pivot_height - pivot_z) > (span >= radius - 0.5f ? 0.5f : 5.0f)) { return {}; }
+        const auto dm = resolve_dm(rig);
+        if (!valid_dm(dm)) { return {}; }
         if (span <= ray + 0.25f) { return Placement{0, 0, rig}; }
-        forward = blend * (radius - stand_off) / up_z;
+        const float horizontal = blend * (radius - 10.0f * dm);
         floor = pivot_z + (floor - pivot_z) * blend;
+        // Lift is camera-local. Compensate its horizontal component so the
+        // slider still measures ground distance when the safety floor wins.
+        const auto vertical = floor - p[2];
+        const auto up = (std::max)(0.0f, vertical * up_z - horizontal * dz);
+        forward = (horizontal + up * dz) / up_z;
+        if (!std::isfinite(forward) || !std::isfinite(up) || up > max_lift) { return {}; }
+        return Placement{forward, up, rig};
     } else {
         // The two observed presentation cuts only qualify on a proven
         // crossing that still ends underground after the existing lift.
@@ -125,7 +179,8 @@ inline std::optional<Placement> place(const trace::Pose& previous, const trace::
             (rig == Rig::long_lens && (distance < 1250 || distance > 1650 || aim[0] <= p[0] || aim[1] <= p[1]))) {
             return {};
         }
-        forward = distance - stand_off;
+        if (!valid_dm(resolve_dm(rig))) { return {}; }
+        forward = distance - 550.0f; // The orbit slider never moves a presentation cut.
     }
     // UEVR applies lift along camera up, not world Z.
     const auto up = (std::max)(0.0f, floor - (p[2] + forward * dz)) / up_z;

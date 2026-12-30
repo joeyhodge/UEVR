@@ -1,6 +1,6 @@
 # ProSpi Match Day
 
-Open **VR > Camera > ProSpi Match Day**. These additions default off. No
+Open **VR > Camera > ProSpi Match Day**. Experimental switches default off. No
 frontend change is needed. The controls do not select a rendering method,
 enable Native Fix, change headset resolution or modify the player list.
 
@@ -10,6 +10,23 @@ For camera tools use Match Game FOV, Dolly, Auto Camera Sequencer mode 3 and
 Authored Focus. Keep the safety guard on. TV placement and the seat require
 supported DX12 Native Stereo, a validated game layout and an automatic camera.
 Manual overrides, emulation, split-screen and 2D are not test targets.
+
+- **Player Focus distance** (eBaseball 2.4.0) sets the full defensive orbit
+  radius in 0.1 m steps from 3 to 10 m. The default is 5.5 m. After a verified
+  orbit, **Override distance here** sets a separate radius for that stadium ID.
+  Clear the checkbox to inherit the common distance. Save the UEVR profile to
+  keep either setting. The slider does not change headset FOV or Life zoom.
+  Use automatic Mode 3, standard safety strength and the outfield safety rule,
+  without manual offsets. All nine defensive positions are eligible *only*
+  when using the same verified orbit. This is not a general ball camera or
+  TV adjustment. Different lenses, unrecognized rigs and replays are skipped.
+- **Spectator seat > Keep catcher and plate umpire visible** (experimental,
+  default off, eBaseball 2.4.0) requires Balanced player preservation. During a
+  CPU exhibition, use the game's standard behind-plate camera and try a pinned
+  first-base or third-base seat. Check the two session counters during the
+  pre-pitch stance, then release the seat. Counters measure renderer overrides,
+  not proof of visible pixels. The close field-level seat is deliberately
+  excluded. Neither option is changed by Match Day presets.
 
 - **Ease continuous Mode 3 corrections** (eBaseball) smooths recovery only
   between qualifying corrections with unchanged camera ownership. It does not

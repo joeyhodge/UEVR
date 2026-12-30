@@ -51,7 +51,7 @@ and changing transforms do not authorize restoration.
 - Heavy remains an explicit all-enabled fallback. It does not require a frustum
   packet and does not run the HMD observer. Native state identity is read at the
   actual callback instead of relying on the old eight-state pointer-probe cache.
-- Both paths preserve PLAYEROFF. State/vtable/model/transform identity is checked
+- Both ordinary paths preserve PLAYEROFF. State/vtable/model/transform identity is checked
   again before changing only the proved visibility register's low byte. No game
   function, property write, object-list walk or allocation is performed by this
   native callback.
@@ -61,6 +61,20 @@ and changing transforms do not authorize restoration.
   and no engine/UObject calls; they need not be assumed to run on the engine tick
   thread. Off, 2D, inactive HMD, mode changes and world transitions revoke the
   guard/history authority. View readers use nonblocking lock attempts.
+
+### Optional pinned plate pair (eBaseball 2.4.0 only)
+
+The recorded pre-pitch roster had both the catcher and plate umpire disabled,
+not simply outside a camera frustum. The engine's reason for hiding them is
+not known. Match Day's separate default-off seat option requires Balanced,
+the validated player handoff and role sites, a live match at the pinned park,
+both eyes of the stationary stock plate view, and a distant seat. The game
+thread must observe both hidden roles at their distinct plate locations on
+the preceding tick. Each current actor must still match its identity,
+bounds, transform and headset view. No retained player pointer is dereferenced.
+The visibility override uses the existing renderer register, never writes
+the enabled flag, and never seeds the Balanced cache. Unpinning, losing the
+seat or changing world/mode revokes eligibility. Heavy is not a substitute.
 
 The cut-entry optimization avoids false projection invalidation and short
 hide/show cycles, not normal engine player updates. The verified backend

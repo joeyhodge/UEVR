@@ -43,7 +43,7 @@ void CameraProbe::reset() noexcept {
     m_identity.reset(); m_class = 0; m_cache = -1; m_last_post = 0; m_previous_post_cut = false;
     m_last_post_session = m_last_post_camera = 0;
     m_native_layout = {}; m_native_attempted = m_native_supported = false;
-    m_tv_attempted = m_tv_supported = false;
+    m_tv_attempted = m_tv_supported = m_focus_roles = false;
 }
 std::optional<native::Layout> CameraProbe::validated_native_layout() noexcept {
     if (!m_native_attempted) {
@@ -79,6 +79,7 @@ bool CameraProbe::prepare_tv_pitching(const native::Layout& layout) noexcept {
     if (!m_tv_attempted) {
         m_tv_attempted = true;
         m_tv_supported = tv_pitching::verify_contract(read_memory, layout);
+        m_focus_roles = m_tv_supported && player_focus::verify_roles(read_memory, layout);
     }
     return m_tv_supported;
 }
@@ -98,7 +99,9 @@ tv_pitching::Replay CameraProbe::replay_at_cut(const native::Layout& layout, uin
     } catch (...) { return tv_pitching::Replay::unknown; }
 }
 
-bool CameraProbe::owns_player_focus(const native::Layout& layout, const NativeSource& source, uintptr_t world) const noexcept {
+bool CameraProbe::owns_player_focus(const native::Layout& layout, const NativeSource& source, uintptr_t world,
+    player_focus::Owner& owner) const noexcept {
+    owner = {};
     if (!m_tv_supported || layout.base != m_native_layout.base || layout.image_size != m_native_layout.image_size) {
         return false;
     }
@@ -110,7 +113,7 @@ bool CameraProbe::owns_player_focus(const native::Layout& layout, const NativeSo
         return player_focus::owns_view(read_memory, layout, source, world, [](uintptr_t object) {
             const auto observed = sdk::observe_uobject(reinterpret_cast<sdk::UObjectBase*>(object));
             return observed && !sdk::object_liveness::rejected(sdk::object_liveness::current_policy(), observed->flags);
-        });
+        }, m_focus_roles, &owner);
     } catch (...) { return false; }
 }
 

@@ -2228,6 +2228,9 @@ private:
     void update_prospi_player_visibility_guard(sdk::UGameEngine* engine);
     void attempt_hook_prospi_player_visibility();
     static void prospi_player_visibility_hook(safetyhook::Context& ctx);
+    bool preserve_prospi_plate_actor(const uevr::prospi::players::Layout& layout,
+        const uevr::prospi::players::State& state, uint64_t scope, uint64_t generation, int64_t now,
+        safetyhook::Context& ctx);
     void update_prospi_frame_pace_override(sdk::UGameEngine* engine);
     void restore_prospi_frame_pace_override();
     void attempt_hook_prospi_frame_pace();
