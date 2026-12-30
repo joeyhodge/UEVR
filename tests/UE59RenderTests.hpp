@@ -9,11 +9,71 @@
 #include "mods/vr/UE59NativeFix.hpp"
 #include "mods/vr/UE59PlanarReflection.hpp"
 #include "mods/vr/UE59D3D12PresentState.hpp"
+#if defined(_WIN64)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include "mods/vr/UE584DevelopmentImage.hpp"
+#endif
 
 namespace ue59_render_tests {
 template<class Expect> void run(Expect&& expect) {
     namespace ui = uevr::ue59_slate;
     using namespace uevr::vr_compatibility;
+#if defined(_WIN64)
+    {
+        namespace dev = uevr::ue584_development;
+        constexpr uintptr_t base = 0x140000000;
+        IMAGE_DOS_HEADER dos{};
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x200;
+        IMAGE_NT_HEADERS64 nt{};
+        nt.Signature = IMAGE_NT_SIGNATURE;
+        nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+        nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt.OptionalHeader.SizeOfImage = 337604608;
+        nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+        dir = {0x1200, sizeof(IMAGE_DEBUG_DIRECTORY)};
+        IMAGE_DEBUG_DIRECTORY debug{};
+        debug.Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+        debug.AddressOfRawData = 0x11948520;
+        debug.SizeOfData = 64;
+        auto codeview = dev::reviewed_codeview;
+        const auto read = [&](uintptr_t address, auto& out) {
+            const auto copy = [&](uintptr_t rva, const auto& data) {
+                if constexpr (sizeof(out) == sizeof(data)) {
+                    if (address == base + rva) {
+                        std::memcpy(&out, &data, sizeof(data));
+                        return true;
+                    }
+                }
+                return false;
+            };
+            return copy(0, dos) || copy(0x200, nt) || copy(0x1200, debug) || copy(0x11948520, codeview);
+        };
+        expect(dev::matches_development_image(base, read), "reviewed 5.8.4 Development image");
+        for (auto& byte : codeview) {
+            byte ^= 1;
+            expect(!dev::matches_development_image(base, read), "wrong CodeView signature, GUID or age");
+            byte ^= 1;
+        }
+        debug.SizeOfData = 23;
+        expect(!dev::matches_development_image(base, read), "short Development record");
+        debug.SizeOfData = UINT32_MAX;
+        expect(!dev::matches_development_image(base, read), "out-of-image Development record");
+        debug.SizeOfData = 64;
+        dir.Size = UINT32_MAX;
+        expect(!dev::matches_development_image(base, read), "out-of-image Development directory");
+        dir.Size = sizeof(debug);
+        --nt.OptionalHeader.SizeOfImage;
+        expect(!dev::matches_development_image(base, read), "other 5.8.4 image size");
+        expect(!dev::matches_development_image(UINTPTR_MAX, read), "wrapped module address");
+    }
+#endif
     {
         namespace state = uevr::ue59_present_state;
         const auto& development = state::texture_layouts[0];

@@ -390,6 +390,11 @@ public:
     sdk::FViewport* get_viewport() const {
         return last_viewport;
     }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    sdk::FRenderTarget* verified_quad_viewport() const {
+        return validated_view_family_render_target.load(std::memory_order_acquire);
+    }
+#endif
 
     sdk::FRenderTarget* get_view_family_render_target() const {
         if (auto* const validated = validated_view_family_render_target.load(std::memory_order_acquire);

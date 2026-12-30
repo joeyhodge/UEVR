@@ -31,6 +31,9 @@
 #include "../NativeOpenXRWaitOnly.hpp"
 
 #include "VRRuntime.hpp"
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#include <QuadSession.hpp>
+#endif
 
 namespace runtimes{
 struct OpenXR final : public VRRuntime {
@@ -183,7 +186,11 @@ public:
     };
     XrResult end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth = false,
         PackedStereoSubmission* packed_stereo = nullptr,
-        uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false);
+        uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        , uevr::quadview::DesktopMirror* mirror = nullptr
+#endif
+    );
     uevr::dispatch_movie::ReleasedMovie last_dispatch_movie; // Protected by sync_mtx.
     XrResult recover_wedged_frame(const char* reason);
     bool close_synced_frame_without_layers(const char* reason);
@@ -253,6 +260,14 @@ public:
     // Making it static because for some reason destroying it doesn't actually completely destroy everything.
     // So we must make sure it always exists if we ever re-initialize OpenXR.
     static inline XrInstance instance{XR_NULL_HANDLE};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::shared_ptr<uevr::quadview::Session> quad{};
+    bool quad_active() const { return quad && quad->active(); }
+    uevr::quadview::Input pilot_input() const {
+        return uevr::quadview::Input{quad ? &quad->change : nullptr};
+    }
+    std::optional<std::string> attach_session_actions();
+#endif
 
     XrSession session{XR_NULL_HANDLE};
     XrSpace stage_space{XR_NULL_HANDLE};
@@ -285,6 +300,9 @@ public:
 
     //std::deque<std::vector<XrView>> stage_view_queue{};
     struct PipelineState {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        uevr::quadview::PoseStamp quad_pose{};
+#endif
         XrFrameState frame_state{XR_TYPE_FRAME_STATE};
         XrSpaceLocation view_space_location{XR_TYPE_SPACE_LOCATION};
         std::vector<XrView> stage_views{};

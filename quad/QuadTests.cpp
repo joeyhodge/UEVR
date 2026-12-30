@@ -1,0 +1,799 @@
+#define NOMINMAX
+#include <Windows.h>
+#include "QuadLayer.hpp"
+#include "QuadDraw.hpp"
+#include "../src/mods/vr/DesktopSpectator.hpp"
+#include <cmath>
+#include <limits>
+#include <cstdio>
+#include <cstdlib>
+#include <type_traits>
+
+using namespace uevr::quadview;
+
+namespace {
+int checks = 0;
+#define REQUIRE(expr) do { ++checks; if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (false)
+
+constexpr auto good_start = Start{
+    .opt_in=true, .raw_method=0, .fresh_start=true, .openxr=true, .d3d12=true,
+    .conflict=false, .known_adapter=true, .verified_layer=true, .quad_extension=true,
+    .quad_config=true, .view_count=4, .instancing=Instancing::disabled,
+    .verified_count_pass_history_path=true
+};
+
+void startup() {
+    for (unsigned major = 4; major <= 6; ++major) {
+        for (unsigned minor = major == 4 ? 8 : 0; minor <= (major == 4 ? 27 : major == 5 ? 9 : 0); ++minor) {
+            for (unsigned patch = 0; patch <= 5; ++patch) {
+                const auto* blocked = version_blocker(major, minor, patch);
+                REQUIRE((!blocked) == (major == 5 && minor == 8 && patch == 4));
+                auto request = good_start;
+                request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
+                REQUIRE(preflight(request) == Route::existing_renderer);
+            }
+        }
+    }
+    REQUIRE(version_blocker(0,0,0) && version_blocker(4,7,0) && version_blocker(5,10,0));
+    REQUIRE(version_blocker(4,26,1) != std::string_view(version_blocker(4,26,2)));
+    REQUIRE(preflight({}) == Route::existing_renderer);
+    REQUIRE(preflight(good_start) == Route::quad_trial);
+    for (auto id : {-1,0,1,2,3,4,5,6,7,8,9,99,INT32_MAX}) {
+        auto s=good_start;
+        s.raw_method=id;
+        s.opt_in=false;
+        REQUIRE(preflight(s)==Route::existing_renderer);
+        s.opt_in=true;
+        REQUIRE((preflight(s)==Route::quad_trial)==(id==0));
+    }
+    for (auto field : {&Start::opt_in, &Start::fresh_start, &Start::openxr, &Start::d3d12,
+                       &Start::conflict, &Start::known_adapter, &Start::verified_layer,
+                       &Start::quad_extension, &Start::quad_config, &Start::verified_count_pass_history_path}) {
+        auto s=good_start;
+        s.*field=!(s.*field);
+        REQUIRE(preflight(s)==Route::existing_renderer);
+    }
+    for (unsigned n=0;n<=8;n++) {
+        auto s=good_start;
+        s.view_count=n;
+        REQUIRE((preflight(s)==Route::quad_trial)==(n==4));
+    }
+    for (auto value : {Instancing::enabled, Instancing::unknown}) {
+        auto s=good_start;
+        s.instancing=value;
+        REQUIRE(preflight(s)==Route::existing_renderer);
+    }
+}
+
+constexpr Packet expected{
+    {1,2,3,4,5,6,11,12345678}, 7680,3552,
+    {{ {11,101,201,{0,0,768,710}}, {12,102,202,{768,0,768,710}},
+       {13,101,203,{0,710,1344,1244}}, {14,102,204,{1344,710,1344,1244}} }}
+};
+constexpr Receipt receipt_ok{
+    .key=expected.key, .width=expected.width, .height=expected.height,
+    .quad_begun=true, .should_render=true, .located_four=true,
+    .flags_valid=true, .exposure_valid=true, .stable_generation=true,
+    .recorded=true, .queue_ordered=true, .storage_retained=true, .released=true
+};
+static_assert(std::is_trivially_copyable_v<Packet>);
+
+constexpr Observed observe(const Packet& p, int skip=-1) {
+    Observed obs{};
+    for (int i : {2,3,0,1}) {
+        if (i!=skip) obs.observe(p,p.key,i,p.expected[static_cast<unsigned>(i)]);
+    }
+    return obs;
+}
+
+bool take(const Packet& p, const Observed& v, const Receipt& r) {
+    bool consumed=false;
+    const bool ok=take_projection(p,v,r,consumed);
+    REQUIRE(consumed);
+    REQUIRE(!take_projection(expected,observe(expected),receipt_ok,consumed));
+    return ok;
+}
+
+void frames() {
+    const auto complete=observe(expected);
+    REQUIRE(take(expected,complete,receipt_ok));
+    for (auto field : {&Key::session,&Key::mode,&Key::owner,&Key::family,&Key::resource,
+                       &Key::image_ticket,&Key::sequence}) {
+        auto r=receipt_ok;
+        ++(r.key.*field);
+        REQUIRE(!take(expected,complete,r));
+        auto p=expected;
+        p.key.*field=0;
+        r.key=p.key;
+        REQUIRE(!take(p,observe(p),r));
+    }
+    auto r=receipt_ok;
+    r.key.display_time+=1;
+    REQUIRE(!take(expected,complete,r));
+    r=receipt_ok;
+    --r.width;
+    REQUIRE(!take(expected,complete,r));
+    r=receipt_ok;
+    ++r.height;
+    REQUIRE(!take(expected,complete,r));
+    for (auto field : {&Receipt::quad_begun, &Receipt::should_render, &Receipt::located_four,
+                       &Receipt::flags_valid, &Receipt::exposure_valid, &Receipt::stable_generation,
+                       &Receipt::recorded, &Receipt::queue_ordered, &Receipt::storage_retained, &Receipt::released}) {
+        auto missing=receipt_ok;
+        missing.*field=false;
+        REQUIRE(!take(expected,complete,missing));
+    }
+    for (int i=0;i<4;++i) {
+        REQUIRE(!take(expected,observe(expected,i),receipt_ok));
+        const auto index=static_cast<unsigned>(i);
+        auto duplicate=complete;
+        duplicate.observe(expected,expected.key,i,expected.expected[index]);
+        REQUIRE(!take(expected,duplicate,receipt_ok));
+        auto mismatch=observe(expected,i);
+        auto slot=expected.expected[index];
+        slot.rect={0,0,3840,3552};
+        mismatch.observe(expected,expected.key,i,slot);
+        REQUIRE(!take(expected,mismatch,receipt_ok));
+        for (auto field : {&Slot::history,&Slot::projection,&Slot::pose}) {
+            mismatch=observe(expected,i);
+            slot=expected.expected[index];
+            ++(slot.*field);
+            mismatch.observe(expected,expected.key,i,slot);
+            REQUIRE(!take(expected,mismatch,receipt_ok));
+        }
+    }
+    for(int i : {-1,4,5,8,INT32_MAX}) {
+        auto extra=complete;
+        extra.observe(expected,expected.key,i,expected.expected[0]);
+        REQUIRE(!take(expected,extra,receipt_ok));
+    }
+    auto stale=expected.key;
+    --stale.sequence;
+    auto wrong=observe(expected,0);
+    wrong.observe(expected,stale,0,expected.expected[0]);
+    REQUIRE(!take(expected,wrong,receipt_ok));
+
+    auto p=expected;
+    p.expected[2].history=p.expected[0].history;
+    REQUIRE(!take(p,observe(p),receipt_ok));
+    p=expected;
+    p.expected[2].pose=p.expected[1].pose;
+    REQUIRE(!take(p,observe(p),receipt_ok));
+    p=expected;
+    p.expected[1].history=0;
+    REQUIRE(!take(p,observe(p),receipt_ok));
+    for (auto rect : {Rect{0,0,0,1},Rect{0,0,1,0},Rect{1,0,768,710},Rect{7300,4,768,710},
+                      Rect{0,3552,2,1},Rect{0,0,UINT32_MAX,2},Rect{UINT32_MAX,0,2,2}}) {
+        p=expected;
+        p.expected[0].rect=rect;
+        REQUIRE(!take(p,observe(p),receipt_ok));
+    }
+}
+}
+
+namespace {
+template<typename T> T handle(uintptr_t value) { return reinterpret_cast<T>(value); }
+struct Fake {
+    unsigned count{4}, returned{4}, begins{}, locates{};
+    bool supported{true}, bad_dimensions{}, bad_flags{}, fail_stage{};
+    XrResult first{XR_SUCCESS};
+    XrViewConfigurationType last{};
+} mock;
+
+XrResult XRAPI_CALL configs(XrInstance, XrSystemId, uint32_t capacity, uint32_t* count, XrViewConfigurationType* types) {
+    *count = 1;
+    if (capacity) { types[0] = mock.supported ? configuration : XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO; }
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL sizes(XrInstance, XrSystemId, XrViewConfigurationType type, uint32_t capacity,
+                          uint32_t* count, XrViewConfigurationView* data) {
+    REQUIRE(type == configuration);
+    *count = capacity ? mock.returned : mock.count;
+    for (uint32_t i=0; i<capacity; ++i) {
+        REQUIRE(data[i].type == XR_TYPE_VIEW_CONFIGURATION_VIEW);
+        data[i].recommendedImageRectWidth = 1024+i*8;
+        data[i].recommendedImageRectHeight = 992+i*16;
+        data[i].maxImageRectWidth = data[i].maxImageRectHeight = mock.bad_dimensions ? 256 : 2048;
+        data[i].recommendedSwapchainSampleCount = data[i].maxSwapchainSampleCount = 1;
+    }
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL begin_mock(XrSession, const XrSessionBeginInfo* info) {
+    mock.last = info->primaryViewConfigurationType;
+    return ++mock.begins == 1 ? mock.first : XR_SUCCESS;
+}
+XrResult XRAPI_CALL locate_mock(XrSession, const XrViewLocateInfo* info, XrViewState* state,
+                               uint32_t capacity, uint32_t* count, XrView* views) {
+    REQUIRE(capacity == 4 && info->viewConfigurationType == configuration);
+    REQUIRE(info->displayTime == expected.key.display_time && state->type == XR_TYPE_VIEW_STATE);
+    REQUIRE(info->space == handle<XrSpace>(1+mock.locates++%2));
+    if (mock.fail_stage && info->space == handle<XrSpace>(2)) { return XR_ERROR_TIME_INVALID; }
+    *count = mock.returned;
+    state->viewStateFlags = XR_VIEW_STATE_ORIENTATION_VALID_BIT |
+        (mock.bad_flags ? 0 : XR_VIEW_STATE_POSITION_VALID_BIT);
+    for (uint32_t i=0; i<4; ++i) {
+        REQUIRE(views[i].type == XR_TYPE_VIEW);
+        views[i].pose.orientation.w = 1;
+        views[i].pose.position.x = (i&1) ? 0.032f : -0.032f;
+        views[i].fov = i < 2 ? XrFovf{-.9f,.8f,.7f,-.8f} : XrFovf{-.2f,.3f,.2f,-.3f};
+    }
+    return XR_SUCCESS;
+}
+
+void protocol() {
+    const Runtime api{configs, sizes, begin_mock, locate_mock};
+    const auto session = handle<XrSession>(1);
+    for (auto method : {"", "-1", "3", "4", "5", "8", "00", "0junk", " 0"}) {
+        REQUIRE(!selected(method, "true"));
+    }
+    REQUIRE(!selected("0","false") && selected("0","true"));
+    REQUIRE(!planar_blocker(0) && planar_blocker(1) && planar_blocker(-1) && planar_blocker(std::nullopt));
+    for (auto s : {PreviewSetting::anti_aliasing, PreviewSetting::instanced_stereo, PreviewSetting::mobile_multiview,
+                   PreviewSetting::dynamic_resolution, PreviewSetting::eye_adaptation, PreviewSetting::screen_percentage}) {
+        REQUIRE(preview_setting_blocker(s, std::nullopt));
+        REQUIRE(preview_setting_blocker(s, 3));
+        REQUIRE(!preview_setting_blocker(s, s == PreviewSetting::screen_percentage ? 100 : 0));
+    }
+    const auto config = [&]() { return query(api, handle<XrInstance>(1), 1); };
+    mock.supported = false;
+    REQUIRE(!config());
+    mock = {};
+    for (unsigned n : {0u,2u,3u,5u,UINT32_MAX}) {
+        mock.count = n;
+        REQUIRE(!config());
+        mock.count = 4;
+        mock.returned = n;
+        REQUIRE(!config());
+        mock.returned = 4;
+    }
+    mock.bad_dimensions = true;
+    REQUIRE(!config());
+    mock = {};
+    const auto cfg = config();
+    REQUIRE(cfg && !pack(*cfg,0,64) && !pack(*cfg,UINT32_MAX,1024));
+    {
+        Journal journal;
+        Scene scene;
+        Sample located;
+        located.epoch = 11;
+        journal.configure(*cfg);
+        REQUIRE(!journal.prepare(11, 3200, 2400, scene));
+        journal.update(located);
+        REQUIRE(!journal.prepare(12, 3200, 2400, scene));
+        REQUIRE(journal.prepare(11, 3200, 2400, scene));
+        const auto first = scene.layout;
+        REQUIRE(journal.prepare(11, 3200, 2400, scene) && first == scene.layout);
+        REQUIRE(!journal.prepare(11, 0, 0, scene));
+        REQUIRE(journal.prepare(11, 1600, 1200, scene) && first != scene.layout);
+        auto adjusted = *cfg;
+        adjusted[2].recommendedImageRectWidth = 768;
+        journal.configure(adjusted);
+        REQUIRE(!journal.prepare(11, 3200, 2400, scene));
+        journal.update(located);
+        REQUIRE(journal.prepare(11, 3200, 2400, scene));
+        REQUIRE(scene.layout[2].w == 768 && scene.layout[3].x == 768 && scene.layout[0] == first[0]);
+    }
+    for (uint32_t w : {1921u,3200u,7680u}) {
+        const auto rects = pack(*cfg,w,1711);
+        REQUIRE(rects);
+        for (unsigned i=0; i<4; ++i) {
+            REQUIRE((*rects)[i].inside(w,1711));
+            for (unsigned j=0;j<i;++j) { REQUIRE(!(*rects)[i].overlaps((*rects)[j])); }
+        }
+    }
+    XrSessionBeginInfo info{XR_TYPE_SESSION_BEGIN_INFO};
+    info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    Lifecycle lifecycle;
+    mock.first = XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
+    REQUIRE(lifecycle.begin(api,session,info,true) == XR_SUCCESS && !lifecycle.active());
+    REQUIRE(mock.begins==2 && mock.last==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO);
+    lifecycle.stop();
+    mock = {};
+    mock.first = XR_ERROR_SESSION_LOST;
+    REQUIRE(lifecycle.begin(api,session,info,true) == XR_ERROR_SESSION_LOST && mock.begins==1);
+    mock = {};
+    REQUIRE(lifecycle.begin(api,session,info,true) == XR_SUCCESS && lifecycle.active());
+    REQUIRE(mock.last==configuration && info.primaryViewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO);
+    REQUIRE(lifecycle.begin(api,session,info,true) == XR_ERROR_SESSION_RUNNING);
+    const auto epoch = lifecycle.epoch();
+    lifecycle.stop();
+    REQUIRE(!lifecycle.active());
+    REQUIRE(lifecycle.begin(api,session,info,true) == XR_SUCCESS && lifecycle.epoch()!=epoch);
+    {
+        Session q;
+        Input lease{&q.change};
+        REQUIRE(lease && q.lifecycle.begin(api,session,info,true) == XR_SUCCESS);
+        REQUIRE(!q.lend_native_handle() && !q.borrowed.load());
+        q.stop();
+        REQUIRE(q.change.request(true) && !q.lend_native_handle() && !q.borrowed.load());
+        REQUIRE(!q.change.leaving(false));
+        q.native_return.arm();
+        REQUIRE(!q.lend_native_handle() && !q.borrowed.load());
+        q.native_return.rendered(q.native_return.ticket(), 10, 42, 9, true);
+        REQUIRE(q.native_return.accept(10, 42, 9));
+        REQUIRE(q.lend_native_handle() && q.borrowed.load());
+    }
+
+    Sample sample{};
+    XrViewState a{}, b{};
+    const auto read = [&] {
+        mock.locates = 0;
+        return locate(api, session, handle<XrSpace>(1), handle<XrSpace>(2), expected.key.display_time,sample,a,b);
+    };
+    mock.returned = 2;
+    REQUIRE(!read());
+    mock = {};
+    mock.bad_flags = true;
+    REQUIRE(!read());
+    mock = {};
+    mock.fail_stage = true;
+    REQUIRE(!read() && !sample.space);
+    mock = {};
+    REQUIRE(read());
+    sample.epoch = expected.key.session;
+    sample.serial = expected.key.sequence;
+    auto bad = sample.stage;
+    bad[2].pose.position.x += 0.002f;
+    REQUIRE(!uevr::quadview::valid(bad,b.viewStateFlags));
+    bad = sample.stage;
+    bad[3].pose.orientation.w = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(!uevr::quadview::valid(bad,b.viewStateFlags));
+    const auto& f = sample.stage[3].fov;
+    const auto m = projection(f, 0.1);
+    REQUIRE(m && std::abs(std::tan(f.angleLeft)*(*m)[0]+(*m)[8]+1) < 0.00001);
+    REQUIRE(std::abs(std::tan(f.angleUp)*(*m)[5]+(*m)[9]-1) < 0.00001);
+    REQUIRE(!projection({},0.1) && !projection(f,-1));
+    Projection out{};
+    bool used{};
+    const auto emit = [&] { return assemble(out,sample,expected,observe(expected),receipt_ok,handle<XrSwapchain>(1),used); };
+    REQUIRE(emit() && out.layer.views == out.views.data() && out.layer.viewCount == 4);
+    REQUIRE(out.views[3].subImage.imageRect.offset.x==1344 && out.views[2].fov.angleLeft==-.2f);
+    REQUIRE(!emit() && !out.layer.views);
+    used = false;
+    ++sample.serial;
+    REQUIRE(!emit() && used);
+    REQUIRE(read() && mock.locates==2 && !sample.serial);
+}
+
+void forecast_cadence() {
+    Forecast pacing{};
+    XrFrameState wait{XR_TYPE_FRAME_STATE};
+    constexpr XrDuration period = 11'111'111;
+    wait.shouldRender = XR_TRUE;
+    wait.predictedDisplayPeriod = period;
+    wait.predictedDisplayTime = 1'000'000'000;
+    pacing.waited(1, 763, wait);
+    // Full-resolution simulator trace: formerly reset on every interval.
+    wait.predictedDisplayTime += 60'666'500;
+    pacing.waited(1, 764, wait);
+    const PoseStamp pose{1, 765, pacing.predict(1, 765)};
+    REQUIRE(pacing.predict(1, 764) == wait.predictedDisplayTime);
+    REQUIRE(pacing.predict(1, 767) == wait.predictedDisplayTime);
+    wait.predictedDisplayTime += 59'250'200;
+    REQUIRE(pose.eligible(1, 765, wait));
+    pacing.waited(1, 765, wait);
+    REQUIRE(pacing.predict(1, 767) == wait.predictedDisplayTime + 8 * period);
+    const PoseStamp stalled{1, 766, pacing.predict(1, 766)};
+    const auto step = stalled.time - wait.predictedDisplayTime;
+    wait.predictedDisplayTime += 160'495'300;
+    REQUIRE(!stalled.eligible(1, 766, wait));
+    pacing.waited(1, 766, wait);
+    REQUIRE(pacing.predict(1, 767) == wait.predictedDisplayTime + step);
+    wait.predictedDisplayTime += 10 * period;
+    pacing.waited(1, 767, wait);
+    REQUIRE(pacing.predict(1, 768) == wait.predictedDisplayTime + period);
+
+    // Do not import a slow estimate through a pause or a discontinuity.
+    for (uint32_t i = 768; i < 787; ++i) {
+        wait.predictedDisplayTime += 5 * period;
+        pacing.waited(1, i, wait);
+        REQUIRE(pacing.predict(1, i + 1) > wait.predictedDisplayTime + 3 * period);
+        REQUIRE(pacing.predict(1, i + 2) <= wait.predictedDisplayTime + 8 * period);
+    }
+    for (uint32_t i = 787; i < 792; ++i) {
+        wait.predictedDisplayTime += period;
+        pacing.waited(1, i, wait);
+    }
+    REQUIRE(pacing.predict(1, 792) <= wait.predictedDisplayTime + period + period / 4);
+    auto nominal = [&](uint64_t epoch, uint32_t next) {
+        wait.predictedDisplayTime += 5 * wait.predictedDisplayPeriod;
+        pacing.waited(epoch, next, wait);
+        REQUIRE(pacing.predict(epoch, next + 1) == wait.predictedDisplayTime + wait.predictedDisplayPeriod);
+    };
+    nominal(1, 791); // repeated echo
+    nominal(1, 794); // skipped echo
+    nominal(2, 795);
+    REQUIRE(!pacing.predict(1, 796));
+    wait.predictedDisplayPeriod /= 2;
+    nominal(2, 796);
+    wait.shouldRender = XR_FALSE;
+    nominal(2, 797);
+    wait.shouldRender = XR_TRUE;
+    nominal(2, 798);
+
+    // Actual startup waits: a single 91 ms stall was causing a reset
+    // to 11 ms, then rejecting the next valid two-frame lead at ~44 ms.
+    wait.predictedDisplayPeriod = period;
+    pacing.waited(3, 777, wait);
+    wait.predictedDisplayTime += 44'447'200;
+    pacing.waited(3, 778, wait);
+    wait.predictedDisplayTime += 44'506'200;
+    pacing.waited(3, 779, wait);
+    wait.predictedDisplayTime += 90'766'700;
+    pacing.waited(3, 780, wait);
+    const PoseStamp after_stall{3, 782, pacing.predict(3, 782)};
+    wait.predictedDisplayTime += 45'445'000 + 43'203'000;
+    REQUIRE(after_stall.eligible(3, 782, wait));
+    REQUIRE(!after_stall.eligible(3, 781, wait));
+}
+
+void frame_journal() {
+    Forecast pacing{};
+    XrFrameState wait{XR_TYPE_FRAME_STATE};
+    wait.shouldRender = XR_TRUE;
+    wait.predictedDisplayPeriod = 100;
+    wait.predictedDisplayTime = 1000;
+    REQUIRE(!pacing.predict(1,5));
+    pacing.waited(1,5,wait);
+    REQUIRE(pacing.predict(1,5)==1000 && pacing.predict(1,6)==1100 && pacing.predict(1,7)==1200);
+    wait.predictedDisplayTime += 200;
+    pacing.waited(1,6,wait);
+    REQUIRE(pacing.predict(1,7)==1366 && pacing.predict(1,8)==1532 && !pacing.predict(2,7));
+    wait.predictedDisplayTime += 1200;
+    pacing.waited(1,7,wait);
+    REQUIRE(pacing.predict(1,8)==2500);
+    wait.predictedDisplayTime = INT64_MAX-5;
+    pacing.waited(1,UINT32_MAX,wait);
+    REQUIRE(!pacing.predict(1,0));
+    wait.predictedDisplayPeriod = 0;
+    pacing.waited(1,9,wait);
+    REQUIRE(!pacing.predict(1,9));
+    Draw camera{};
+    REQUIRE(!camera.physical_eye({0,0,0}));
+    camera.after[0][4] = -3.2;
+    camera.after[1][4] = 3.2;
+    REQUIRE(camera.physical_eye({0,-3.2,0}) == 1);
+    REQUIRE(camera.physical_eye({0,3.2,0}) == 2);
+    REQUIRE(!camera.physical_eye({0,0,0}));
+    REQUIRE(!camera.physical_eye({0,NAN,0}));
+    const PoseStamp stamp{7, 54, 1000};
+    XrFrameState clock{XR_TYPE_FRAME_STATE};
+    clock.predictedDisplayTime = 1010;
+    clock.predictedDisplayPeriod = 10;
+    clock.shouldRender = XR_TRUE;
+    REQUIRE(stamp.eligible(7,54,clock));
+    REQUIRE(!stamp.eligible(8,54,clock) && !stamp.eligible(7,53,clock));
+    clock.predictedDisplayTime = 1021;
+    REQUIRE(!stamp.eligible(7,54,clock));
+    clock.predictedDisplayTime = 989;
+    REQUIRE(!stamp.eligible(7,54,clock));
+    clock.predictedDisplayTime = 1000;
+    clock.shouldRender = XR_FALSE;
+    REQUIRE(!stamp.eligible(7,54,clock));
+    Recovery recovery{};
+    for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!recovery.failed(true,false,0)); }
+    REQUIRE(!recovery.failed(false,false,0) && !recovery.consecutive);
+    REQUIRE(!recovery.failed(true,false,1) && !recovery.failed(true,true,2) && !recovery.consecutive);
+    for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!recovery.failed(true,false,100+i)); }
+    REQUIRE(recovery.failed(true,false,200));
+    REQUIRE(!recovery.failed(false,false,201));
+    REQUIRE(!recovery.failed(true,false,500));
+    REQUIRE(!recovery.failed(true,false,499+Recovery::budget));
+    REQUIRE(recovery.failed(true,false,500+Recovery::budget));
+    REQUIRE(!recovery.failed(true,true,600+Recovery::budget) && !recovery.first_miss);
+    REQUIRE(!recovery.failed(true,false,INT64_MAX));
+    REQUIRE(!recovery.failed(true,false,INT64_MIN));
+    REQUIRE(!recovery.failed(false,false,INT64_MAX) && !recovery.first_miss);
+    Recovery startup{};
+    constexpr auto budget = Recovery::budget;
+    REQUIRE(!startup.failed(true,false,1));
+    REQUIRE(!startup.failed(true,false,budget,true));
+    REQUIRE(startup.startup_complete && startup.consecutive == 2 && startup.first_miss == budget);
+    REQUIRE(!startup.failed(true,false,2 * budget - 1,true));
+    REQUIRE(startup.failed(true,false,2 * budget,true)); // no second extension
+    startup = {};
+    REQUIRE(!startup.failed(true,false,1));
+    REQUIRE(startup.failed(true,false,budget + 1,true)); // late proof cannot rescue timeout
+    startup = {};
+    REQUIRE(!startup.failed(true,true,1));
+    REQUIRE(!startup.failed(false,false,2) && startup.startup_complete);
+    REQUIRE(!startup.failed(true,false,3));
+    REQUIRE(!startup.failed(true,false,4,true));
+    REQUIRE(startup.failed(true,false,budget + 3,true));
+    startup = {};
+    for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!startup.failed(true,false,1+i,i==8)); }
+    REQUIRE(startup.failed(true,false,Recovery::limit,true));
+    Journal journal;
+    Scene source{};
+    auto& s = source.sample;
+    mock = {};
+    XrViewState a{}, b{};
+    const Runtime api{configs, sizes, begin_mock, locate_mock};
+    REQUIRE(locate(api, handle<XrSession>(1),handle<XrSpace>(1),handle<XrSpace>(2),
+        expected.key.display_time,s,a,b));
+    s.frame = 15;
+    s.epoch = expected.key.session;
+    const Target target{400,expected.key.resource,0,expected.width,expected.height};
+    source.target = target;
+    source.render_scene = 0x123;
+    const auto chain = handle<XrSwapchain>(7);
+    Projection out;
+    const auto publish = [&]() {
+        journal.update(s);
+        s = *journal.current(s.epoch);
+        source.packet = expected;
+        auto& key = source.packet.key;
+        key.sequence = s.serial;
+        key.display_time = s.time;
+        key.image_ticket = 0;
+        source.observed = observe(source.packet);
+        return journal.publish(source);
+    };
+    const auto claim = [&] { return journal.claim(s.epoch,s.frame,target,s.time); };
+    const auto echo = [&] { return journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene); };
+    const auto release = [&](bool good) {
+        const auto pending = claim();
+        REQUIRE(pending);
+        auto token = journal.bind(*pending,chain,2);
+        REQUIRE(token && !journal.bind(*pending,chain,2));
+        auto proof = receipt_ok;
+        proof.key = *token;
+        proof.queue_ordered = good;
+        REQUIRE(journal.release(proof,chain,2));
+    };
+    DesktopMirror mirror{};
+    const auto consume = [&] {
+        return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror);
+    };
+    REQUIRE(!claim() && !consume());
+    journal.update(s);
+    s = *journal.current(s.epoch);
+    for (int i=0; i<7; ++i) {
+        auto bad = source;
+        bad.packet = expected;
+        auto& key = bad.packet.key;
+        key.sequence = s.serial;
+        key.image_ticket = 0;
+        switch (i) {
+        case 0: ++bad.target.resource; break;
+        case 1: ++bad.target.width; break;
+        case 2: ++bad.target.height; break;
+        case 3: ++key.session; break;
+        case 4: ++key.sequence; break;
+        case 5: ++key.display_time; break;
+        default: ++key.image_ticket; break;
+        }
+        bad.observed = observe(bad.packet);
+        REQUIRE(!journal.publish(bad) && !claim() && !consume());
+    }
+    REQUIRE(publish() && !claim());
+    bool progress = true;
+    const auto progress_only = [&](uint64_t session) {
+        REQUIRE(!journal.consume(out,session,s.frame,s.time,s.space,chain,false,&mirror,&progress));
+        REQUIRE(!mirror.epoch);
+        return progress;
+    };
+    REQUIRE(!progress_only(s.epoch));
+    REQUIRE(!journal.render(s.epoch,s.frame,target.viewport+1,0,source.render_scene) && !claim());
+    REQUIRE(echo() && !echo() && !claim());
+    REQUIRE(!progress_only(s.epoch));
+    ++s.frame;
+    REQUIRE(publish());
+    REQUIRE(!journal.render(0,s.frame,target.viewport,0,source.render_scene));
+    REQUIRE(!journal.render(s.epoch+1,s.frame,target.viewport,0,source.render_scene));
+    REQUIRE(!progress_only(s.epoch) && echo());
+    REQUIRE(!progress_only(s.epoch+1) && progress_only(s.epoch));
+    release(true);
+    REQUIRE(consume() && mirror.frame == s.frame && mirror.epoch == s.epoch);
+    REQUIRE((mirror.eye(s.epoch,target,0) == Rect{1,1,766,708}));
+    REQUIRE((mirror.eye(s.epoch,target,1) == Rect{769,1,766,708}));
+    REQUIRE(!mirror.eye(s.epoch,target,2) && !mirror.eye(s.epoch,target,3));
+    REQUIRE(!mirror.eye(s.epoch+1,target,0));
+    for (unsigned i=0; i<5; ++i) {
+        auto other = target;
+        switch (i) {
+        case 0: ++other.viewport; break;
+        case 1: ++other.resource; break;
+        case 2: ++other.generation; break;
+        case 3: ++other.width; break;
+        default: ++other.height; break;
+        }
+        REQUIRE(!mirror.eye(s.epoch,other,1));
+    }
+    auto displaced = mirror;
+    displaced.wide[1] = {1780,101,1850,502};
+    const auto wide = displaced.eye(s.epoch,target,1);
+    REQUIRE((wide == Rect{1781,102,1848,500}));
+    for (auto width : {1u,640u,3840u}) {
+        const auto crop = uevr::desktop_spectator::center_crop(
+            {wide->x,wide->y,wide->x+wide->w,wide->y+wide->h},width,720);
+        REQUIRE(crop && crop->left >= wide->x && crop->right <= wide->x+wide->w &&
+            crop->top >= wide->y && crop->bottom <= wide->y+wide->h);
+    }
+    for (auto bad : {Rect{}, Rect{0,0,768,710}, Rect{768,0,1,700}, Rect{UINT32_MAX,0,512,512}}) {
+        displaced.wide[1] = bad;
+        REQUIRE(!displaced.eye(s.epoch,target,0) && !displaced.eye(s.epoch,target,1));
+    }
+    REQUIRE(!consume() && !mirror.epoch && !claim());
+    ++s.frame;
+    REQUIRE(publish() && echo());
+    release(true);
+    REQUIRE(!consume()); // repeated display time
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(false);
+    REQUIRE(!consume() && !mirror.epoch);
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    REQUIRE(!journal.consume(out,s.epoch,s.frame+1,s.time,s.space,chain,true,&mirror) && !mirror.epoch);
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    REQUIRE(!journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,false,&mirror) && !mirror.epoch);
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    REQUIRE(!journal.consume(out,s.epoch,s.frame,s.time,s.space,handle<XrSwapchain>(8),true));
+    REQUIRE(!consume());
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    journal.reset();
+    REQUIRE(!consume() && !claim() && !journal.current(s.epoch));
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    auto late = claim();
+    REQUIRE(late);
+    journal.reset();
+    REQUIRE(!journal.bind(*late,chain,2));
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    const auto first = s;
+    s.frame += 4;
+    ++s.time;
+    REQUIRE(publish());
+    REQUIRE(!journal.claim(first.epoch, first.frame, target, first.time));
+    REQUIRE(!journal.render(s.epoch,s.frame,target.viewport,1,source.render_scene) && !claim());
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && !journal.render(s.epoch,s.frame,target.viewport,0,0x456) && !echo() && !claim());
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    REQUIRE(!echo() && !consume());
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && !publish() && !claim());
+    // A recommendation change can reuse the same image dimensions and
+    // handle. Never consume an old layout or reuse its mirror receipt.
+    ++s.frame; ++s.time;
+    REQUIRE(publish() && echo());
+    release(true);
+    auto smaller = query(api, handle<XrInstance>(1), 1);
+    REQUIRE(smaller);
+    (*smaller)[0].recommendedImageRectWidth = 832;
+    (*smaller)[2].recommendedImageRectWidth = 704;
+    journal.configure(*smaller);
+    REQUIRE(!consume() && !mirror.epoch && !echo() && !journal.current(s.epoch));
+    ++s.frame; ++s.time;
+    journal.update(s);
+    REQUIRE(journal.prepare(s.epoch, target.width, target.height, source));
+    source.packet = expected;
+    source.packet.key.sequence = s.serial;
+    source.packet.key.display_time = s.time;
+    source.packet.key.image_ticket = 0;
+    for (size_t i = 0; i < 4; ++i) { source.packet.expected[i].rect = source.layout[i]; }
+    source.observed = observe(source.packet);
+    REQUIRE(journal.publish(source) && echo());
+    release(true);
+    REQUIRE(consume() && mirror.wide[0].w == 832 && mirror.wide[1].x == 832);
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& sub = out.views[i].subImage;
+        const auto& rect = source.layout[i];
+        REQUIRE(sub.swapchain == chain && sub.imageArrayIndex == 0);
+        REQUIRE(sub.imageRect.offset.x == int32_t(rect.x) && sub.imageRect.offset.y == int32_t(rect.y));
+        REQUIRE(sub.imageRect.extent.width == int32_t(rect.w) && sub.imageRect.extent.height == int32_t(rect.h));
+    }
+    Draw draw{};
+    draw.counted = draw.trial = true;
+    for (int i=0; i<4; ++i) {
+        REQUIRE(draw.claim(draw.rects,i) && draw.claim(draw.offsets,i) &&
+                draw.claim(draw.projections,i) && draw.claim(draw.passes,i));
+    }
+    REQUIRE(draw.complete());
+    REQUIRE(!draw.claim(draw.rects,1) && !draw.complete());
+    REQUIRE(!draw.claim(draw.offsets,-1) && !draw.claim(draw.passes,4));
+}
+
+void live_switch() {
+    PairProof proof;
+    const auto previous = proof.ticket();
+    REQUIRE(!proof.load() && !proof.confirm(0));
+    proof.retire();
+    REQUIRE(!proof.confirm(previous) && !proof.load());
+    REQUIRE(proof.confirm(proof.ticket()) && proof.load());
+    const auto confirmed = proof.ticket();
+    proof.retire();
+    REQUIRE(!proof.confirm(confirmed) && !proof.load());
+    REQUIRE(proof.confirm(proof.ticket()) && !proof.confirm(previous) && proof.load());
+
+    NativeReturn gate;
+    gate.arm();
+    const auto first = gate.ticket();
+    REQUIRE(first && !gate.accept(7, 1, 0));
+    gate.rendered(first, 7, 1, 0, false);
+    REQUIRE(!gate.accept(7, 1, 0));
+    gate.rendered(first, 8, 1, 0, true);
+    REQUIRE(!gate.accept(8, 1, 1) && !gate.accept(8, 2, 0) && !gate.accept(9, 1, 0));
+    gate.rendered(first, 8, 1, 0, true);
+    REQUIRE(!gate.accept(8, 1, 0));
+    gate.arm();
+    gate.rendered(first, 9, 1, 0, true);
+    REQUIRE(!gate.accept(9, 1, 0));
+    gate.rendered(gate.ticket(), 9, 1, 0, true);
+    REQUIRE(gate.accept(9, 1, 0) && !gate.ticket() && !gate.accept(9, 1, 0));
+    Switch c;
+    REQUIRE(!c.stopped(true) && !c.exited() && !c.starting());
+    REQUIRE(c.request(true) && !c.request(false) && !c.leaving(false));
+    REQUIRE(c.phase() == Change::idle && Input{&c});
+    for (bool direction : {true, false, true, false}) {
+        REQUIRE(c.request(direction) && c.requested() && c.leaving(true));
+        REQUIRE(!Input{&c} && !c.starting() && !c.request(!direction));
+        REQUIRE(c.stopped(true) && !c.stopped(true) && !c.starting());
+        REQUIRE(c.exited() && !c.exited() && !Input{&c});
+        REQUIRE(c.starting() && !c.starting() && c.destination() == direction);
+        REQUIRE(!Input{&c} && !c.request(direction));
+        c.began(true);
+        REQUIRE(c.phase() == Change::idle && Input{&c});
+    }
+    REQUIRE(c.request(true) && c.leaving(true) && !c.exited());
+    REQUIRE(c.phase() == Change::failed && !c.starting() && !c.request(false));
+    Switch stop_failed;
+    REQUIRE(stop_failed.request(false) && stop_failed.leaving(true) && !stop_failed.stopped(false));
+    REQUIRE(!stop_failed.exited() && !stop_failed.starting());
+    Switch begin_failed;
+    REQUIRE(begin_failed.request(true) && begin_failed.leaving(true) && begin_failed.stopped(true));
+    REQUIRE(begin_failed.exited() && begin_failed.starting());
+    begin_failed.began(false);
+    REQUIRE(begin_failed.phase() == Change::failed && !Input{&begin_failed});
+}
+
+void layer_files(const std::filesystem::path& directory) {
+    constexpr auto key = L"XR_API_LAYER_PATH";
+    // Test process only. No call to xrCreateInstance or access to a headset.
+    SetEnvironmentVariableW(key,L"existing");
+    LayerScope scope;
+    REQUIRE(!scope.prepare(directory));
+    SetEnvironmentVariableW(key,nullptr);
+    SetEnvironmentVariableW(L"XR_ENABLE_API_LAYERS",nullptr);
+    REQUIRE(!scope.prepare(directory/"absent"));
+    if (!scope.prepare(directory)) {
+        HANDLE token{};
+        TOKEN_ELEVATION elevation{};
+        DWORD size{};
+        REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
+        REQUIRE(GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size));
+        CloseHandle(token);
+        REQUIRE(elevation.TokenIsElevated);
+        return;
+    }
+    REQUIRE(scope.owns_path());
+    SetEnvironmentVariableW(key,L"another-owner");
+    scope.reset();
+    REQUIRE(GetEnvironmentVariableW(key,nullptr,0)==14);
+    SetEnvironmentVariableW(key,nullptr);
+    REQUIRE(scope.prepare(directory));
+    scope.reset();
+    REQUIRE(!GetEnvironmentVariableW(key,nullptr,0));
+}
+}
+
+int main(int argc, char** argv) {
+    startup();
+    frames();
+    protocol();
+    forecast_cadence();
+    frame_journal();
+    live_switch();
+    if (argc==2) { layer_files(argv[1]); }
+    std::printf("PASS: %d Quad contract and OpenXR dispatch checks\n",checks);
+}

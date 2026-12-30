@@ -46,6 +46,7 @@
 #include "PhantomBladeZeroNative.hpp"
 #include "UE58NativeFix.hpp"
 #include "UE59D3D12PresentState.hpp"
+#include "UE584DevelopmentImage.hpp"
 #include "DispatchMovie.hpp"
 #include "DispatchMovieD3D12.hpp"
 #include "DispatchMovieOpenXR.hpp"
@@ -179,8 +180,25 @@ Result cached_ue59_witness(uintptr_t key, Discover discover) {
 bool ue59_scene_has_present_access(FRHITexture2D* texture, ID3D12Resource* resource, ID3D12CommandQueue* queue,
     uint32_t eye_width, uint32_t eye_height)
 {
-    if (texture == nullptr || resource == nullptr || queue == nullptr || present_state::present_caller == 0 ||
-        !sdk::ue59::reviewed_runtime()) { return false; }
+    if (texture == nullptr || resource == nullptr || queue == nullptr || present_state::present_caller == 0) {
+        return false;
+    }
+    const bool ue59 = sdk::ue59::reviewed_runtime();
+    if (!ue59) {
+        // The same handoff was verified independently in ordinary Native
+        // on this Development image. Never infer the resource state from
+        // the image alone: the live Present and texture proofs still apply.
+        static const bool reviewed_development = [] {
+            const auto version = sdk::get_file_version_info();
+            if (version.dwFileVersionMS != 0x00050008 || HIWORD(version.dwFileVersionLS) != 4) { return false; }
+            const auto memory = sdk::discovery::process_memory();
+            return uevr::ue584_development::matches_development_image(
+                reinterpret_cast<uintptr_t>(utility::get_executable()),
+                [&](uintptr_t address, auto& value) { return memory.load(address, value); });
+        }();
+        if (!reviewed_development || !VR::get()->get_runtime()->is_openxr() ||
+            VR::get()->is_native_stereo_fix_enabled()) { return false; }
+    }
 
     const auto desc = resource->GetDesc();
     const auto packed_scene = eye_width != 0 && eye_height != 0 && desc.Width == 2ull * eye_width && desc.Height == eye_height &&
@@ -210,7 +228,7 @@ bool ue59_scene_has_present_access(FRHITexture2D* texture, ID3D12Resource* resou
     const auto* layout = cached_ue59_witness<const present_state::TextureLayout*>(vtable, [&] {
         return discover_ue59_texture_layout(image, vtable);
     });
-    if (layout == nullptr) { return false; }
+    if (layout == nullptr || (!ue59 && layout != &present_state::texture_layouts[0])) { return false; }
 
     // The synchronous RHI Present path submits prior work before this copy.
     // Legacy PRESENT and enhanced LAYOUT_PRESENT both hand off in COMMON.
@@ -223,7 +241,7 @@ bool ue59_scene_has_present_access(FRHITexture2D* texture, ID3D12Resource* resou
         memory.load(resource_owner + present_state::native_resource_offset, native) &&
         native == reinterpret_cast<uintptr_t>(resource);
     if (verified) {
-        SPDLOG_INFO_ONCE("[UE5.9][D3D12] Verified graphics PRESENT access for the viewport scene (tracked=+0x{:x}, native getter slot {}). Restoring COMMON/PRESENT after copies",
+        SPDLOG_INFO_ONCE("[D3D12] Verified graphics PRESENT access for the viewport scene (tracked=+0x{:x}, native getter slot {}). Restoring COMMON/PRESENT after copies",
             unsigned(layout->tracked_offset), layout->getter_slot);
     }
     return verified;
@@ -4550,7 +4568,17 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             .current_right_capture = allow_capture && spectator_capture_current,
         });
     };
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // Never crop the four-view atlas as a pair, including while retiring it.
+    const bool pair_mirror = !openxr_runtime || !openxr_runtime->quad ||
+        (!openxr_runtime->quad_active() && !openxr_runtime->quad->native_return.ticket() &&
+            !openxr_runtime->quad->suspended.load() &&
+            openxr_runtime->quad->change.phase() == uevr::quadview::Change::idle);
+#else
+    constexpr bool pair_mirror = true;
+#endif
     const auto carry_ue58_dedicated_ui_spectator =
+        pair_mirror &&
         is_ue58_runtime_cached() &&
         is_actually_afr &&
         ui_target != nullptr &&
@@ -4621,16 +4649,18 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 invert_alpha_tint);
         }
 
-        const auto source = choose_spectator_source(view_game_tex, false, true);
         bool mirrored = false;
-        if (source == spectator::Source::native_fix_right) {
-            mirrored = draw_spectator_view(commands, is_right_eye_frame, m_scene_capture_tex, source, active_ui_tex);
-        }
-        if (!mirrored) {
-            const auto packed_source = source == spectator::Source::native_fix_right ? spectator::Source::left_half : source;
-            const auto packed_state = ue59_present_scene && view_game_tex.texture.Get() == backbuffer.Get()
-                ? std::optional{scene_source_state} : std::nullopt;
-            mirrored = draw_spectator_view(commands, is_right_eye_frame, view_game_tex, packed_source, active_ui_tex, packed_state);
+        if (pair_mirror) {
+            const auto source = choose_spectator_source(view_game_tex, false, true);
+            if (source == spectator::Source::native_fix_right) {
+                mirrored = draw_spectator_view(commands, is_right_eye_frame, m_scene_capture_tex, source, active_ui_tex);
+            }
+            if (!mirrored) {
+                const auto packed_source = source == spectator::Source::native_fix_right ? spectator::Source::left_half : source;
+                const auto packed_state = ue59_present_scene && view_game_tex.texture.Get() == backbuffer.Get()
+                    ? std::optional{scene_source_state} : std::nullopt;
+                mirrored = draw_spectator_view(commands, is_right_eye_frame, view_game_tex, packed_source, active_ui_tex, packed_state);
+            }
         }
         spectator_mirror_drawn |= mirrored;
 
@@ -5193,7 +5223,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
     // A valid separate eye can exist even when no Slate texture was published.
     // Use an already-created command context and leave the normal mirror alone if busy.
-    if (!spectator_mirror_drawn && spectator_capture_current &&
+    if (pair_mirror && !spectator_mirror_drawn && spectator_capture_current &&
         (ui_target == nullptr || vr->get_desktop_mirror_mode() == VR::DESKTOP_MIRROR_SCENE_ONLY) &&
         effective_game_tex != nullptr &&
         choose_spectator_source(*effective_game_tex, false, true) == spectator::Source::native_fix_right) {
@@ -5214,7 +5244,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     // Mirror the already-validated scene texture only. EndRenderFrame has
     // transitioned this separate stereo target to SRVMask before Present, so
     // the spectator must not describe it as an active render target.
-    if (is_ue58_runtime_cached() &&
+    if (pair_mirror && is_ue58_runtime_cached() &&
         !spectator_mirror_drawn &&
         !use_2d_screen &&
         ui_target == nullptr &&
@@ -5431,6 +5461,39 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }};
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            const auto returning_to_native = [&] {
+                if (!openxr_runtime->quad || openxr_runtime->quad_active() ||
+                    !openxr_runtime->quad->native_return.ticket()) { return false; }
+                std::scoped_lock lock{openxr_runtime->sync_assignment_mtx};
+                const auto& stereo = vr->get_fake_stereo_hook();
+                if (!stereo) { return true; }
+                auto* targets = stereo->get_render_target_manager();
+                if (ue59_present_scene && openxr_runtime->has_render_frame_count && targets &&
+                    backbuffer.Get() == m_game_tex.texture.Get() && openxr_runtime->quad->native_return.accept(
+                        openxr_runtime->internal_render_frame_count,
+                        reinterpret_cast<uintptr_t>(targets->verified_quad_viewport()), targets->get_scene_capture_generation())) {
+                    spdlog::info("[QuadViews] Verified fresh Native render frame {}", openxr_runtime->internal_render_frame_count);
+                    return false;
+                }
+                return true;
+            };
+            if (returning_to_native()) {
+                omit_native_fix_scene = true;
+            } else if (openxr_runtime->quad && vr->is_using_native_stereo() &&
+                !vr->is_native_stereo_fix_enabled() && !use_2d_screen && !ue59_present_scene) {
+                omit_native_fix_scene = true;
+                SPDLOG_INFO_EVERY_N_SEC(3, "[QuadViews] Waiting for verified scene PRESENT access");
+            } else if (openxr_runtime->quad_active()) {
+                // A Quad session never consumes the stereo atlas or stereo depth path.
+                omit_native_fix_scene = true;
+                if (!suppress_scene_copy && !debug_submit_empty_frame && !vr->quad_blocker() &&
+                    !use_2d_screen && !is_actually_afr && !native_stereo_packet &&
+                    backbuffer.Get() == m_game_tex.texture.Get()) {
+                    m_openxr.copy_quad_scene(backbuffer.Get(), scene_source_state);
+                }
+            } else {
+#endif
             if (is_actually_afr && !is_afr && !m_submitted_left_eye) {
                 D3D12_BOX src_box{};
                 src_box.left = 0;
@@ -5608,6 +5671,9 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     }
                 }
             }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            }
+#endif
         }
 
         // OpenVR texture
@@ -5942,13 +6008,28 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            uevr::quadview::DesktopMirror mirror{};
+            const bool request_mirror = !pair_mirror && openxr_runtime->quad_active() &&
+                vr->m_desktop_fix->value() && ue59_present_scene && !is_actually_afr && !use_2d_screen &&
+                scene_source_state == D3D12_RESOURCE_STATE_PRESENT && backbuffer.Get() == m_game_tex.texture.Get();
+#endif
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_attempt);
             auto result = vr->m_openxr->end_frame(
                 quad_layers,
                 !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
                     !native_stereo_array_submit_active &&
-                    !dead_island_2_afr_depth_disabled, nullptr, dispatch_movie, omit_native_fix_scene);
+                !dead_island_2_afr_depth_disabled, nullptr, dispatch_movie, omit_native_fix_scene
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                , request_mirror ? &mirror : nullptr
+#endif
+            );
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_result, static_cast<int32_t>(result));
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (result == XR_SUCCESS && mirror.epoch && backbuffer.Get() == m_game_tex.texture.Get()) {
+                draw_quad_spectator(mirror, requested_spectator_eye, unavailable_ui);
+            }
+#endif
 
             if (!omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID) {
                 spdlog::info("[VR] Attempting to correct invalid layer");
@@ -6287,13 +6368,61 @@ bool D3D12Component::retain_spectator_capture_read(const d3d12::CommandContext& 
     return false;
 }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+void D3D12Component::draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror,
+    uevr::desktop_spectator::Eye eye, d3d12::TextureContext& empty_ui)
+{
+    namespace spectator = uevr::desktop_spectator;
+    const auto& vr = VR::get();
+    const auto& xr = vr->m_openxr;
+    const auto& stereo = vr->get_fake_stereo_hook();
+    const auto& hook = g_framework->get_d3d12_hook();
+    if (!xr || !xr->quad_active() || xr->quad->suspended.load() ||
+        xr->quad->change.phase() != uevr::quadview::Change::idle || vr->quad_blocker() ||
+        !vr->m_desktop_fix->value() || !stereo || !hook || !m_game_tex.texture ||
+        !m_openxr.binding.queue || !m_openxr.binding.device ||
+        hook->get_device() != m_openxr.binding.device || hook->get_command_queue() != m_openxr.binding.queue) { return; }
+
+    auto* targets = stereo->get_render_target_manager();
+    const auto desc = m_game_tex.texture->GetDesc();
+    if (!targets || desc.Width > 16384 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1) { return; }
+    const uevr::quadview::Target source{reinterpret_cast<uintptr_t>(targets->verified_quad_viewport()),
+        reinterpret_cast<uintptr_t>(m_game_tex.texture.Get()), targets->get_scene_capture_generation(),
+        uint32_t(desc.Width), desc.Height};
+    const auto index = eye == spectator::Eye::left ? 0u : 1u;
+    const auto r = mirror.eye(xr->quad->lifecycle.epoch(), source, index);
+    if (!r) { return; }
+    const spectator::Rect region{r->x, r->y, r->x + r->w, r->y + r->h};
+
+    // The HMD copy is complete on the CPU and ordered ahead of this read on
+    // the same queue. Never wait for a busy desktop slot or use a previous eye.
+    for (auto& commands : m_generic_commands) {
+        if (!commands.ready() || !commands.references_retired() || !commands.try_wait() || commands.has_commands) { continue; }
+        const auto before = commands.fence_value;
+        if (!draw_spectator_view(commands, true, m_game_tex, spectator::Source::whole, &empty_ui,
+                D3D12_RESOURCE_STATE_PRESENT, &region)) { return; }
+        commands.execute(m_openxr.binding.queue);
+        if (uevr::native_array::copy_enqueued(true, commands.ready(), commands.waiting_for_fence, before, commands.fence_value)) {
+            SPDLOG_INFO_EVERY_N_SEC(3, "[QuadViews] Desktop wide eye={} frame={} region=({},{}) {}x{}",
+                index, mirror.frame, r->x, r->y, r->w, r->h);
+        }
+        return;
+    }
+}
+#endif
+
 bool D3D12Component::draw_spectator_view(
     d3d12::CommandContext& commands,
     bool is_right_eye_frame,
     d3d12::TextureContext& game_tex,
     uevr::desktop_spectator::Source scene,
     d3d12::TextureContext* ui_tex_override,
-    std::optional<D3D12_RESOURCE_STATES> scene_state)
+    std::optional<D3D12_RESOURCE_STATES> scene_state
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    , const uevr::desktop_spectator::Rect* wide_eye
+#endif
+)
 {
     ZoneScopedN("D3D12/Spectator view");
     if (!commands.ready() || commands.waiting_for_fence) {
@@ -6375,7 +6504,17 @@ bool D3D12Component::draw_spectator_view(
 
     namespace spectator = uevr::desktop_spectator;
     const auto desc = backbuffer->GetDesc();
-    const auto eye = spectator::source_rect(game_desc.Width, game_desc.Height, scene);
+    auto eye = spectator::source_rect(game_desc.Width, game_desc.Height, scene);
+    bool retain_read = scene == spectator::Source::native_fix_right;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (wide_eye) {
+        if (!eye || scene != spectator::Source::whole || scene_state != D3D12_RESOURCE_STATE_PRESENT ||
+            wide_eye->right > eye->right || wide_eye->bottom > eye->bottom ||
+            has_ui_tex || vr->is_using_afr() || !is_right_eye_frame) { return false; }
+        eye = *wide_eye;
+        retain_read = true;
+    }
+#endif
     const auto crop = eye ? spectator::center_crop(*eye, desc.Width, desc.Height) : std::nullopt;
     if (!crop) { return false; }
 
@@ -6442,7 +6581,7 @@ bool D3D12Component::draw_spectator_view(
     }
 
     auto& batch = m_backbuffer_batch;
-    if (batch == nullptr || (sample_native_capture && !retain_spectator_capture_read(commands, game_tex))) {
+    if (batch == nullptr || (retain_read && !retain_spectator_capture_read(commands, game_tex))) {
         return false;
     }
 
@@ -7295,6 +7434,12 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
 
         ctx.textures.clear();
         ctx.textures.resize(image_count);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (i == uint32_t(runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE) && VR::get()->m_openxr->quad) {
+            ctx.quad = std::make_unique<SwapchainContext::QuadImages>();
+            ctx.quad->retained.resize(image_count);
+        }
+#endif
         ctx.texture_contexts.clear();
         ctx.texture_contexts.resize(image_count);
 
@@ -7737,6 +7882,117 @@ bool D3D12Component::OpenXR::retire_dispatch_movie(bool drain) {
     return safe;
 }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+bool D3D12Component::OpenXR::copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state) {
+    namespace qv = uevr::quadview;
+    auto& vr = VR::get();
+    auto& runtime = *vr->m_openxr;
+    auto& hook = g_framework->get_d3d12_hook();
+    const auto& stereo = vr->get_fake_stereo_hook();
+    if (!runtime.quad_active() || !runtime.frame_began || !runtime.frame_state.shouldRender ||
+        !source || !stereo || !hook || !binding.device || !binding.queue ||
+        hook->get_device() != binding.device || hook->get_command_queue() != binding.queue ||
+        state != D3D12_RESOURCE_STATE_PRESENT) { return false; }
+    auto& trial = *runtime.quad;
+    if (trial.suspended.load()) { return false; }
+    uint32_t frame{};
+    XrTime predicted{};
+    {
+        std::scoped_lock lock{runtime.sync_assignment_mtx};
+        if (!runtime.has_render_frame_count) { return false; }
+        frame = runtime.internal_render_frame_count;
+        const auto& pipeline = runtime.pipeline_states[frame % runtime.pipeline_states.size()];
+        if (pipeline.frame_count != frame || !pipeline.frame_state.shouldRender) { return false; }
+        if (!pipeline.quad_pose.eligible(trial.lifecycle.epoch(), frame, runtime.frame_state)) {
+            SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] Outside prediction window: frame={} stamp={} age={} period={}",
+                frame, pipeline.quad_pose.frame, runtime.frame_state.predictedDisplayTime - pipeline.quad_pose.time,
+                runtime.frame_state.predictedDisplayPeriod);
+            return false;
+        }
+        predicted = pipeline.quad_pose.time;
+    }
+    auto* targets = stereo->get_render_target_manager();
+    const auto src = source->GetDesc();
+    if (src.Width > 16384 || src.Height > 16384 || src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        src.DepthOrArraySize != 1 || src.SampleDesc.Count != 1 || src.MipLevels != 1) { return false; }
+    const qv::Target target{reinterpret_cast<uintptr_t>(targets->verified_quad_viewport()), reinterpret_cast<uintptr_t>(source),
+        targets->get_scene_capture_generation(), uint32_t(src.Width), src.Height};
+    std::scoped_lock lock{mtx};
+    constexpr auto index = uint32_t(runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE);
+    auto it = contexts.find(index);
+    const auto chain = runtime.swapchains.find(index);
+    if (it == contexts.end() || chain == runtime.swapchains.end() || !it->second.quad) { return false; }
+    const auto handle = chain->second.handle;
+    auto& ctx = it->second;
+    auto& images = *ctx.quad;
+    images.used = true;
+    auto& image = images.access;
+    if (!handle || images.fault) { return false; }
+    const auto fault = [&] {
+        images.fault = true;
+        trial.suspended.store(true);
+        vr->quad_status("Trial stopped: XR image or GPU ownership not proven");
+        return false;
+    };
+    const auto epoch = trial.lifecycle.epoch();
+    const char* reason = "unverified";
+    const auto scene = trial.journal.claim(epoch, frame, target, predicted, &reason);
+    if (!scene) {
+        SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] No verified render echo frame={} ({})", frame, reason);
+        return false;
+    }
+    if (!image.acquire(handle)) {
+        SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] No image available");
+        return image.failed ? fault() : false;
+    }
+    if (image.index >= ctx.texture_contexts.size() || image.index >= ctx.textures.size() ||
+        image.index >= images.retained.size() || !ctx.texture_contexts[image.index]) { return fault(); }
+    auto& commands = ctx.texture_contexts[image.index]->commands;
+    if (!commands.references_retired()) {
+        SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] Waiting for allocator retirement");
+        return false;
+    }
+    if (!commands.try_wait() || !commands.ready() || commands.has_commands) { return fault(); }
+    auto* dst = ctx.textures[image.index].texture;
+    if (!dst || dst == source) { return fault(); }
+    const auto desc = dst->GetDesc();
+    const auto bgra = [](DXGI_FORMAT f) {
+        return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+               f == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    };
+    ComPtr<ID3D12Device> src_device, dst_device;
+    if (!bgra(src.Format) || !bgra(desc.Format) || src.Width != desc.Width || src.Height != desc.Height ||
+        desc.Dimension != src.Dimension || desc.MipLevels != 1 || desc.DepthOrArraySize != 1 ||
+        desc.SampleDesc.Count != 1 || src.SampleDesc.Quality != desc.SampleDesc.Quality ||
+        FAILED(source->GetDevice(IID_PPV_ARGS(&src_device))) || FAILED(dst->GetDevice(IID_PPV_ARGS(&dst_device))) ||
+        src_device.Get() != binding.device || dst_device.Get() != binding.device) {
+        if (!image.release(handle)) { return fault(); }
+        return false;
+    }
+    const auto token = trial.journal.bind(*scene, handle, image.index);
+    if (!token || epoch != trial.lifecycle.epoch() || target.generation != targets->get_scene_capture_generation()) {
+        if (!image.release(handle)) { return fault(); }
+        return false;
+    }
+    // Hold the source until THIS image's allocator retires, including during resize.
+    images.retained[image.index] = source;
+    commands.copy(source, dst, state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const bool recorded = commands.has_commands;
+    const auto before = commands.fence_value;
+    commands.execute(binding.queue);
+    const bool ordered = uevr::native_array::copy_enqueued(recorded, commands.ready(),
+        commands.waiting_for_fence, before, commands.fence_value) &&
+        binding.device == hook->get_device() && binding.queue == hook->get_command_queue();
+    if (!ordered || !image.release(handle)) { return fault(); }
+    ctx.ever_acquired = true;
+    const qv::Receipt proof{*token, uint32_t(desc.Width), desc.Height, trial.active(),
+        runtime.frame_state.shouldRender == XR_TRUE, scene->observed.mask == 15,
+        !scene->observed.bad, !vr->quad_blocker(), target.generation == targets->get_scene_capture_generation(),
+        recorded, ordered, images.retained[image.index].Get() == source, !image.acquired};
+    return trial.journal.release(proof, handle, image.index);
+}
+#endif
+
 bool D3D12Component::OpenXR::copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame) {
     ZoneScopedN("D3D12/OpenXR movie copy");
     std::scoped_lock lock{mtx};
@@ -7787,6 +8043,9 @@ bool D3D12Component::OpenXR::copy_dispatch_movie(const uevr::dispatch_movie::Fra
 }
 
 void D3D12Component::OpenXR::destroy_swapchains() {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (auto vr = VR::get(); vr && vr->m_openxr && vr->m_openxr->quad) { vr->m_openxr->quad->journal.reset(); }
+#endif
     dispatch_movie_failed_epoch=0;
     m_native_array_generation.fetch_add(1, std::memory_order_acq_rel);
     m_native_array_session.store(XR_NULL_HANDLE, std::memory_order_release);
@@ -7823,6 +8082,13 @@ void D3D12Component::OpenXR::destroy_swapchains() {
         auto& ctx = it.second;
         const auto i = it.first;
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (ctx.quad && ctx.quad->fault) {
+            (void)new SwapchainContext(std::move(ctx));
+            SPDLOG_ERROR("[QuadViews] Retaining an unretired image generation");
+            continue;
+        }
+#endif
         if (native_array_faulted(i) || ctx.dispatch_movie_gpu_fault) {
             // Keep the complete generation, including destinations and command
             // allocators, rather than freeing references after an unknown fence.
@@ -7913,6 +8179,27 @@ void D3D12Component::OpenXR::wait_for_all_copies(bool drain_native_array) {
     std::scoped_lock lock{mtx};
     constexpr auto array_index = static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::NATIVE_STEREO_ARRAY);
     for (auto& [index, context] : contexts) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (context.quad && context.quad->used) {
+            if (!drain_native_array || context.quad->fault) { continue; }
+            auto& images = *context.quad;
+            for (auto& item : context.texture_contexts) {
+                if (!item) { images.fault = true; break; }
+                auto& commands = item->commands;
+                if (!commands.references_retired() && commands.ready() && commands.waiting_for_fence &&
+                    commands.fence && commands.fence->GetCompletedValue() != UINT64_MAX) { commands.wait(2000); }
+                if (!commands.references_retired()) { images.fault = true; break; }
+            }
+            if (!images.fault && images.access.acquired) {
+                auto& chains = VR::get()->m_openxr->swapchains;
+                const auto chain = chains.find(index);
+                if (chain == chains.end() || !images.access.retire(chain->second.handle, [] { return true; })) {
+                    images.fault = true;
+                }
+            }
+            continue;
+        }
+#endif
         if (index == static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::DISPATCH_MOVIE)) {
             retire_dispatch_movie(drain_native_array);
             continue;

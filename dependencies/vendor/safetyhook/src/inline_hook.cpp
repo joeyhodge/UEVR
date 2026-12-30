@@ -17,6 +17,13 @@
 
 namespace safetyhook {
 
+#if defined(UEVR_SERIALIZE_PAGE_WRITERS)
+// Different hooks can share a page. Overlapping save/change/restore scopes
+// can leave the page with another writer's temporary protection. Keep this
+// independent of the exception handler's lock and off the callback path.
+static std::mutex page_writers;
+#endif
+
 #pragma pack(push, 1)
 struct JmpE9 {
     uint8_t opcode{0xE9};
@@ -261,6 +268,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     m_trampoline = std::move(*trampoline_allocation);
 
+#if defined(UEVR_SERIALIZE_PAGE_WRITERS)
+    std::scoped_lock writer{page_writers};
+#endif
     auto _unprotect = unprotect(m_trampoline_intermediary.data(), m_trampoline_intermediary.size());
     auto _unprotect2 = unprotect(m_trampoline.data(), m_trampoline.size());
 
@@ -398,6 +408,9 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 
     m_trampoline = std::move(*trampoline_allocation);
 
+#if defined(UEVR_SERIALIZE_PAGE_WRITERS)
+    std::scoped_lock writer{page_writers};
+#endif
     auto _unprotect = unprotect(m_trampoline.data(), m_trampoline.size());
 
     if (!_unprotect) {
@@ -435,6 +448,9 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::optional<Error> error;
     bool write_attempted = false;
 
+#if defined(UEVR_SERIALIZE_PAGE_WRITERS)
+    std::scoped_lock writer{page_writers};
+#endif
     // jmp from original to trampoline.
     trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error, &write_attempted] {
         write_attempted = true;
@@ -477,6 +493,9 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
     }
 
     bool write_attempted = false;
+#if defined(UEVR_SERIALIZE_PAGE_WRITERS)
+    std::scoped_lock writer{page_writers};
+#endif
     trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
         [this, &write_attempted] {
             write_attempted = true;

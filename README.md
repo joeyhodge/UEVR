@@ -8,6 +8,12 @@ Universal Unreal Engine VR Mod (4/5)
 
 Experimental: [UE6.0.0 Win64 setup and limitations](docs/ue6-refresh-20261228.md).
 
+**Experimental OpenXR Quad Views:** [pilot setup and limitations](quad/README.md).
+Based on [Letrange-g's PR #42](https://github.com/joeyhodge/UEVR/pull/42), with the
+[Quad-Views-Foveated layer](https://github.com/mbucchia/Quad-Views-Foveated) and integration
+guidance from [mbucchia](https://github.com/mbucchia). This pilot is limited to a verified
+UE5.8.4 Development image, not the full engine range above.
+
 ## Links
 
 - [Download (Stable release)](https://github.com/praydog/UEVR/releases)

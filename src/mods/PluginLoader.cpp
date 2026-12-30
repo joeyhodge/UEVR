@@ -1715,14 +1715,29 @@ UEVR_XrInstance get_xr_instance() {
 }
 
 UEVR_XrSession get_xr_session() {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (VR::get()->quad_observing()) {
+        return (UEVR_XrSession)VR::get()->plugin_openxr_handle(&runtimes::OpenXR::session);
+    }
+#endif
     return (UEVR_XrSession)VR::get()->get_openxr_runtime()->session;
 }
 
 UEVR_XrSpace get_stage_space() {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (VR::get()->quad_observing()) {
+        return (UEVR_XrSpace)VR::get()->plugin_openxr_handle(&runtimes::OpenXR::stage_space);
+    }
+#endif
     return (UEVR_XrSpace)VR::get()->get_openxr_runtime()->stage_space;
 }
 
 UEVR_XrSpace get_view_space() {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (VR::get()->quad_observing()) {
+        return (UEVR_XrSpace)VR::get()->plugin_openxr_handle(&runtimes::OpenXR::view_space);
+    }
+#endif
     return (UEVR_XrSpace)VR::get()->get_openxr_runtime()->view_space;
 }
 }
@@ -1839,6 +1854,9 @@ void PluginLoader::early_init() try {
                 }
 
                 spdlog::info("[PluginLoader] Loaded {}", path.string());
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                quad_unverified_callbacks.store(true, std::memory_order_release);
+#endif
                 m_plugins.emplace(path.stem().string(), module);
             }
         }

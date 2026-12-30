@@ -1,4 +1,7 @@
 #pragma once
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#include <atomic>
+#endif
 
 #include <map>
 #include <mutex>
@@ -20,6 +23,10 @@ extern "C" __declspec(dllexport) UEVR_PluginInitializeParam g_plugin_initialize_
 
 class PluginLoader : public Mod {
 public:
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // Native plugin callbacks have no four-view ABI. Do not suppress or unload them.
+    static inline std::atomic<bool> quad_unverified_callbacks{};
+#endif
     static std::shared_ptr<PluginLoader>& get();
 
     // This is called prior to most UEVR initialization so that all plugins are at least **loaded** early on. UEVR_ramework plugin

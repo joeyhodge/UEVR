@@ -30,6 +30,9 @@
 #include "DuneWorldOffMenu.hpp"
 
 class VR;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+namespace uevr::quadview { struct DesktopMirror; }
+#endif
 namespace uevr::dispatch_movie { struct Frame; }
 namespace runtimes { struct OpenXR; }
 namespace render {
@@ -128,7 +131,15 @@ private:
         d3d12::TextureContext& game_tex,
         uevr::desktop_spectator::Source scene,
         d3d12::TextureContext* ui_tex_override = nullptr,
-        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt);
+        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        , const uevr::desktop_spectator::Rect* wide_eye = nullptr
+#endif
+    );
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    void draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror, uevr::desktop_spectator::Eye eye,
+        d3d12::TextureContext& empty_ui);
+#endif
     void release_retired_spectator_capture_reads();
     bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
     bool carry_forward_spectator_backbuffer();
@@ -453,6 +464,9 @@ private:
         void destroy_swapchains();
         bool ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch);
         bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        bool copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state);
+#endif
         bool retire_dispatch_movie(bool drain);
         uint64_t dispatch_movie_failed_epoch{};
         void ensure_native_array(bool during_setup = false);
@@ -520,6 +534,15 @@ private:
         XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
 
         struct SwapchainContext {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            struct QuadImages {
+                uevr::dispatch_movie::ImageAccess access;
+                std::vector<ComPtr<ID3D12Resource>> retained;
+                bool used{};
+                bool fault{};
+            };
+            std::unique_ptr<QuadImages> quad;
+#endif
             uevr::dispatch_movie::ImageAccess movie_access;
             // Declared first so command contexts retire before these references are destroyed.
             std::vector<std::shared_ptr<uevr::stalker2_native::PairFrame>> stalker_pairs{};
