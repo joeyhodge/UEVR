@@ -3150,6 +3150,7 @@ std::optional<std::string> VR::initialize_openxr() {
             m_openxr->quad_layer_problem = startup.problem;
             if (startup.available) {
                 m_openxr->quad_layer_requested = true;
+                m_openxr->quad_layer_edge_blend = config.edge_blend;
                 extensions.push_back(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
                 if (startup.name_layer) {
                     api_layers.push_back(layer::NAME);

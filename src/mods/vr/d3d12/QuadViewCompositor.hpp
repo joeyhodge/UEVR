@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include <d3d12.h>
 
@@ -56,6 +57,11 @@ public:
     bool record(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* atlas,
         D3D12_RESOURCE_STATES atlas_state, ID3D12Resource* destination, const Frame& frame,
         const BatchFactory& make_batch);
+
+    // Draws solid green rectangles into `destination` (in RENDER_TARGET state).
+    // For the outline when the OpenXR layer composes instead of record().
+    bool draw_rects(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* destination,
+        const std::vector<uevr::quadview::Rect>& rects);
 
     void reset();
 

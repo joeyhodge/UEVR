@@ -342,6 +342,29 @@ static void shape_tests() {
         "a wide sprite ignores the sharp-area shape, outline and blend");
 }
 
+static void outline_tests() {
+    const auto same = [](const q::Rect& a, const q::Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    const q::Rect view{100, 200, 1000, 500};
+
+    auto r = q::outline_rects(view, 0.0, 3);
+    expect(same(r[0], {100, 200, 1000, 3}) && same(r[1], {100, 697, 1000, 3}), "without a blend the frame sits on the view's edge");
+    expect(same(r[2], {100, 200, 3, 500}) && same(r[3], {1097, 200, 3, 500}), "and its sides too");
+
+    r = q::outline_rects(view, 0.2, 3);
+    expect(same(r[0], {300, 300, 600, 3}) && same(r[3], {897, 300, 3, 300}), "the frame starts where the blend ends");
+    for (const auto& e : r) {
+        const double u0 = double(e.x - view.x) / view.w, v0 = double(e.y - view.y) / view.h;
+        const double u1 = double(e.x + e.w - view.x) / view.w, v1 = double(e.y + e.h - view.y) / view.h;
+        expect(q::edge_alpha(u0, v0, 0.2) > 0.999 && q::edge_alpha(u1, v1, 0.2) > 0.999, "every corner of the frame is fully opaque");
+    }
+
+    r = q::outline_rects(view, 0.2, 3, 2.0, 0.5);
+    expect(same(r[0], {600, 150, 1200, 3}), "the frame follows the swapchain scale, its thickness does not");
+    expect(q::outline_rects(view, 0.5, 3)[0].w > 0, "the widest blend still leaves a frame");
+    expect(q::outline_rects({0, 0, 4, 4}, 0.2, 3)[0].w == 0, "a view too small for a frame gets none");
+    expect(q::outline_rects(view, 0.2, 0)[0].w == 0, "no thickness, no frame");
+}
+
 static void layer_tests() {
     namespace l = q::layer;
 
@@ -378,6 +401,7 @@ int main() {
         order_tests();
         call_order_tests();
         culling_tests();
+        outline_tests();
         layer_tests();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << '\n';

@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <array>
 #include <optional>
 
 namespace uevr::quadview {
@@ -537,6 +538,24 @@ inline double edge_alpha(double u, double v, double blend) {
     if (blend <= 0) return 1.0;
     const double t = std::clamp(d / blend, 0.0, 1.0);
     return t * t * (3 - 2 * t);
+}
+
+// Four thin rectangles (top, bottom, left, right) framing the part of a sharp
+// view that is fully opaque after an edge blend of `blend`: whatever sits in
+// the outer blend share fades out, so a frame on the very edge would not show.
+// `view` is in layout pixels; sx and sy scale it to the image drawn into.
+inline std::array<Rect, 4> outline_rects(const Rect& view, double blend, uint32_t thickness, double sx = 1.0, double sy = 1.0) {
+    // At 0.5 only the centre point is opaque; stop short so a frame remains.
+    const double inset = std::clamp(blend, 0.0, 0.4);
+    const auto px = [](double v) { return static_cast<uint32_t>(std::lround((std::max)(v, 0.0))); };
+    const uint32_t x0 = px((view.x + view.w * inset) * sx), x1 = px((view.x + view.w * (1.0 - inset)) * sx);
+    const uint32_t y0 = px((view.y + view.h * inset) * sy), y1 = px((view.y + view.h * (1.0 - inset)) * sy);
+    if (thickness == 0 || x1 < x0 + 2 * thickness || y1 < y0 + 2 * thickness) {
+        return {};
+    }
+    const uint32_t w = x1 - x0, h = y1 - y0;
+    return {Rect{x0, y0, w, thickness}, Rect{x0, y1 - thickness, w, thickness},
+        Rect{x0, y0, thickness, h}, Rect{x1 - thickness, y0, thickness, h}};
 }
 
 // Size in wide-view pixels of an object with bounding radius `radius` seen

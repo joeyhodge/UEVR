@@ -485,9 +485,14 @@ returns `eSSP_FULL` for it, which is what later UE5 versions do themselves.
   Stereo method, so it is never active with Quad View; see *Next steps*.
 - **CPU particles.** `r.EmitterSpawnRateScale` is a whole-image setting, so
   lowering it also thins particles inside the sharp window.
-- **Shared exposure.** It freezes the engine's auto-exposure and eye
-  adaptation. Both composes apply the *Brightness* multiplier to compensate
-  (D3D12 through a root constant, since `fc5eeb1`).
+- **Exposure.** On UE5 auto-exposure keeps running. View 0 is the only primary
+  view, and the other three are its secondaries, so Unreal is expected to give
+  all four its exposure; this still needs checking in a headset. *Freeze
+  auto-exposure* (`QuadViewFreezeExposure`, off) is the fallback. The older
+  `QuadViewSharedExposure` only applies to UE4, where the left sharp view is a
+  primary as well (it needs its own scene state), so exposure can only be kept
+  equal by freezing it. UEVR's own composes apply the *Brightness* multiplier
+  while exposure is frozen; the OpenXR layer does not.
 - **Sharp-first order.** The left sharp view drives exposure and shadows, so
   lighting can differ from the default order.
 - **Per-view post-processing.** The wide views run the same post-processing

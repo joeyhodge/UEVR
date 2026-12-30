@@ -1,6 +1,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <openvr.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <array>
@@ -550,6 +551,51 @@ void D3D11Component::reset_quad_compose_resources() {
     m_quad_compose_format = DXGI_FORMAT_UNKNOWN;
 }
 
+// The outline when the OpenXR layer composes: thin green rectangles drawn into
+// the submitted swapchain image.
+void D3D11Component::draw_quad_layer_outline(ID3D11Texture2D* destination) {
+    auto device = g_framework->get_d3d11_hook()->get_device();
+    if (destination == nullptr || device == nullptr) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    destination->GetDesc(&desc);
+    const auto rects = VR::get()->get_quad_view_layer_outline(desc.Width, desc.Height);
+    if (rects.empty()) {
+        return;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    switch (desc.Format) { // swapchain images can be typeless
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: rtv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; break;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; break;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: rtv_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+    default: rtv_desc.Format = desc.Format; break;
+    }
+
+    ComPtr<ID3D11DeviceContext> context{};
+    ComPtr<ID3D11DeviceContext1> context1{};
+    ComPtr<ID3D11RenderTargetView> rtv{};
+    device->GetImmediateContext(&context);
+    if (context == nullptr || FAILED(context.As(&context1)) ||
+        FAILED(device->CreateRenderTargetView(destination, &rtv_desc, &rtv))) {
+        SPDLOG_WARN_ONCE("[QuadView][D3D11] Cannot draw the outline into the swapchain image (fmt {} bind 0x{:x})",
+            (int)desc.Format, desc.BindFlags);
+        return;
+    }
+
+    std::vector<D3D11_RECT> native{};
+    native.reserve(rects.size());
+    for (const auto& r : rects) {
+        native.push_back({(LONG)r.x, (LONG)r.y, (LONG)(r.x + r.w), (LONG)(r.y + r.h)});
+    }
+    const float green[4]{0.0f, 1.0f, 0.0f, 1.0f};
+    context1->ClearView(rtv.Get(), green, native.data(), (UINT)native.size());
+}
+
 bool D3D11Component::compose_quad_atlas(ID3D11Texture2D* destination) {
     auto vr = VR::get();
     auto* const xr = vr != nullptr ? vr->get_openxr_runtime() : nullptr;
@@ -760,7 +806,7 @@ bool D3D11Component::compose_quad_atlas(ID3D11Texture2D* destination) {
 
     const bool custom_ready = ensure_quad_compose_resources();
     // The brightness slider compensates shared exposure; it is shown and applied only then.
-    const float brightness = vr->is_quad_view_shared_exposure_enabled()
+    const float brightness = vr->is_quad_view_exposure_frozen()
         ? (float)std::clamp(vr->get_quad_view_exposure_bias(), 0.1f, 4.0f)
         : 1.0f;
 
@@ -1891,6 +1937,13 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                         SPDLOG_WARNING_EVERY_N_SEC(2,
                             "[UE5.9][NativeStereoFix][D3D11] Skipping split frame without a current released eye pair");
                     }
+                } else if (vr->is_quad_view_layer_outline_wanted()) {
+                    // The OpenXR layer composes: mark the sharp area in the
+                    // submitted copy, never in the game's own texture.
+                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, nullptr, [&](ID3D11Texture2D* destination) {
+                        context->CopyResource(destination, backbuffer.Get());
+                        draw_quad_layer_outline(destination);
+                    });
                 } else if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), nullptr);
                 } else {

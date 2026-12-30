@@ -117,8 +117,9 @@ place for 500 ms, then eases back to the centre over 150 ms instead of jumping.
 | Smooth wide-view upscaling | on | Bicubic (Catmull-Rom) upscaling of the wide views. They are stretched about five times at the default resolution, and bilinear filtering shimmers. |
 | Show sharp area outline | off | Green outline for tuning the window. |
 | Remove vignette | on | Sets `r.Tonemapper.Quality` while Quad View runs so each sharp view does not get its own dark edges. |
-| Share exposure across the four views | on | Freezes `r.DefaultFeature.AutoExposure` and `r.EyeAdaptationQuality` so the wide and sharp views keep the same brightness. |
-| Brightness | 1.0 | Multiplier for the composed image (D3D11 and D3D12); shown and applied only when exposure is shared. |
+| Freeze auto-exposure (UE5) | off | Sets `r.DefaultFeature.AutoExposure` and `r.EyeAdaptationQuality` to 0. When off, exposure adapts as the game intends and follows the first view rendered (wide left, or sharp left with *Render sharp views first*). |
+| Same exposure in the four views (UE4) | on | Freezes the same two variables; UE4 cannot share live exposure here. |
+| Brightness | 1.0 | Multiplier for the composed image (D3D11 and D3D12); shown and applied only while exposure is frozen. |
 | Render sharp views first | off | Renders the sharp pair as views 0/1. Workaround for games whose Groom hair only draws in the first two views. |
 
 ### Debug
@@ -150,7 +151,7 @@ The settings are stored in `config.txt` like other UEVR options:
 `VR_RenderingMethod=3`, `QuadViewWideScale`, `QuadViewFocusWidth`,
 `QuadViewFocusHeight`, `QuadViewFixedWidth`, `QuadViewFixedHeight`,
 `QuadViewFocusDensity`, `QuadViewFollowGaze`,
-`QuadViewGazeDeadZone`, `QuadViewGazeSmoothingMs`, `QuadViewWideLODScale`, `QuadViewSharedExposure`,
+`QuadViewGazeDeadZone`, `QuadViewGazeSmoothingMs`, `QuadViewWideLODScale`, `QuadViewSharedExposure`, `QuadViewFreezeExposure`,
 `QuadViewExposureBias`, `QuadViewEdgeBlend`, `QuadViewShowOutline`,
 `QuadViewCompose`, `QuadViewFocusShape`, `QuadViewOffsetX`, `QuadViewOffsetY`,
 `QuadViewWideMinPixels`, `QuadViewCullSmallActors`, `QuadViewCPUParticles`,

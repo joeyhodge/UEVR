@@ -310,6 +310,7 @@ public:
     // requested: the instance has the layer. session: the running session is a
     // quad views session, so every projection layer must carry four views.
     bool quad_layer_requested{false};
+    float quad_layer_edge_blend{0.0f}; // the edge blend the layer started with
     std::atomic<bool> quad_layer_session{false};
     std::string quad_layer_problem{};
     XrFormFactor form_factor{XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};

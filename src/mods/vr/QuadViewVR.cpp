@@ -20,6 +20,7 @@
 #include <sdk/ConsoleManager.hpp>
 #include <sdk/UEngine.hpp>
 #include <sdk/UGameplayStatics.hpp>
+#include <utility/Logging.hpp>
 #include <utility/String.hpp>
 
 #include "Framework.hpp"
@@ -140,10 +141,13 @@ QuadViewCVarOverride g_quad_ue4_occlusion_queries{L"r.AllowOcclusionQueries"};
 // queries (GPU stats) are the other query users in UE4's D3D11 renderer.
 QuadViewCVarOverride g_quad_ue4_gpu_stats{L"r.GPUStatsEnabled"};
 // Quad View: four views mean four view states, and Unreal adapts exposure per
-// view state. The sharp window sees a small slice of the scene, so it settles
-// on a different brightness than the wide view around it. With the share
-// exposure option on, both adaptation cvars are frozen while Quad View runs so
-// all four views use one exposure (0 = fixed, no histogram adaptation).
+// view state. The sharp window sees a small slice of the scene, so on its own
+// it settles on a different brightness than the wide view around it.
+//   UE5: view 0 is the only primary (get_view_pass_for_index_hook) and Unreal
+//   gives secondary views the primary's exposure, so adaptation keeps running.
+//   UE4: the left sharp view is a primary too (it needs its own scene state),
+//   so exposure can only be kept equal by freezing it.
+// Freezing sets both cvars to 0 (fixed exposure, no histogram adaptation).
 QuadViewCVarOverride g_quad_shared_exposure{L"r.DefaultFeature.AutoExposure"};
 QuadViewCVarOverride g_quad_eye_adaptation_quality{L"r.EyeAdaptationQuality"};
 }
@@ -214,10 +218,13 @@ void VR::update_quad_view_cvars() {
         g_quad_ue4_occlusion_queries.update(occlusion_off ? std::optional<float>{0.0f} : std::nullopt);
         g_quad_ue4_gpu_stats.update(ue4_quad_wanted ? std::optional<float>{0.0f} : std::nullopt);
 
-        // Share exposure across the four views (see the cvar comments above).
-        const bool share_exposure = quad && m_quad_view_shared_exposure->value();
-        g_quad_shared_exposure.update(share_exposure ? std::optional<float>{0.0f} : std::nullopt);
-        g_quad_eye_adaptation_quality.update(share_exposure ? std::optional<float>{0.0f} : std::nullopt);
+        // One exposure for the four views (see the cvar comments above).
+        const bool freeze_exposure = quad && is_quad_view_exposure_frozen();
+        g_quad_shared_exposure.update(freeze_exposure ? std::optional<float>{0.0f} : std::nullopt);
+        g_quad_eye_adaptation_quality.update(freeze_exposure ? std::optional<float>{0.0f} : std::nullopt);
+        if (quad && !freeze_exposure) {
+            SPDLOG_INFO_ONCE("[QuadView] Exposure: live, taken from view 0 ({})", m_quad_view_sharp_first->value() ? "sharp left" : "wide left");
+        }
         if (!ue4_quad_wanted) {
             m_quad_view_ue4_settle_frames = 0;
         } else if (!occlusion_off || g_quad_ue4_occlusion_queries.applied || g_quad_ue4_occlusion_queries.missing()) {
@@ -364,7 +371,9 @@ void VR::draw_quad_view_ui() {
             }
             m_quad_view_edge_blend->draw("Edge blend (applies after a restart)");
             m_quad_view_sharpen->draw("Sharpen the sharp views (applies after a restart)");
-            ImGui::TextDisabled("Window size, resolution, gaze and offsets above still apply right away. Shapes, outline,\nbicubic upscaling and brightness only exist in UEVR's own compose.");
+            m_quad_view_show_outline->draw("Show sharp area outline");
+            ImGui::TextDisabled("The outline marks the fully sharp part, inside the edge blend.");
+            ImGui::TextDisabled("Window size, resolution, gaze and offsets above still apply right away. Shapes,\nbicubic upscaling and brightness only exist in UEVR's own compose.");
         } else if (m_quad_view_use_layer->value()) {
             const auto problem = m_openxr != nullptr ? m_openxr->quad_layer_problem : std::string{};
             ImGui::TextColored(warn, "Layer not in use: %s", problem.empty() ? "restart the game to start it" : problem.c_str());
@@ -386,9 +395,17 @@ void VR::draw_quad_view_ui() {
             m_quad_view_debug_sharp_only->draw("Debug: submit the sharp layer only (wide layer off)");
         }
         m_quad_view_disable_vignette->draw("Remove vignette (otherwise each sharp view gets its own dark edges)");
-        m_quad_view_shared_exposure->draw("Share exposure across the four views (freezes auto-exposure)");
-        if (!layer_session && m_quad_view_shared_exposure->value()) {
-            m_quad_view_exposure_bias->draw("Brightness (composed image)");
+        if (is_quad_view_ue4()) {
+            m_quad_view_shared_exposure->draw("Same exposure in the four views (freezes auto-exposure)");
+            ImGui::TextDisabled("On Unreal Engine 4 live exposure cannot be shared: when this is off, the sharp window\nand the periphery can differ in brightness.");
+        } else {
+            m_quad_view_freeze_exposure->draw("Freeze auto-exposure (only if the sharp area and periphery differ in brightness)");
+            ImGui::TextDisabled(m_quad_view_sharp_first->value()
+                ? "Exposure adapts as the game intends. With \"Render sharp views first\" on, it follows\nwhat the left sharp view sees."
+                : "Exposure adapts as the game intends: the left wide view sets it for all four views.");
+        }
+        if (!layer_session && is_quad_view_exposure_frozen()) {
+            m_quad_view_exposure_bias->draw("Brightness (while exposure is frozen)");
         }
         m_quad_view_sharp_first->draw("Render sharp views first (experimental)");
         ImGui::TextDisabled("For games whose hair (Groom) only draws in the first two views. The left sharp view then drives\nexposure and shadows, which may look different. Takes effect on the next frame.");
@@ -396,7 +413,6 @@ void VR::draw_quad_view_ui() {
         ImGui::TextDisabled(layer_session ? "Output: four views sent to the Quad-Views-Foveated layer"
                                      : composed ? "Output: composed by UEVR (wide + sharp, blended)"
                                      : "Output: sharp views sent to the headset as an overlay layer (hard edge)");
-        ImGui::TextDisabled("Each view adapts exposure to its own field of view; sharing freezes that so the sharp\nwindow and the wide periphery keep the same brightness.");
         ImGui::TreePop();
     }
 
@@ -434,6 +450,38 @@ void VR::draw_quad_view_ui() {
     }
 
     ImGui::Unindent();
+}
+
+bool VR::is_quad_view_ue4() const {
+    return m_fake_stereo_hook != nullptr && !m_fake_stereo_hook->has_double_precision();
+}
+
+bool VR::is_quad_view_exposure_frozen() const {
+    return is_quad_view_ue4() ? m_quad_view_shared_exposure->value() : m_quad_view_freeze_exposure->value();
+}
+
+bool VR::is_quad_view_layer_outline_wanted() const {
+    return m_quad_view_show_outline->value() && m_openxr != nullptr && m_openxr->quad_layer_session.load() &&
+        FFakeStereoRenderingHook::is_quad_view_active();
+}
+
+std::vector<uevr::quadview::Rect> VR::get_quad_view_layer_outline(uint32_t w, uint32_t h) const {
+    std::vector<uevr::quadview::Rect> out{};
+    if (!is_quad_view_layer_outline_wanted()) {
+        return out;
+    }
+    // The presented frame's own layout, scaled like the submit does.
+    const auto layout = get_quad_view_frame_render().layout;
+    const double sx = double(w) / (2.0 * (std::max)((uint32_t)get_hmd_width(), 1u));
+    const double sy = double(h) / (std::max)((uint32_t)get_hmd_height(), 1u);
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        for (const auto& r : uevr::quadview::outline_rects(layout.views[eye + 2], m_openxr->quad_layer_edge_blend, 3, sx, sy)) {
+            if (r.w > 0 && r.h > 0 && r.x + r.w <= w && r.y + r.h <= h) {
+                out.push_back(r);
+            }
+        }
+    }
+    return out;
 }
 
 bool VR::is_quad_view_gaze_available() const {

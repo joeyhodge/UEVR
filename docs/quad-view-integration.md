@@ -151,7 +151,9 @@ Known limits:
   A density or resolution change made later resizes the views, not the output.
 - An installed copy of the layer is used instead of the bundled one, with its own settings.
 - A game running as administrator cannot load the bundled copy.
-- No bicubic upscaling, window shapes, outline or brightness.
+- No bicubic upscaling, window shapes or brightness. The outline is drawn into
+  the submitted image and marks the fully sharp part, inside the edge blend the
+  layer started with.
 - If the layer is missing or refuses to start, UEVR composes as before; the
   panel and the `[QuadView][Layer]` log lines say why.
 
@@ -164,7 +166,7 @@ while the value is still the one Quad View set.
 | Console variable | When | Why |
 | --- | --- | --- |
 | `r.Tonemapper.Quality` → 1 | *Remove vignette* | Each sharp view would get its own vignette. |
-| `r.DefaultFeature.AutoExposure`, `r.EyeAdaptationQuality` → 0 | *Share exposure* | The four views would adapt to different brightness. |
+| `r.DefaultFeature.AutoExposure`, `r.EyeAdaptationQuality` → 0 | UE5: *Freeze auto-exposure* (off by default). UE4: *Same exposure* (on by default) | Fallback when the four views adapt to different brightness. |
 | `foliage.MinimumScreenSize` | *Cull objects smaller than* > 0 | Culls tiny foliage in the wide views. |
 | `r.EmitterSpawnRateScale` | *CPU particles* < 1 | Thins Cascade particles. |
 | `r.AllowOcclusionQueries`, `r.GPUStatsEnabled` → 0 | UE4 only | Query crash on the first four-view frame. |

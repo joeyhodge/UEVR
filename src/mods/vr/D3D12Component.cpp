@@ -5602,7 +5602,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         frame.outline = vr->is_quad_view_outline_enabled();
                         frame.sharpen = vr->get_quad_view_sharpen();
                         frame.wide_bicubic = vr->is_quad_view_wide_bicubic();
-                        frame.brightness = vr->is_quad_view_shared_exposure_enabled() ? vr->get_quad_view_exposure_bias() : 1.0f;
+                        frame.brightness = vr->is_quad_view_exposure_frozen() ? vr->get_quad_view_exposure_bias() : 1.0f;
                         frame.wide_only = vr->is_quad_view_wide_only_debug();
                         frame.sharp_only = vr->is_quad_view_sharp_only_debug();
                         for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -5673,7 +5673,21 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                     backbuffer.Get() == m_game_tex.texture.Get() &&
                                     (scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET || ue59_present_scene) &&
                                     openxr_runtime->frame_state.shouldRender == XR_TRUE;
-                                if (!omit_native_fix_scene) {
+                                if (!omit_native_fix_scene && vr->is_quad_view_layer_outline_wanted()) {
+                                    // The OpenXR layer composes: mark the sharp area in the
+                                    // submitted copy, never in the game's own texture.
+                                    ID3D12Resource* image{};
+                                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(),
+                                        [&image](d3d12::CommandContext&, ID3D12Resource* destination) { image = destination; },
+                                        [&](d3d12::CommandContext& commands) {
+                                            if (!commands.ready() || image == nullptr) { return; }
+                                            const auto desc = image->GetDesc();
+                                            if (m_quad_compositor.draw_rects(device, commands.cmd_list.Get(), image,
+                                                    vr->get_quad_view_layer_outline((uint32_t)desc.Width, desc.Height))) {
+                                                commands.has_commands = true;
+                                            }
+                                        }, scene_source_state, nullptr);
+                                } else if (!omit_native_fix_scene) {
                                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
                                 } else {
                                     m_last_native_fix_guarded_serial = stale_native_capture.serial;

@@ -177,6 +177,39 @@ bool QuadViewCompositor::ensure_direct_rtv(ID3D12Device* device) {
     return m_direct_rtv_heap != nullptr && m_direct_rtv_heap->Heap() != nullptr;
 }
 
+bool QuadViewCompositor::draw_rects(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* destination,
+    const std::vector<uevr::quadview::Rect>& rects)
+{
+    if (rects.empty() || device == nullptr || cmd == nullptr || destination == nullptr) {
+        return false;
+    }
+
+    const auto desc = destination->GetDesc();
+    const auto family = family_of(desc.Format);
+    if (!family || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 || !ensure_direct_rtv(device))
+    {
+        SPDLOG_WARN_ONCE("[QuadView][D3D12] Cannot draw the outline into the swapchain image (fmt {} flags 0x{:x})",
+            (uint32_t)desc.Format, (uint32_t)desc.Flags);
+        return false;
+    }
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.Format = family->view;
+    rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    const auto rtv = m_direct_rtv_heap->GetCpuHandle(0);
+    device->CreateRenderTargetView(destination, &rtv_desc, rtv);
+
+    std::vector<D3D12_RECT> native{};
+    native.reserve(rects.size());
+    for (const auto& r : rects) {
+        native.push_back({(LONG)r.x, (LONG)r.y, (LONG)(r.x + r.w), (LONG)(r.y + r.h)});
+    }
+    const float green[4]{0.0f, 1.0f, 0.0f, 1.0f};
+    cmd->ClearRenderTargetView(rtv, green, (UINT)native.size(), native.data());
+    return true;
+}
+
 bool QuadViewCompositor::record(ID3D12Device* device, ID3D12GraphicsCommandList* cmd, ID3D12Resource* atlas,
     D3D12_RESOURCE_STATES atlas_state, ID3D12Resource* destination, const Frame& frame,
     const BatchFactory& make_batch)
