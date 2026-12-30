@@ -345,7 +345,11 @@ public:
     };
     std::optional<MibHudTarget> try_retain_mib_hud_target(uint32_t width, uint32_t height, const char*& reason);
     bool try_get_pre57_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
-    bool try_get_ue60_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native);
+    bool try_get_ue60_slate_ui_native(FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native,
+        uint64_t& published_generation);
+    bool request_ue60_ui_recovery(uint64_t generation) {
+        return ue58_ui_initialization.request_recovery(generation, uevr::ue58_ui::now_ms());
+    }
     bool try_get_sw_zero_company_pinned_ui_resource(FRHITexture2D* rt, ID3D12Resource*& native) const;
     void inherit_dedicated_ui_state_from(VRRenderTargetManager_Base& source, const char* reason);
     void request_dedicated_ui_target(uint32_t width, uint32_t height);

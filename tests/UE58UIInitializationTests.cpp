@@ -57,6 +57,57 @@ void test_normal_startup() {
     }
 }
 
+void test_published_ui_recovery() {
+    Coordinator state;
+    auto request = prepare(state, Source::Slate);
+    const auto generation = request->generation;
+    expect(!state.request_recovery(generation, 101), "creation cannot be evicted by Present");
+    expect(state.acquire(Source::Slate, 102) == request &&
+        state.publish(request, 103, [] { return true; }), "initial owner published");
+    std::weak_ptr<Owner> old = request->owner;
+    auto retained = state.try_retain_published(1920, 1080);
+    request.reset();
+
+    std::barrier hold{2};
+    std::thread slate([&] {
+        state.cancel_if([&] {
+            hold.arrive_and_wait();
+            hold.arrive_and_wait();
+            return false;
+        }, "same extent", [] {}, true);
+    });
+    hold.arrive_and_wait();
+    const bool busy = !state.try_retain_published(1920, 1080) && !state.request_recovery(generation, 104);
+    hold.arrive_and_wait();
+    slate.join();
+    expect(busy && retained && state.try_retain_published(1920, 1080) == retained,
+        "contended submission leaves a healthy publication intact");
+    expect(!state.request_recovery(0, 105) && !state.request_recovery(generation + 1, 105),
+        "only the observed generation can be invalidated");
+    expect(state.request_recovery(generation, 106) && !state.request_recovery(generation, 107) &&
+        state.pending() && !state.try_retain_published(1920, 1080), "one recovery queued, rejected owner not reused");
+    int resets{};
+    const auto request_same_extent = [&] {
+        return state.cancel_if([] { return false; }, "unchanged", [&] { ++resets; }, true);
+    };
+    expect(!state.cancel_if([] { return false; }, "unrelated", [&] { ++resets; }) &&
+        request_same_extent() && !request_same_extent() && resets == 1, "only the dedicated callback consumes once");
+    expect(!old.expired(), "in-flight lease keeps the owner alive through cancellation");
+    retained.reset();
+    expect(old.expired(), "last lease retires the cancelled owner");
+
+    auto next = prepare(state, Source::PreRender, 110);
+    expect(state.acquire(Source::PreRender, 111) == next && state.publish(next, 112, [] { return true; }),
+        "dedicated UI can republish at the same size");
+    expect(!state.request_recovery(next->generation, 113), "persistent rejection cannot churn owners every frame");
+    expect(!state.request_recovery(generation, 5000) && !request_same_extent() &&
+        state.try_retain_published(1920, 1080) == next, "late rejection cannot retire the replacement");
+    expect(state.request_recovery(next->generation, 5001), "later failures remain recoverable");
+    state.cancel("window resize", [&] { ++resets; });
+    expect(!request_same_extent() && resets == 2 && state.begin(1600, 900, Source::Slate, 5002),
+        "a real resize supersedes queued recovery without a second reset");
+}
+
 void test_callback_handoff() {
     for (const auto preferred : {Source::Slate, Source::PreRender}) {
         Coordinator state;
@@ -267,6 +318,7 @@ void test_concurrent_callbacks() {
 
 int test_ue58_ui_initialization() {
     test_normal_startup();
+    test_published_ui_recovery();
     test_callback_handoff();
     test_voyage_startup_order_replay();
     test_timeouts_and_failures();
