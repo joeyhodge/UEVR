@@ -124,6 +124,7 @@ struct Scene {
     Observed observed{};
     uint64_t storage{};
     bool rendered{};
+    bool planar_copies{};
 };
 
 struct Ready {
@@ -317,8 +318,9 @@ public:
 
     bool consume(Projection& out, uint64_t epoch, uint32_t frame, XrTime predicted,
                  XrSpace space, XrSwapchain chain, bool should_render, DesktopMirror* mirror = nullptr,
-                 bool* startup_echo = nullptr) {
+        bool* startup_echo = nullptr, bool* planar_echo = nullptr) {
         if (mirror) { *mirror = {}; }
+        if (planar_echo) { *planar_echo = false; }
         std::scoped_lock lock{m_lock};
         // Progress only, not permission to submit: a proven four-view render
         // can miss the pose window while pipelines are being created.
@@ -327,6 +329,7 @@ public:
             *startup_echo = epoch && slot.sample.epoch == epoch && slot.sample.frame == frame &&
                 slot.sample.time == predicted && slot.sample.space == space && slot.storage == m_storage &&
                 slot.rendered && !slot.observed.bad && slot.observed.mask == 15;
+            if (planar_echo) { *planar_echo = *startup_echo && slot.planar_copies; }
         }
         out.layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         const auto ready = m_ready;
@@ -377,18 +380,28 @@ struct Recovery {
     unsigned consecutive{};
     XrTime first_miss{};
     bool startup_complete{};
+    bool cold_planar{};
     // Tick only after retiring a begun frame. Paused/hidden frames don't count.
-    bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false) {
+    bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false) {
         if (submitted || !visible) {
             consecutive = 0;
             first_miss = 0;
+            cold_planar = false;
             startup_complete |= submitted;
             return false;
         }
         if (!first_miss && predicted > 0) { first_miss = predicted; }
         if (consecutive < limit) { ++consecutive; }
-        if (consecutive >= limit ||
-            (first_miss > 0 && predicted >= first_miss && predicted - first_miss >= budget)) { return true; }
+        if (consecutive >= limit) { return true; }
+        // First-use planar PSOs can stall a proved four-view render across
+        // the first deadline. Spend the same two startup budgets measured
+        // from the ORIGINAL miss. Never refresh the clock on this path.
+        if (!startup_complete && startup_echo && planar_echo && first_miss > 0 && predicted >= first_miss) {
+            cold_planar = true;
+            startup_complete = true;
+        }
+        if (first_miss > 0 && predicted >= first_miss &&
+            predicted - first_miss >= (cold_planar ? 2*budget : budget)) { return true; }
         // The replacement viewport first has to prove a Native pair. Only
         // the first matching four-view echo can restart the clock, never
         // after timeout, and never reset the hard visible-frame limit.

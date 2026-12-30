@@ -1,0 +1,222 @@
+#include <Windows.h>
+
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <safetyhook.hpp>
+#include <sdk/DiscoveryMemory.hpp>
+#include <spdlog/spdlog.h>
+#include <utility/Module.hpp>
+
+#include "QuadImage.hpp"
+#include "QuadDraw.hpp"
+#include "QuadPlanar.hpp"
+
+namespace uevr::quadview {
+namespace {
+using namespace planar;
+struct Sites {
+    uintptr_t construct, destroy, visible, uniform, store, check;
+};
+constexpr Sites dev58{0x7962f80,0x7968470,0x7538b30,0x7995ba0,0x7998c73,0x7540a6a};
+constexpr Sites dev59{0x77f6740,0x77fbd60,0x73bad40,0x7829bc0,0x782cd12,0x73c2c9a};
+constexpr Sites ship59{0x3bf6340,0x3bf97a0,0x39e4b90,0x3c0e160,0x3c10c3e,0x366da8d};
+
+// Private ABI: use only with the matching CodeView + Draw/Ctor witnesses.
+// Reject alternate dispatchers and previously patched entries.
+bool matches(uintptr_t base, const Sites& s, Image image) {
+    using image_contract::witness;
+    const auto mem = sdk::discovery::process_memory();
+    const auto read = [&](uintptr_t p, auto& v) {
+        return sdk::discovery::executable_image(nullptr,p,sizeof(v)) && mem.load(p,v);
+    };
+    int32_t delta{};
+    const auto calls_visibility = [&](uintptr_t site) {
+        return witness(read,base+site,{0xe8}) && read(base+site+1,delta) &&
+            int64_t(site)+5+delta == int64_t(s.visible);
+    };
+    // In Shipping the extra assertion inside RenderDeferredPlanarReflections
+    // is compiled out. Verify both real compose call sites instead.
+    if (image == Image::shipping59) {
+        return witness(read,base+s.construct,{
+            0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+            0x48,0x8d,0xac,0x24,0xd0,0xde,0xff,0xff}) &&
+            witness(read,base+s.construct+0xd6,{0x48,0x8d,0x8f,0xc0,0,0,0}) &&
+            witness(read,base+s.destroy,{
+                0x48,0x89,0x5c,0x24,8,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x20}) &&
+            witness(read,base+s.visible,{
+                0x48,0x89,0x5c,0x24,0x20,0x55,0x48,0x81,0xec,0x80,0,0,0,0x80,0xba,0xad,0x12,0,0,0}) &&
+            witness(read,base+s.visible+0x2d,{0x48,0x8b,0x91,0xc8,0,0,0,0x48,0x63,0x81,0xd0,0,0,0}) &&
+            witness(read,base+s.visible+0x5e,{0x41,0x83,0xf8,2}) &&
+            calls_visibility(s.check) && calls_visibility(0x36837ea) &&
+            witness(read,base+s.uniform,{
+                0x4c,0x8b,0xdc,0x55,0x41,0x55,0x41,0x56,0x49,0x8d,0xab,0x48,0xfd,0xff,0xff,
+                0x48,0x81,0xec,0xa0,3,0,0}) &&
+            witness(read,base+s.store,{
+                0x41,0x8b,0x85,0x84,0x0e,0,0,0x83,0xf8,0xff,0x4c,0x8b,0xa4,0x24,0x80,3,0,0,
+                0x41,0x0f,0x44,0xc7,0x41,0x89,0x86,0x1c,0x0e,0,0});
+    }
+    const bool newer = image == Image::development59;
+    const auto eye = uint8_t(newer ? 0x84 : 0x74);
+    const auto capture = uint8_t(newer ? 0xad : 0x9d);
+    const auto stack = uint8_t(newer ? 0x80 : 0xa0);
+    const auto frame = uint8_t(newer ? 0x80 : 0x60);
+    return witness(read,base+s.construct,{
+        0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+        0x48,0x8d,0xac,0x24,stack,0xd1,0xff,0xff,0xb8,frame,0x2f,0,0}) &&
+        witness(read,base+s.construct+0x156,{0x48,0x8d,0x8f,0xc0,0,0,0}) &&
+        witness(read,base+s.destroy,{
+            0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x56,0x57,0x41,0x56,0x48,0x83,0xec,0x20}) &&
+        witness(read,base+s.visible,{
+            0x40,0x55,0x56,0x48,0x81,0xec,0x98,0,0,0,0x80,0xba,capture,0x12,0,0,0,0x48,0x8b,0xf2,0x48,0x8b,0xe9}) &&
+        witness(read,base+s.visible+0x2a,{0x48,0x8b,0x89,0xc8,0,0,0,0x48,0x63,0x85,0xd0,0,0,0}) &&
+        witness(read,base+s.visible+0x5b,{0x41,0x83,0xf8,2}) &&
+        calls_visibility(s.check) &&
+        witness(read,base+s.uniform,{
+            0x4c,0x8b,0xdc,0x55,0x41,0x55,0x41,0x56,0x49,0x8d,0xab,0x58,0xf9,0xff,0xff,
+            0x48,0x81,0xec,0x90,7,0,0}) &&
+        witness(read,base+s.store,{
+            0x41,0x8b,0x85,eye,0x0e,0,0,0x83,0xf8,0xff,0x4c,0x8b,0xa4,0x24,0x70,7,0,0,
+            0x41,0x0f,0x44,0xc7,0x41,0x89,0x86,0x1c,0x0e,0,0});
+}
+
+std::atomic_bool installed{}, observed_pair{}, conflict{};
+std::atomic_uint registered{};
+std::mutex table_mutex;
+Owners owners;
+safetyhook::InlineHook construct_hook, destroy_hook, visible_hook, uniform_hook;
+
+template<class T> T field(uintptr_t p) {
+    T value;
+    std::memcpy(&value,reinterpret_cast<const void*>(p),sizeof(value));
+    return value;
+}
+
+// Only called synchronously on the object just returned from its real
+// constructor. Never follow a game-thread pointer saved by an earlier frame.
+bool identify(const Draw& d, Family& f) {
+    const auto family = f.renderer + 0xc0;
+    const auto& a = *d.adapter;
+    const int count = f.pair ? 2 : 4;
+    __try {
+        // Views, AllViews, ViewMode, RenderTarget, RenderTargetDepth, Scene.
+        // Both families must still describe the verified main viewport.
+        const auto source = field<uintptr_t>(d.planar_family+8);
+        const auto data = field<uintptr_t>(family+8);
+        if (!source || !data || source == data || !d.viewport || !d.scene.render_scene ||
+            field<int>(d.planar_family+16) != count || field<int>(d.planar_family+20) < count ||
+            field<int>(family+16) != count || field<int>(family+20) < count ||
+            field<uintptr_t>(d.planar_family+0x30) != d.viewport || field<uintptr_t>(family+0x30) != d.viewport ||
+            field<uintptr_t>(d.planar_family+0x40) != d.scene.render_scene ||
+            field<uintptr_t>(family+0x40) != d.scene.render_scene) { return false; }
+        for (int i=0; i<count; ++i) {
+            const auto view = field<uintptr_t>(data+i*sizeof(uintptr_t));
+            if (!view || field<uintptr_t>(source+i*sizeof(uintptr_t)) != d.source_views[i] ||
+                field<uintptr_t>(view+a.family_offset) != family ||
+                field<uintptr_t>(view+a.state_offset) != d.histories[i] ||
+                field<int>(view+a.eye_offset) != i ||
+                field<int>(view+a.pass_offset) != (f.pair && i ? a.secondary_pass : a.primary_pass)) {
+                return false;
+            }
+            for (auto original : d.source_views) { if (view == original) { return false; } }
+            f.views[i] = view;
+        }
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void* construct(void* self, const void* family, void* hit_proxy) {
+    auto* result = construct_hook.unsafe_call<void*>(self, family, hit_proxy);
+    auto* d = draw;
+    if (!d || !d->verified || d->failed || d->renderer_verified || !d->planar_family ||
+        d->planar_family != reinterpret_cast<uintptr_t>(family) || !self || result != self || hit_proxy) {
+        return result;
+    }
+    Family f{.renderer=reinterpret_cast<uintptr_t>(self), .pair=!d->building()};
+    if (!identify(*d, f)) { return result; }
+    if (!f.pair || !observed_pair.load()) {
+        std::lock_guard guard(table_mutex);
+        if (!owners.add(f)) { return result; }
+        registered.fetch_add(1, std::memory_order_release);
+    }
+    d->scene.planar_copies = !f.pair;
+    d->renderer_verified = f.pair || d->session->journal.publish(d->scene);
+    return result;
+}
+
+void destroy(void* self) {
+    if (registered.load(std::memory_order_acquire)) {
+        Family f;
+        {
+            std::lock_guard guard(table_mutex);
+            f = owners.retire(reinterpret_cast<uintptr_t>(self));
+            if (f.renderer) { registered.fetch_sub(1, std::memory_order_release); }
+        }
+        // Require both original eye slots and the real visibility query on
+        // the same completed Native renderer before offering a live switch.
+        if (f.pair && f.uniform_mask == 3 && f.visibility_mask == 3 && !observed_pair.exchange(true)) {
+            SPDLOG_INFO("[QuadViews] Verified Native renderer copies, planar visibility and both uniform slots");
+        }
+        if (f.renderer && !f.pair) {
+            static std::atomic_flag once{};
+            if (!once.test_and_set()) {
+                SPDLOG_INFO("[QuadViews] Retired Quad renderer: planar visibility mask={}, uniform mask={}",
+                    unsigned(f.visibility_mask), unsigned(f.uniform_mask));
+            }
+        }
+    }
+    destroy_hook.unsafe_call<void>(self);
+}
+
+bool visible(const void* self, const void* view) {
+    const void* representative = view;
+    if (registered.load(std::memory_order_acquire)) {
+        std::lock_guard guard(table_mutex);
+        representative = reinterpret_cast<const void*>(owners.visibility_view(
+            reinterpret_cast<uintptr_t>(self), reinterpret_cast<uintptr_t>(view)));
+    }
+    // UE still tests the real capture, scene and wide frustum. Focus is
+    // contained in its same-eye wide view. Never force visibility true.
+    return visible_hook.unsafe_call<bool>(self, representative);
+}
+
+void uniform(const void* view, const void* matrices, const void* previous, void* bounds, int num, void* output) {
+    uniform_hook.unsafe_call<void>(view, matrices, previous, bounds, num, output);
+    if (!output || !registered.load(std::memory_order_acquire)) { return; }
+    // FViewInfo wrote this word in this invocation. Never touch a history,
+    // the FSceneView eye index, the projection, or an uploaded GPU buffer.
+    const auto slot = reinterpret_cast<uintptr_t>(output) + 0xe1c;
+    std::lock_guard guard(table_mutex);
+    if (auto eye = owners.physical_slot(reinterpret_cast<uintptr_t>(view), [slot] { return field<uint32_t>(slot); })) {
+        std::memcpy(reinterpret_cast<void*>(slot), &*eye, sizeof(*eye));
+    }
+    // A different writer/slot on a proved owner invalidates this adapter.
+    // Withhold submission and return to Native; let live renderers retire.
+    if (owners.conflict) { conflict.store(true, std::memory_order_release); }
+}
+
+bool install(Image image) {
+    const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+    const auto& s = image == Image::shipping59 ? ship59 : image == Image::development59 ? dev59 : dev58;
+    if (!matches(base,s,image)) { return false; }
+    const auto prepare = [&](auto& hook, uintptr_t rva, auto callback) {
+        hook = safetyhook::create_inline(reinterpret_cast<void*>(base+rva), callback, safetyhook::InlineHook::StartDisabled);
+        return bool(hook);
+    };
+    // Publish the producer last. A partial installation cannot authorize
+    // anything; enabled consumers remain transparent without a producer.
+    return prepare(destroy_hook,s.destroy,&destroy) && prepare(uniform_hook,s.uniform,&uniform) &&
+        prepare(visible_hook,s.visible,&visible) && prepare(construct_hook,s.construct,&construct) &&
+        destroy_hook.enable() && uniform_hook.enable() && visible_hook.enable() && construct_hook.enable();
+}
+} // namespace
+
+bool install_planar_adapter(Image image) {
+    static const bool ok = install(image);
+    installed.store(ok);
+    return ok;
+}
+bool planar_enabled() noexcept { return installed.load(); }
+bool planar_ready() noexcept { return observed_pair.load(); }
+bool planar_conflict() noexcept { return conflict.load(std::memory_order_acquire); }
+} // namespace uevr::quadview

@@ -3056,6 +3056,7 @@ std::optional<std::string> VR::initialize_openvr_input() {
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 const char* VR::quad_blocker() const {
     if (!quad_observing() || !m_quad_views->value()) { return "Not requested at startup"; }
+    if (uevr::quadview::planar_conflict()) { return "Native: renderer wrote a conflicting planar eye slot"; }
     if (!g_framework->is_dx12()) { return "Requires D3D12"; }
     if (!is_using_native_stereo() || m_native_stereo_fix->value()) { return "Requires Native with Native Fix off"; }
     if (is_using_2d_screen() || is_stereo_emulation_enabled() || is_splitscreen_compatibility_enabled() ||
@@ -3135,14 +3136,13 @@ std::optional<std::string> VR::initialize_openxr() {
         } else if (const auto* blocker = uevr::quadview::settings_blocker()) {
             quad_status(blocker);
         } else {
-            if (const auto* reason = uevr::quadview::project_blocker()) {
+            const auto module = utility::get_module_pathw(g_framework->get_framework_module());
+            if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
+                layer.reset();
+                quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
+            } else if (const auto* reason = uevr::quadview::project_blocker()) {
+                layer.reset();
                 quad_status(reason);
-            } else {
-                const auto module = utility::get_module_pathw(g_framework->get_framework_module());
-                if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
-                    layer.reset();
-                    quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
-                }
             }
         }
     }

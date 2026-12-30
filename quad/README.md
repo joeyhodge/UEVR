@@ -22,19 +22,18 @@ actor filters or LOD edits.
   Keep the packaged `quad-views-layer` directory including the notices next to UEVRBackend.dll.
   Only the pilot CI job downloads this pinned archive. CMake checks it before extraction.
   Nothing registers a layer system-wide. A missing layer cannot enable Quad.
-- Use the **reviewed Win64 UE5.8.4 Development build** only. The image identity and allocation
-  proof are in QuadEngine.cpp. Neither the game name nor the engine version alone is sufficient.
-  A different executable needs its own review. The first adapter is D3D12, non-instanced, one
+- Use a **reviewed Win64 image**: UE5.8.4 Development (CL 58902052) or UE5.9.0 Development
+  or Shipping (CL 61469031). See QuadEngine.cpp and QuadImage.hpp for the exact identities
+  and allocation proofs. Neither the game name nor the version or changelist alone is sufficient.
+  A different executable needs its own review. The pilot requires D3D12, non-instanced, one
   local player, OpenXR, Native stereo, Game aim, no Native Fix, no roomscale,
   raw projections, zero prediction adjustment, no incompatible plugins or extra rendering experiments.
 - The test process used FXAA, fixed exposure and fixed resolution:
   `-ExecCmds="r.AntiAliasingMethod 1,r.EyeAdaptationQuality 0,r.DynamicRes.OperationMode 0,r.ScreenPercentage 100"`.
   The pilot checks these inputs; it does not set them, unload plugins, or edit game settings.
   No temporal upscalers, dynamic gaze, shared eye adaptation or independent depth submission yet.
-- Projects built with global clip planes stay in Native. The reviewed deferred renderer limits
-  planar reflections to family indices 0 and 1; the focus pair could render different lighting.
-  This is a conservative project capability check, not detection of a visible reflection plane.
-  Do not disable project features or force the read-only shader flag to bypass it.
+- Projects with global clip planes need additional proof of the deferred planar path. Wait
+  for the Native renderer check below. Do not change the read-only shader setting to bypass it.
 - In VR > Unreal, check **Prepare OpenXR Quad Views at startup (pilot)**, save the Native
   profile and restart once so the layer can be loaded when the instance is created.
   This writes a separate `VR_OpenXRQuadViewsV1` preference. **Do not change**
@@ -83,7 +82,9 @@ The first verified Draw is specific to one session. A late result from the previ
 cannot qualify the new one. After 16 consecutive missed visible projections or 350 ms without
 progress on the runtime's predicted display clock, request a return to Native. At startup only,
 the first matching four-view render echo before the deadline restarts the 350 ms clock once,
-not the frame count. Thus even startup stays below two budgets before the next deadline.
+not the frame count. With verified planar renderer copies the first matching echo can arrive
+after 350 ms during pipeline creation, but the deadline is 700 ms from the **original** miss.
+Neither case extends the 16-frame cap or authorizes a late image.
 After the first accepted projection there is no extension. This is a trigger,
 not a guarantee that the runtime will finish switching in that time. A valid projection or a
 non-rendering frame resets the deadline. Never retry Quad automatically or relabel old poses.
@@ -126,11 +127,34 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | --- | --- |
 | 4.8-4.19 | No proven four-state allocator. Earlier sampled releases have named stereo states. |
 | 4.20-4.25, 4.26.0-1 | Verify preallocation and pass-to-index rules before any additional view. |
-| 4.26.2, 4.27 | Ordered insertion and inverse pass mapping need an independent adapter. |
-| 5.0-5.5 | Verify indexed growth, call sites, exposure and render layout per binary. |
-| 5.6-5.7 | Also verify explicit exposure ownership and producer. |
-| 5.8-5.9 | External history ownership. Only the reviewed 5.8.4 Development image is admitted. |
-| 6.x, unknown or modified layouts | No adapter. Do not reuse UE5 renderer assumptions. |
+| 4.26.2, 4.27 | Ordered insertion and inverse pass mapping need an independent adapter. In both sampled 4.27 PDBs the pass is not a separate stereo view index. |
+| 5.0-5.5 | Indexed views; verify growth, call sites and layout per binary. The Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
+| 5.6-5.7 | Also verify the explicit exposure state and its producer. The 5.7 Editor layout is not proof for a packaged title. |
+| 5.8 | External state ownership. Only the reviewed 5.8.4 Development image. |
+| 5.9 | Reviewed 5.9.0 Development and Shipping images only. Distinct Draw, allocation, constructor and renderer evidence; screen-percentage interface at +0x178 vs +0x168. |
+| 6.x | The sampled renderer constructs from render inputs on the render thread. Do not reuse the synchronous UE5 family witness. |
+| Unknown or modified layouts | No adapter. |
+
+### Planar reflections
+
+The verified engines capture two planar eyes, even for a family of four. In projects with
+global clip planes the pilot requires exact constructor, destructor, visibility, uniform
+writer and call-site checks. It must then see a completed Native renderer with both eye
+slots and both visibility queries. An absent check leaves the game in Native.
+
+Only the main renderer's private copies qualify. The source and copied families must
+agree on viewport, scene, count, order, pass and histories. The fixed-size table never
+evicts live renderers; the destructor retires the entry even across a session change.
+Focus uses the wide frustum of the same eye for the original visibility query. The pilot
+maps only the checked shader output index (2 to 0, 3 to 1), never the view's logical index,
+pose, history or projection. A contradictory uniform disables Quad for the process. No extra
+reflection captures are requested. Projects without clip planes do not install these hooks.
+
+The D3D12 simulator checks included a reflective floor, switching back to Native and
+desktop/overlay verification. These are not physical-headset tests. Screen-space effects
+can still outline the focus region. For comparison only, disabling bloom, lens flare and
+tonemapper vignette together reduced the border in the gym test. The pilot does not apply
+these overrides or guarantee a seamless composite.
 
 ## Submission contract
 

@@ -8,7 +8,7 @@ target_compile_definitions(uevr PRIVATE UEVR_ENABLE_QUAD_VIEWS=1)
 # Pilot builds only. Ordinary UEVR still builds the unmodified hook paths.
 target_compile_definitions(safetyhook PRIVATE UEVR_SERIALIZE_PAGE_WRITERS=1)
 target_link_libraries(uevr PRIVATE quad-protocol)
-target_sources(uevr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/QuadEngine.cpp")
+target_sources(uevr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/QuadEngine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/QuadPlanar.cpp")
 
 # Never download or install a layer, write registry keys or modify a user's settings.
 if(UEVR_QV_EMBED_ZIP)

@@ -206,6 +206,7 @@ bool quad_views_proven(sdk::FSceneViewFamily& family, quad::Draw& draw) {
     for (int i = 0; i < count; ++i) {
         const auto view = reinterpret_cast<uintptr_t>(views->data[i]);
         uintptr_t owner{}, state_vtable{};
+        draw.source_views[i] = view;
         int32_t pass{}, index{};
         if (!view || !memory.load(view + fields.family_offset, owner) || owner != reinterpret_cast<uintptr_t>(&family) ||
             !memory.load(view + fields.state_offset, histories[i]) || !histories[i] ||
@@ -23057,7 +23058,11 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             quad::draw = &draw;
             utility::ScopeGuard restore{[] { quad::draw = nullptr; }};
             call_orig();
-            if (!draw.family_seen) { vr->quad_status("Waiting for the primary render family"); }
+            if (draw.planar_family && (!draw.renderer_verified || !quad::planar_ready())) {
+                draw.failed = true;
+                vr->quad_status("Waiting for verified renderer-owned views for planar reflections");
+                if (draw.trial) { draw.session->journal.reset(); }
+            } else if (!draw.family_seen) { vr->quad_status("Waiting for the primary render family"); }
             else if (!draw.counted) { vr->quad_status("Native: unverified view-count call site"); }
             else if (draw.verified && !draw.failed) {
                 if (draw.trial) { vr->quad_status("Trial: four distinct render views verified"); }
@@ -29535,6 +29540,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                         desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.Width != vr->get_hmd_width()*2 ||
                         desc.Height != vr->get_hmd_height()) { return "Unverified or resized scene target"; }
                 } catch (...) { return "Scene target unavailable"; }
+                draw->scene.render_scene = reinterpret_cast<uintptr_t>(si);
+                if (quad::planar_enabled()) { draw->planar_family = reinterpret_cast<uintptr_t>(&view_family); }
                 if (!draw->building()) { return nullptr; }
                 if (!draw->complete()) { return "Incomplete or duplicate view callbacks"; }
                 auto& scene = draw->scene;
@@ -29545,7 +29552,6 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     return "Frame, options or target generation changed";
                 }
                 scene.target = draw->target;
-                scene.render_scene = reinterpret_cast<uintptr_t>(si);
                 scene.target.resource = reinterpret_cast<uintptr_t>(resource);
                 auto& p = scene.packet;
                 p.key = {sample.epoch, quad::virtual_id, draw->player, reinterpret_cast<uintptr_t>(&view_family),
@@ -29557,7 +29563,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     scene.observed.observe(p, p.key, i, draw->readback[i]);
                 }
                 if (scene.observed.bad) { return "Final UE view origin does not match the intended physical eye"; }
-                if (!draw->session->journal.publish(scene)) { return "Frame changed before publication"; }
+                // Clip-plane projects also require the renderer's private view copies.
+                if (!draw->planar_family && !draw->session->journal.publish(scene)) { return "Frame changed before publication"; }
                 return nullptr;
             };
             if (auto reason = prove()) {

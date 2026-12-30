@@ -2,6 +2,8 @@
 #include <Windows.h>
 #include "QuadLayer.hpp"
 #include "QuadDraw.hpp"
+#include "QuadImage.hpp"
+#include "QuadPlanar.hpp"
 #include "../src/mods/vr/DesktopSpectator.hpp"
 #include <cmath>
 #include <cstring>
@@ -23,12 +25,98 @@ constexpr auto good_start = Start{
     .verified_count_pass_history_path=true
 };
 
+void renderer_contracts() {
+    constexpr uintptr_t base = 0x140000000;
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x200;
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.SizeOfImage = 373522432;
+    nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {0x1200, sizeof(IMAGE_DEBUG_DIRECTORY)};
+    IMAGE_DEBUG_DIRECTORY record{};
+    record.Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    record.AddressOfRawData = 0x1372a3b8;
+    record.SizeOfData = 64;
+    auto cv = image_contract::codeview59;
+    const auto read = [&](uintptr_t address, auto& out) {
+        const auto copy = [&](uintptr_t rva, const auto& data) {
+            if (address != base+rva || sizeof(out) != sizeof(data)) { return false; }
+            std::memcpy(&out,&data,sizeof(data));
+            return true;
+        };
+        return copy(0,dos) || copy(0x200,nt) || copy(0x1200,record) ||
+            copy(0x1372a3b8,cv) || copy(0xa051038,cv);
+    };
+    REQUIRE(image_contract::matches59(base,read));
+    REQUIRE(!uevr::ue584_development::matches_development_image(base,read));
+    for (auto& b : cv) {
+        b ^= 1;
+        REQUIRE(!image_contract::matches59(base,read));
+        b ^= 1;
+    }
+    record.SizeOfData = 23;
+    REQUIRE(!image_contract::matches59(base,read));
+    record.SizeOfData = 64;
+    record.AddressOfRawData += 8;
+    REQUIRE(!image_contract::matches59(base,read));
+    REQUIRE(!image_contract::constructor59(base,read));
+    nt.OptionalHeader.SizeOfImage = 191098880;
+    record.AddressOfRawData = 0xa051038;
+    REQUIRE(!image_contract::matches_shipping59(base,read));
+    cv = image_contract::shipping_codeview59;
+    REQUIRE(image_contract::matches_shipping59(base,read));
+    REQUIRE(!image_contract::matches59(base,read));
+    REQUIRE(!image_contract::shipping_draw59(base,read));
+
+    REQUIRE(!planar_blocker(1,true) && planar_blocker(1,false));
+    REQUIRE(planar_blocker(-1,true) && planar_blocker(2,true) && planar_blocker({},true));
+    planar::Owners pending;
+    unsigned reads{};
+    const auto slot = [&](uintptr_t view, uint32_t logical) {
+        return pending.physical_slot(view,[&]{ ++reads; return logical; });
+    };
+    REQUIRE(!pending.add({0,{1,2,3,4}}));
+    REQUIRE(!pending.add({10,{1,2,3,3}}));
+    REQUIRE(!pending.add({10,{1,2,3,4},true}));
+    REQUIRE(!pending.add({10,{1,2},true,3,3}));
+    REQUIRE(pending.add({10,{1,2},true}));
+    REQUIRE(!slot(0,2) && !slot(3,2) && !reads);
+    REQUIRE(!slot(1,0) && !slot(2,1) && reads==2 && !pending.conflict);
+    REQUIRE(pending.visibility_view(10,1)==1 && pending.visibility_view(10,2)==2);
+    const auto pair = pending.retire(10);
+    REQUIRE(pair.pair && pair.visibility_mask==3 && pair.uniform_mask==3);
+    REQUIRE(pending.add({10,{1,2,3,4}}));
+    REQUIRE(!pending.add({10,{5,6,7,8}}));
+    REQUIRE(!pending.add({20,{5,6,4,8}}));
+    REQUIRE(pending.add({20,{5,6,7,8}}));
+    REQUIRE(pending.visibility_view(20,3)==3 && pending.visibility_view(10,7)==7);
+    REQUIRE(pending.visibility_view(10,3)==1 && pending.visibility_view(10,4)==2);
+    REQUIRE(slot(3,2)==0 && slot(4,3)==1 && !pending.conflict);
+    REQUIRE(pending.retire(20).uniform_mask==0 && !pending.retire(20).renderer);
+    REQUIRE(!slot(7,2) && pending.visibility_view(20,7)==7 && reads==4);
+    REQUIRE(slot(3,2)==0 && pending.retire(10).uniform_mask==12 && !pending.conflict);
+    for (uintptr_t i=1; i<=pending.live.size(); ++i) {
+        REQUIRE(pending.add({i,{8*i,8*i+1,8*i+2,8*i+3}}));
+    }
+    REQUIRE(!pending.add({99,{1,2,3,4}}));
+    REQUIRE(pending.visibility_view(1,10)==8 && slot(11,3)==1);
+    REQUIRE(!slot(10,3) && pending.conflict);
+    REQUIRE(!slot(8,2) && !slot(11,UINT32_MAX));
+    REQUIRE(pending.retire(1).uniform_mask==8 && pending.conflict);
+    REQUIRE(slot(18,2)==0); // existing renderer still completes safely
+}
+
 void startup() {
+    renderer_contracts();
     for (unsigned major = 4; major <= 6; ++major) {
         for (unsigned minor = major == 4 ? 8 : 0; minor <= (major == 4 ? 27 : major == 5 ? 9 : 0); ++minor) {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
-                REQUIRE((!blocked) == (major == 5 && minor == 8 && patch == 4));
+                REQUIRE((!blocked) == (major == 5 && ((minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
                 REQUIRE(preflight(request) == Route::existing_renderer);
@@ -632,6 +720,26 @@ void frame_journal() {
     startup = {};
     for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!startup.failed(true,false,1+i,i==8)); }
     REQUIRE(startup.failed(true,false,Recovery::limit,true));
+    startup = {};
+    REQUIRE(!startup.failed(true,false,1));
+    REQUIRE(startup.failed(true,false,budget+1,false,true)); // no matching render
+    startup = {};
+    REQUIRE(!startup.failed(true,false,1));
+    REQUIRE(startup.failed(true,false,2*budget+1,true,true)); // first echo too late
+    startup = {};
+    REQUIRE(!startup.failed(true,false,1));
+    REQUIRE(!startup.failed(true,false,490000001,true,true));
+    REQUIRE(startup.first_miss==1 && startup.consecutive==2);
+    REQUIRE(!startup.failed(true,false,2*budget,true,true));
+    REQUIRE(startup.failed(true,false,2*budget+1,true,true));
+    startup = {};
+    REQUIRE(!startup.failed(true,false,1,true,true));
+    REQUIRE(!startup.failed(true,true,2));
+    REQUIRE(!startup.failed(true,false,3,true,true));
+    REQUIRE(startup.failed(true,false,budget+3,true,true));
+    startup = {};
+    for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!startup.failed(true,false,1+i,true,true)); }
+    REQUIRE(startup.failed(true,false,Recovery::limit,true,true));
     Journal journal;
     Scene source{};
     auto& s = source.sample;
@@ -697,8 +805,9 @@ void frame_journal() {
     }
     REQUIRE(publish() && !claim());
     bool progress = true;
+    bool planar_progress = true;
     const auto progress_only = [&](uint64_t session) {
-        REQUIRE(!journal.consume(out,session,s.frame,s.time,s.space,chain,false,&mirror,&progress));
+        REQUIRE(!journal.consume(out,session,s.frame,s.time,s.space,chain,false,&mirror,&progress,&planar_progress));
         REQUIRE(!mirror.epoch);
         return progress;
     };
@@ -711,7 +820,8 @@ void frame_journal() {
     REQUIRE(!journal.render(0,s.frame,target.viewport,0,source.render_scene));
     REQUIRE(!journal.render(s.epoch+1,s.frame,target.viewport,0,source.render_scene));
     REQUIRE(!progress_only(s.epoch) && echo());
-    REQUIRE(!progress_only(s.epoch+1) && progress_only(s.epoch));
+    REQUIRE(!progress_only(s.epoch+1) && !planar_progress);
+    REQUIRE(progress_only(s.epoch) && !planar_progress);
     release(true);
     REQUIRE(consume() && mirror.frame == s.frame && mirror.epoch == s.epoch);
     REQUIRE((mirror.eye(s.epoch,target,0) == Rect{1,1,766,708}));
@@ -787,7 +897,11 @@ void frame_journal() {
     ++s.frame; ++s.time;
     REQUIRE(publish() && !journal.render(s.epoch,s.frame,target.viewport,0,0x456) && !echo() && !claim());
     ++s.frame; ++s.time;
+    source.planar_copies = true;
     REQUIRE(publish() && echo());
+    source.planar_copies = false;
+    REQUIRE(progress_only(s.epoch) && planar_progress);
+    REQUIRE(!progress_only(s.epoch+1) && !planar_progress);
     release(true);
     REQUIRE(!echo() && !consume());
     ++s.frame; ++s.time;

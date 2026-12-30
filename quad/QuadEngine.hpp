@@ -16,7 +16,7 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     if (major == 5) {
         if (minor <= 5) { return "Native: index, view-state and exposure contract not verified"; }
         if (minor <= 7) { return "Native: explicit exposure ownership not verified"; }
-        if (minor == 8 && patch == 4) { return nullptr; }
+        if ((minor == 8 && patch == 4) || (minor == 9 && patch == 0)) { return nullptr; }
         if (minor <= 9) { return "Native: external view-state and render layout not verified"; }
     }
     if (major == 6) { return "Native: UE6 renderer construction and history ownership not verified"; }
@@ -30,18 +30,22 @@ struct EngineAdapter {
     uintptr_t unconstrained_offset{}, constrained_offset{}, projection_offset{}, origin_offset{};
     int32_t primary_pass{}, secondary_pass{};
 };
+enum class Image { development58, development59, shipping59 };
 
 // The returned adapter has both compiled allocation/call-site evidence and
 // live constructor layout proof. Unknown images must keep the native pair.
 const EngineAdapter* verified_engine_adapter();
 const char* settings_blocker();
 const char* project_blocker();
+bool planar_enabled() noexcept;
+bool planar_ready() noexcept;
+bool planar_conflict() noexcept;
 
-// In the reviewed 5.8.4 renderer HasDeferredPlanarReflections excludes
+// In the reviewed renderers HasDeferredPlanarReflections excludes
 // family indices >= 2. The two focus views would sample a different path.
-constexpr const char* planar_blocker(std::optional<int> clip_plane) {
+constexpr const char* planar_blocker(std::optional<int> clip_plane, bool verified_adapter = false) {
     if (!clip_plane) { return "Native: project clip-plane support could not be verified"; }
-    return *clip_plane == 0 ? nullptr :
+    return (*clip_plane == 0 || (*clip_plane == 1 && verified_adapter)) ? nullptr :
         "Native: projects with global clip planes need a four-view planar reflection path";
 }
 

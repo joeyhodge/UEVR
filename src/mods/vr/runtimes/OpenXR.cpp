@@ -4415,7 +4415,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     frame_end_info.environmentBlendMode = this->blend_mode;
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::optional<uevr::quadview::Projection> quad_projection;
-    bool startup_echo{};
+    bool startup_echo{}, planar_echo{};
     if (use_quad) {
         layers.clear();
         const auto it = swapchains.find(uint32_t(SwapchainIndex::DOUBLE_WIDE));
@@ -4429,7 +4429,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             *quad_frame == submit_state.frame_count;
         if (quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
                 submit_state.frame_count, stamp.time, stage_space, handle, drawable, mirror,
-                check_startup ? &startup_echo : nullptr)) {
+                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr)) {
             frame_end_info.displayTime = stamp.time;
             layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad_projection->layer));
             for (auto* layer : quad_layers) {
@@ -4476,7 +4476,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
         }
         const bool timed_out = quad->recovery.failed(frame_state.shouldRender == XR_TRUE, submitted,
-            frame_state.predictedDisplayTime, startup_echo);
+            frame_state.predictedDisplayTime, startup_echo, planar_echo);
         if (timed_out || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
             if (quad->change.request(false)) {
                 quad->missed_deadline.store(timed_out);

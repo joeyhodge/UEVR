@@ -6,13 +6,15 @@
 
 #include <sdk/DiscoveryMemory.hpp>
 #include <sdk/CVar.hpp>
+#include <sdk/UE59ViewLayout.hpp>
 #include <utility/Module.hpp>
 
 #include "QuadEngine.hpp"
 #include "mods/vr/UE584Development.hpp"
-#include "mods/vr/UE584DevelopmentImage.hpp"
+#include "QuadImage.hpp"
 
 namespace uevr::quadview {
+bool install_planar_adapter(Image image);
 namespace {
 constexpr EngineAdapter stock_development{
     .count_return_rva = 0x54d19d4,
@@ -32,13 +34,42 @@ constexpr EngineAdapter stock_development{
     .secondary_pass = 2,
 };
 
-bool reviewed_development_image() {
-    static const bool reviewed = [] {
+constexpr EngineAdapter development59{
+    .count_return_rva = 0x5341454,
+    .view_constructor_rva = 0x5bed470,
+    .viewport_subobject = 0x28,
+    .screen_percentage = 0x178,
+    .family_offset = 0x8,
+    .state_offset = 0x10,
+    .eye_offset = sdk::ue59::view_layout.eye,
+    .pass_offset = sdk::ue59::view_layout.pass,
+    .unconstrained_offset = sdk::ue59::view_layout.unconstrained,
+    .constrained_offset = sdk::ue59::view_layout.constrained,
+    .projection_offset = 0xdc0,
+    .origin_offset = 0x3d0 + 0x898,
+    .primary_pass = 1,
+    .secondary_pass = 2,
+};
+
+constexpr auto shipping59 = [] {
+    auto adapter = development59;
+    adapter.count_return_rva = 0x2af6d3e;
+    adapter.view_constructor_rva = 0x2f6b5b0;
+    adapter.screen_percentage = 0x168;
+    return adapter;
+}();
+
+const EngineAdapter* reviewed_image() {
+    static const auto* const reviewed = []() -> const EngineAdapter* {
         const auto image = reinterpret_cast<uintptr_t>(utility::get_executable());
         const auto memory = sdk::discovery::process_memory();
-        if (!ue584_development::matches_development_image(image, [&](uintptr_t address, auto& value) {
-            return memory.load(address, value);
-        })) { return false; }
+        const auto read = [&](uintptr_t address, auto& value) { return memory.load(address, value); };
+        if (image_contract::matches_shipping59(image,read)) {
+            return image_contract::shipping_draw59(image,read) ? &shipping59 : nullptr;
+        }
+        const bool newer = image_contract::matches59(image, read);
+        if (!newer && !ue584_development::matches_development_image(image, read)) { return nullptr; }
+        const auto* adapter = newer ? &development59 : &stock_development;
         // CalcSceneViewInitOptions grows (index + 1 - Num) before indexing
         // the LocalPlayer view states. Do not borrow a legacy PostInit ABI.
         constexpr std::array<uint8_t, 32> lazy_growth{
@@ -53,16 +84,15 @@ bool reviewed_development_image() {
         constexpr std::array<uint8_t,14> dispatch_owner{
             0x48,0x8b,0x46,0xd8,0x48,0x8d,0x4e,0xd8,0xff,0x90,0x70,0x01,0x00,0x00};
         std::array<uint8_t,dispatch_owner.size()> owner{};
-        // Development has the wide family. Draw constructs it at rbp+540h,
-        // then stores its screen-percentage driver at rbp+6b8h.
-        constexpr std::array<uint8_t,7> family_base{0x48,0x8d,0x8d,0x40,0x05,0,0};
-        constexpr std::array<uint8_t,7> driver{0x48,0x89,0x9d,0xb8,0x06,0,0};
-        std::array<uint8_t,7> probe{};
-        return memory.load(image + 0x54d0e04, probe) && probe == family_base &&
-            memory.load(image + 0x54d290f, probe) && probe == driver &&
-            memory.load(image + 0x54d0d35, owner) && owner == dispatch_owner &&
-            memory.load(image + 0x57879ee, growth) && growth == lazy_growth &&
-            memory.load(image + stock_development.count_return_rva - count_call.size(), call) && call == count_call;
+        // Both store the driver at +178h. The stack base changed by 16 in 5.9.
+        const bool wide = newer ?
+            image_contract::witness(read,image+0x53408e4,{0x48,0x8d,0x8d,0x50,5,0,0}) &&
+            image_contract::witness(read,image+0x5342393,{0x48,0x89,0x9d,0xc8,6,0,0}) :
+            image_contract::witness(read,image+0x54d0e04,{0x48,0x8d,0x8d,0x40,5,0,0}) &&
+            image_contract::witness(read,image+0x54d290f,{0x48,0x89,0x9d,0xb8,6,0,0});
+        return wide && read(image + (newer ? 0x5340815 : 0x54d0d35), owner) && owner == dispatch_owner &&
+            read(image + (newer ? 0x560d56e : 0x57879ee), growth) && growth == lazy_growth &&
+            read(image + adapter->count_return_rva - count_call.size(), call) && call == count_call ? adapter : nullptr;
     }();
     return reviewed;
 }
@@ -71,7 +101,13 @@ bool reviewed_development_image() {
 
 const char* project_blocker() {
     // Read-only shader setting. Never change it or infer that an actor is present.
-    return planar_blocker(sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane"));
+    const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
+    if (clip != 1) { return planar_blocker(clip); }
+    const auto* adapter = verified_engine_adapter();
+    if (!adapter) { return planar_blocker(clip); }
+    const auto image = adapter == &shipping59 ? Image::shipping59 :
+        adapter == &development59 ? Image::development59 : Image::development58;
+    return planar_blocker(clip, install_planar_adapter(image));
 }
 
 const char* settings_blocker() {
@@ -86,12 +122,15 @@ const char* settings_blocker() {
 }
 
 const EngineAdapter* verified_engine_adapter() {
-    if (!reviewed_development_image()) { return nullptr; }
+    const auto* adapter = reviewed_image();
+    if (!adapter) { return nullptr; }
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
-    if (!ue584_development::view_layout(sdk::discovery::process_memory(), base + stock_development.view_constructor_rva)) {
-        return nullptr;
-    }
-    return &stock_development;
+    const auto ctor = base + adapter->view_constructor_rva;
+    const auto memory = sdk::discovery::process_memory();
+    const bool valid = adapter != &stock_development ?
+        image_contract::constructor59(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) :
+        ue584_development::view_layout(memory, ctor);
+    return valid ? adapter : nullptr;
 }
 
 } // namespace uevr::quadview

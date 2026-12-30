@@ -15,6 +15,9 @@ struct Draw {
     std::array<std::array<double, 6>,2> before{}, after{};
     std::array<Matrix,4> matrices{};
     std::array<uintptr_t,4> histories{};
+    std::array<uintptr_t,4> source_views{};
+    uintptr_t planar_family{};
+    bool renderer_verified{};
     std::array<Slot,4> readback{};
     bool trial{}, counted{}, failed{}, family_seen{}, verified{};
     uint8_t offsets{}, rects{}, projections{}, passes{};
