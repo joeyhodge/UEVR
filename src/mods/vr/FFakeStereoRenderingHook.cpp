@@ -6441,30 +6441,36 @@ std::atomic<bool> g_ue58_pooled_ui_owned_resource_path{false};
 
 thread_local uevr::ue60::glory::Window g_glory_window{};
 
-uintptr_t glory_ue60_image() {
-    if (sdk::get_engine_version().major != 6 || !is_ue58_dx12_backend()) { return 0; }
-    static const uintptr_t base = []() -> uintptr_t {
-        namespace proof = uevr::ue60::glory;
+const uevr::ue60::glory::Runtime& glory_ue60_runtime() {
+    namespace proof = uevr::ue60::glory;
+    static const auto runtime = []() -> proof::Runtime {
         const auto exe = utility::get_executable();
         const auto path = utility::get_module_pathw(exe);
-        if (!path || !uevr::subnautica2_beta::executable_name(*path, L"glorytotheheroes-win64-shipping.exe")) { return 0; }
+        if (!path || !uevr::subnautica2_beta::executable_name(*path, L"glorytotheheroes-win64-shipping.exe")) { return {}; }
         const uintptr_t image = reinterpret_cast<uintptr_t>(exe);
+        const auto size = utility::get_module_size(exe).value_or(0);
         const auto memory = sdk::discovery::process_memory();
         IMAGE_DOS_HEADER dos{};
         IMAGE_NT_HEADERS64 nt{};
         const auto version = sdk::get_file_version_info();
-        if (utility::get_module_size(exe).value_or(0) != proof::image_size ||
-            !memory.load(image, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        if (!memory.load(image, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
             dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
-            static_cast<size_t>(dos.e_lfanew) > proof::image_size - sizeof(nt) ||
+            !proof::valid_range(image, size, dos.e_lfanew, sizeof(nt)) ||
             !memory.load(image + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
             nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-            !proof::matches_image(version.dwFileVersionMS, version.dwFileVersionLS,
-                nt.FileHeader.TimeDateStamp, nt.OptionalHeader.SizeOfImage) ||
-            !proof::owned_texture(memory, image)) { return 0; }
-        return image;
+            nt.OptionalHeader.SizeOfImage != size) { return {}; }
+        const auto result = proof::identify(memory, image, size, version.dwFileVersionMS,
+            version.dwFileVersionLS, nt.FileHeader.TimeDateStamp);
+        SPDLOG_INFO("[UE6][Glory] image {:x}/{:x}, resource profile={}", nt.FileHeader.TimeDateStamp, size,
+            !result.base ? "unverified" : result.build ? "reviewed" : "relocated UI only");
+        return result;
     }();
-    return base;
+    return runtime;
+}
+
+uintptr_t glory_ue60_image() {
+    if (sdk::get_engine_version().major != 6 || !is_ue58_dx12_backend()) { return 0; }
+    return glory_ue60_runtime().base;
 }
 
 uintptr_t glory_ue60_renderer_image() {
@@ -6472,7 +6478,7 @@ uintptr_t glory_ue60_renderer_image() {
     if (!image) { return 0; }
     // Pin this evidence before installing either inline hook. The command
     // path rechecks live identities, not patched prologues, on every use.
-    static const bool verified = uevr::ue60::glory::linked_renderer(sdk::discovery::process_memory(), image);
+    static const bool verified = uevr::ue60::glory::linked_renderer(sdk::discovery::process_memory(), glory_ue60_runtime());
     return verified ? image : 0;
 }
 
@@ -6513,7 +6519,7 @@ bool ue58_native_view_layout() {
         const auto image = glory_ue60_renderer_image();
         const auto input = sdk::FSceneViewInitOptionsBase::get_layout_snapshot();
         return image && g_hook && input &&
-            g_hook->get_scene_view_constructor_hook_target_address() == image + uevr::ue60::glory::view_constructor &&
+            g_hook->get_scene_view_constructor_hook_target_address() == image + glory_ue60_runtime().renderer().view_constructor &&
             input->view_family == 0x160 && input->scene_state == 0x168 &&
             input->player_index == 0x188 && input->stereo_pass == 0x1d8;
     }
@@ -6571,11 +6577,11 @@ bool ue58_native_linked_runtime() {
 std::optional<uevr::ue58_native::FamilyFunctions> ue58_native_family_functions() {
     if (!ue58_native_view_layout()) { return {}; }
     if (sdk::get_engine_version().major == 6) {
-        namespace proof = uevr::ue60::glory;
+        const auto& layout = glory_ue60_runtime().renderer();
         const auto image = glory_ue60_renderer_image();
         if (!image) { return {}; }
-        return uevr::ue58_native::FamilyFunctions{image + proof::copy_family,
-            image + proof::destroy_family, image + proof::family_table, false, true};
+        return uevr::ue58_native::FamilyFunctions{image + layout.copy_family,
+            image + layout.destroy_family, image + layout.family_table, false, true};
     }
     static const auto result = []() -> std::optional<uevr::ue58_native::FamilyFunctions> {
         const auto module = utility::get_executable();
@@ -7918,10 +7924,11 @@ bool ue58_dx12_has_proven_native_accessor(uintptr_t rhi) {
     }
     if (proven_native_vtable.load(std::memory_order_acquire) != vtable) {
         if (const auto image = glory_ue60_image()) {
+            const auto& runtime = glory_ue60_runtime();
             uintptr_t getter{};
-            if (vtable < image || vtable - image > uevr::ue60::glory::image_size - 6 * sizeof(uintptr_t) ||
+            if (vtable < image || vtable - image > runtime.size - 6 * sizeof(uintptr_t) ||
                 !safe_read_value(vtable + 5 * sizeof(uintptr_t), getter) ||
-                getter != image + uevr::ue60::glory::native_getter) { return false; }
+                getter != image + runtime.slate.getter) { return false; }
         } else if (!ue58_ui_validate_accessor(rhi, 5, uevr::ue58_owned_ui::native_resource_accessor)) {
             return false;
         }
@@ -16983,11 +16990,12 @@ void FFakeStereoRenderingHook::attempt_hook_ue58_slate_output_texture_register()
                 std::memory_order_release);
             SPDLOG_WARN("[UE6][Glory][SlateUI] Layered registration not verified; leaving Slate unchanged");
         };
-        if (!proof::layered_window(sdk::discovery::process_memory(), image, draw_window)) {
+        const auto& runtime = glory_ue60_runtime();
+        if (!proof::layered_window(sdk::discovery::process_memory(), runtime, draw_window)) {
             reject();
             return;
         }
-        const auto site = image + proof::lookup;
+        const auto site = image + runtime.slate.lookup();
         g_ue58_pooled_ui_owned_resource_path.store(true, std::memory_order_release);
         auto hook = safetyhook::create_mid(reinterpret_cast<void*>(site), +[](safetyhook::Context& ctx) {
             if (!g_hook || !g_glory_window.graph) { return; }
@@ -17023,7 +17031,7 @@ void FFakeStereoRenderingHook::attempt_hook_ue58_slate_output_texture_register()
         }
         m_ue58_slate_output_texture_register_hooks.emplace_back(std::move(hook));
         capability.first_hook_callsite.store(site, std::memory_order_release);
-        capability.first_hook_target.store(image + proof::hash_texture, std::memory_order_release);
+        capability.first_hook_target.store(image + runtime.slate.texture_hash, std::memory_order_release);
         capability.pooled_wrapper_transactions.store(1, std::memory_order_release);
         capability.route_abi.store(uevr::vr_compatibility::classify_ue58_slate_route_abi(true, 0, 1),
             std::memory_order_release);
@@ -17652,7 +17660,7 @@ void FFakeStereoRenderingHook::attempt_hook_fsceneview_constructor() {
     }};
 
     SPDLOG_INFO("Attempting to hook FSceneView::FSceneView constructor!");
-    const auto constructor = glory ? std::optional<uintptr_t>{glory + uevr::ue60::glory::view_constructor}
+    const auto constructor = glory ? std::optional<uintptr_t>{glory + glory_ue60_runtime().renderer().view_constructor}
                                    : sdk::FSceneView::get_constructor_address();
 
     if (!constructor) {
@@ -27031,13 +27039,13 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     ZoneScopedN("BeginRenderViewFamilyReal");
     g_hook->m_render_module_begin_render_viewfamily_observed.store(true, std::memory_order_release);
     if (sdk::get_engine_version().major == 6) {
-        namespace proof = uevr::ue60::glory;
+        const auto& layout = glory_ue60_runtime().renderer();
         const auto image = glory_ue60_renderer_image();
         uintptr_t table{};
-        if (!image || reinterpret_cast<uintptr_t>(_ReturnAddress()) != image + proof::renderer_return ||
+        if (!image || reinterpret_cast<uintptr_t>(_ReturnAddress()) != image + layout.renderer_return ||
             !g_hook->is_in_viewport_client_draw() ||
-            g_hook->m_gameviewportclient_draw_hook.target_address() != image + proof::viewport_draw ||
-            !safe_read_value(reinterpret_cast<uintptr_t>(render_module), table) || table != image + proof::renderer_table) {
+            g_hook->m_gameviewportclient_draw_hook.target_address() != image + layout.viewport_draw ||
+            !safe_read_value(reinterpret_cast<uintptr_t>(render_module), table) || table != image + layout.renderer_table) {
             g_hook->m_render_module_begin_render_viewfamily_hook.unsafe_call<void>(render_module, canvas, view_family_candidate);
             return;
         }
@@ -28719,11 +28727,11 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         const auto layout = sdk::FSceneViewFamily::get_layout_snapshot();
         const auto glory = sdk::get_engine_version().major == 6 ? glory_ue60_renderer_image() : 0;
         if (sdk::get_engine_version().major == 6 && (!glory || view_families.size() != 1 ||
-            expected_vtable != glory + uevr::ue60::glory::context_table ||
-            g_hook->m_render_module_begin_render_viewfamily_hook.target_address() != glory + uevr::ue60::glory::renderer ||
+            expected_vtable != glory + glory_ue60_runtime().renderer().context_table ||
+            g_hook->m_render_module_begin_render_viewfamily_hook.target_address() != glory + glory_ue60_runtime().renderer().renderer ||
             !native_capture_snapshot->ue58_owned_resource ||
             native_capture_snapshot->ue58_owned_resource->shape != uevr::ue58_owned_ui::Shape::ue6_glory ||
-            !uevr::ue60::glory::viewport_family(memory, glory, reinterpret_cast<uintptr_t>(view_family)))) {
+            !uevr::ue60::glory::viewport_family(memory, glory_ue60_runtime(), reinterpret_cast<uintptr_t>(view_family)))) {
             fail_closed("UE6 renderer, ownership, depth, requests or family freshness not proven"); return;
         }
         static const bool renderer_proven = glory ? true : sdk::ue59::reviewed_runtime()
@@ -30074,7 +30082,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
             // even while its retired D3D12/custom-present experiments remain
             // disabled. The generic stack fallback can otherwise select an
             // unrelated large renderer frame with a different ABI.
-            const auto candidate = glory ? std::optional<uintptr_t>{glory + uevr::ue60::glory::renderer} :
+            const auto candidate = glory ? std::optional<uintptr_t>{glory + glory_ue60_runtime().renderer().renderer} :
                 dune_native_fix_renderer_resolver_is_current_game()
                 ? resolve_dune_begin_rendering_viewfamilies()
                 : pokemon_emerald_is_current_game()
