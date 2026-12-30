@@ -17,13 +17,13 @@ compatibility is covered by the other pages in `docs/`.
 | View states | Four states, allocated by `LocalPlayer` from `GetDesiredNumberOfViews` during `PostInitProperties`. | Same; UE4.25/4.26 may need a one-off `PostInitProperties` replay for their legacy `ViewStates` array. |
 | View math | Double precision (Large World Coordinates). A missed heuristic is corrected for 5.0–5.3 and Windrose on UE5.6+. | Float vectors and matrices, through the existing UEVR paths. |
 | Opt-in | None. | *Allow on Unreal Engine 4 (experimental)*, off by default. |
-| Queries | Untouched. | `r.AllowOcclusionQueries` and `r.GPUStatsEnabled` are turned off while Quad View runs; the four views start after 60 settled frames. |
-| Graphics API | D3D12 preferred, D3D11 compose supported. | D3D12; UE4 + D3D11 is a known crash with four views. |
+| Queries | Untouched. | `r.GPUStatsEnabled` (and optionally `r.AllowOcclusionQueries`) is turned off while Quad View runs; the four views start after 60 settled frames. |
+| Graphics API | D3D12 preferred, D3D11 supported. | D3D12; UE4 + D3D11 is a known crash with four views. |
 | Depth submission | Off. The atlas is not the stereo layout the runtime would reproject with. | Off, same reason. |
 
-Only the OpenXR runtime receives the composed stereo image or the optional
-sharp-window overlay. On OpenVR Quad View does not start and the game renders
-plain Native Stereo.
+The four views are put together by the Quad-Views-Foveated OpenXR layer. Without
+it, or on OpenVR, Quad View does not start and the game renders plain Native
+Stereo.
 
 ## How the four views reach Unreal
 
@@ -42,12 +42,15 @@ zero-based indices on both engines; UE4 recovers them from call order.
 `QuadViewSharpFirst` swaps the two pairs so the sharp views are rendered first.
 Every view of a frame uses one head-pose sample. The atlas layout and both
 sharp windows are captured with that sample and stored with the frame; the
-game thread (view rects and projections) and the render thread (compose and
-submit) look them up by frame number. That is what keeps the sharp image and
+game thread (view rects and projections) and the render thread (submit) look
+them up by frame number. That is what keeps the sharp image and
 its window together when a pose or gaze update, or a slider change, lands
 between render and submit (see issue 21).
 
 ## Issues and fixes
+
+The missing numbers (8 to 10, 23, 25) were about UEVR's own compositor. It has been
+replaced by the [Quad-Views-Foveated layer](quad-view-integration.md#the-quad-views-foveated-api-layer).
 
 ### 1. UE4 rendered only two of the four views
 
@@ -154,67 +157,18 @@ Recorded in `9f45aad`.
 a mono or full pass could show a sharp-window image.
 
 **Fix.** `quad_view_index_from()` treats negative indices as `-1`; a view that
-is not one of the four is left as a mono pass. The *Show wide views only*
-debug toggle was added at the same time to inspect the periphery without the
-sharp views. Fixed in `3542cc3`.
+is not one of the four is left as a mono pass. Fixed in `3542cc3`.
 
-### 8. D3D11 sent two stacked projection layers
+### 11. The sharp window and the periphery differed in brightness
 
-**Symptom.** On Pimax the wide layer kept showing through the sharp layer, and
-the sharp window never became a clean replacement. The headset received a wide
-pair underneath a sharp pair.
+**Cause.** Unreal adapts exposure per view state, and the sharp window sees only
+a small part of the scene.
 
-**Cause.** D3D12 had a compositor that turned the atlas into plain stereo;
-D3D11 still submitted the wide rects and the sharp rects as two layers.
-
-**Fix.** Compose the atlas on the D3D11 side too: stretch each wide view over
-its eye, paste the sharp view where the focus window lies, then use the normal
-single-layer submit. A sharp-only debug toggle was added next to the existing
-wide-only toggle. Fixed in `d4add86`.
-
-### 9. D3D11 could not render into the swapchain image
-
-**Symptom.** The compose path failed or skipped, and the headset fell back to
-the stacked-layer path.
-
-**Cause.** Swapchain images cannot be used as render targets here, and the
-formats can be typeless or sRGB.
-
-**Fix.** Compose into an offscreen texture with a render-target view and a
-shader-resource view, then `CopyResource` it into the destination. Typeless
-formats get a concrete view format. When the swapchain is sRGB, the atlas is
-sampled through an sRGB view as well, so decoding and re-encoding cancel and
-the composed bytes match the old direct copy instead of coming out brighter.
-D3D12 uses plain UNORM/FLOAT views to preserve the same bytes. Fixed in
-`d4add86` and `eb29844`.
-
-### 10. D3D11 had a hard-edged sharp window
-
-**Symptom.** The sharp rectangle was cut into the wide image with no fade, and
-the optional outline was missing.
-
-**Fix.** A compose pixel shader fades the sharp view into the wide image over
-the *Edge blend* share, using the same blend range as the D3D12 compositor, and
-draws the same 3-pixel green outline. Fixed in `eb29844`. The two composes
-now share one shader (issue 23), so D3D11 also has the rounded and ellipse
-shapes that D3D12 gained in `5fe8b7e`.
-
-### 11. Shared exposure made the D3D11 image darker
-
-**Symptom.** With *Share exposure across the four views* on, the D3D11
-composed image was darker than the game's own adaptation.
-
-**Cause.** Sharing exposure freezes `r.DefaultFeature.AutoExposure` and
-`r.EyeAdaptationQuality`, so the engine no longer chooses the game's normal
-brightness.
-
-**Fix.** The pass mapping already makes the first view (view 0 on UE5, pass 1
-on UE4) the only primary, so Unreal shares one eye-adaptation history across
-the four views. The *Share exposure* option freezes that history with the two
-cvars above, so the sharp window and the wide periphery cannot drift apart.
-The D3D11 compose applies a brightness multiplier (`QuadViewExposureBias`,
-0.5–2.0) to the whole composed image while shared exposure is on. The two cvars
-are restored when the option or Quad View is turned off. Fixed in `eb29844`.
+**Fix.** The pass mapping makes the first view the only primary, so on UE5
+Unreal shares its exposure with the other three. Where that is not possible
+(UE4, instanced stereo) the exposure can be frozen with
+`r.DefaultFeature.AutoExposure` and `r.EyeAdaptationQuality`. Both are restored
+when the option or Quad View is turned off.
 
 ### 12. Each sharp view had its own dark edges
 
@@ -232,9 +186,9 @@ UE4 path. The content stayed sharp, but it was offset from the wide image for a
 frame or two.
 
 **Cause.** The sharp projection runs in `AdjustViewRect` /
-`CalculateStereoProjectionMatrix`; the compose runs later in the present. On
+`CalculateStereoProjectionMatrix`; the submit runs later in the present. On
 UE4 those can see different pose samples. A global per-frame latch could also
-be overwritten by the next frame's `AdjustViewRect` before the compose ran.
+be overwritten by the next frame's `AdjustViewRect` before the submit ran.
 
 **Fix.** First a per-frame latch, then the frame's submit focus, fixed in
 `396b8e9`, `eb29844` and `d84f567`. The submit focus still let the game thread
@@ -294,7 +248,7 @@ objects have empty bounds and are never hidden. Fixed in `00eb1f5` and
 ### 18. The gaze window was noisy, slow or jumped
 
 **Symptom.** With eye tracking on, the sharp window hopped over the wide image
-on tracker noise, trailed a saccade, or flickered when the render and compose
+on tracker noise, trailed a saccade, or flickered when the render and submit
 disagreed.
 
 **Fix.** The final filter is a median of the last three samples (one-frame
@@ -306,7 +260,7 @@ is lost the window holds for 500 ms, then eases to the centre over 150 ms
 instead of jumping (issue 24). `QuadViewOffsetX/Y` shifts the
 window for a tracker that sits slightly off-centre, applied wherever the window
 is placed (`a9ed075`). The window is stored with each frame, so the sharp
-projection, compose and overlay all use the same focus (issue 21). A once-per-second
+projection and the submit use the same focus (issue 21). A once-per-second
 `[QuadView][Gaze]` line logs the raw and filtered gaze, the window centres and
 the age of the tracker sample at the predicted display time, which separates
 UEVR's smoothing from headset latency.
@@ -314,7 +268,7 @@ UEVR's smoothing from headset latency.
 The intermediate attempts are worth knowing: the old dead-zone snap made the
 window hop; a speed-dependent low-pass stabilised it but felt slow; a
 0.02-tangent-per-update cap fixed jumps but added lag and was removed once the
-compose was frame-matched. The final design keeps the latency user-controlled
+submit was frame-matched. The final design keeps the latency user-controlled
 instead of hiding it in the filter. Fixed across `b465889`, `396b8e9`,
 `dcea47b`, `e6cb150`, `662bda6`, `e61b7d0` and `b3c523a`.
 
@@ -335,18 +289,12 @@ says so. Fixed in `50f3eae`.
 - The gaze helper had to be defined inside the `runtimes` namespace
   (`08ceab8`).
 - Building with the local DXC regenerated two existing alpha-luminance shader
-  bytecode includes with no source change. They were restored so the change
-  set only adds the new compose shaders (`61360dd`).
-- The D3D12 compositor's sharp-only checkbox was wired only to the D3D11
-  compose; the D3D12 compositor now skips the wide draws and clears the reused
-  output so the sharp views are shown on black (`9c336c0`).
-- The new D3D12 compose shaders are compiled into includes and the CMakeLists
-  is regenerated for them (`835aa6a`).
+  bytecode includes with no source change. They are kept as upstream has them.
 - `quad-view-tests` was registered with CTest but not built by CI, so the test
   showed as *Not Run*. The target is now built with the other offline tests
   (`ecbab71`).
 
-### 21. The sharp view could be rendered and composed from different frames
+### 21. The sharp view could be rendered and shown from different frames
 
 **Symptom.** None reported once smoothing was added; found in review. The
 same "sharp content offset from the wide image" as issue 13, whenever the
@@ -354,13 +302,13 @@ render thread runs a frame behind the game thread.
 
 **Cause.** The sharp-view projection runs on the game thread for frame N, but
 it read the focus of the render thread's current frame, which can still be
-N-1. The compose then used frame N's focus for an image rendered with N-1's.
+N-1. The submit then used frame N's focus for an image rendered with N-1's.
 The layout was also recomputed from the live sliders at every call site.
 
 **Fix.** `update_quad_view_gaze` stores the layout and both sharp windows in
 the frame's pipeline state (`quadview::FrameSnapshot`). The game thread reads
 the snapshot of the frame whose pose it is using (`get_quad_view_frame_game`),
-the compose and submit read the frame they present
+the submit reads the frame it presents
 (`get_quad_view_frame_render`). A slot that no longer belongs to the frame is
 ignored. The latch is gone; live values are only a startup fallback.
 
@@ -379,18 +327,6 @@ frame would also shift the four views by one.
 the index resolution are one helper, `resolve_quad_view_index`, and the
 counter is `quadview::CallOrder`, unit tested.
 
-### 23. The D3D11 and D3D12 composes drifted apart
-
-**Symptom.** Different edge fades (linear on D3D11, smoothstep on D3D12),
-shapes only on D3D12, and a runtime-compiled D3D11 shader.
-
-**Fix.** One shader, `quad_view_compose.hlsli`, compiled by DXC for D3D12 and
-by FXC (`ps_5_0`) for D3D11. It also upscales the wide views bicubically
-(`QuadViewWideBicubic`), sharpens the sharp views (`QuadViewSharpen`) and
-clamps every tap to the sprite's own atlas rect so filtering never pulls in
-the neighbouring view. On D3D12 the compose draws straight into the swapchain
-image, saving a full-size copy per frame.
-
 ### 24. Losing the gaze made the window jump to the centre
 
 **Symptom.** A long blink or a tracking dropout made the sharp window hop to
@@ -401,13 +337,6 @@ Gaze that returns during the ease starts again from where the eyes are.
 Without eye tracking the window now has its own, larger size
 (`QuadViewFixedWidth/Height`, 0.5 x 0.45), chosen once per session.
 
-### 25. Brightness only worked on D3D11, and was applied without shared exposure
-
-**Fix.** The D3D12 compose shader takes the multiplier as a root constant
-(`b1`, root parameter 2); D3D12Component builds the compose SpriteBatch with
-the shader's own root signature. Both paths apply it only while shared
-exposure is on, which is when the panel shows it (`fc5eeb1`).
-
 ### 26. Hardening from the upstream review
 
 Small, behaviour-preserving changes for points raised in the review of the
@@ -417,26 +346,16 @@ upstream pull request:
   game, a plugin or the user changed a value Quad View had set, it is left
   alone when Quad View turns off (all `QuadViewCVarOverride` values and
   `r.Tonemapper.Quality`).
-- **D3D11 device reset.** `reset_quad_compose_resources()` drops every compose
-  resource and readiness flag in `D3D11Component::on_reset`, so nothing from an
-  old device or swapchain generation is reused.
-- **D3D12 resource validation.** The compositor checks that the atlas and the
-  target are plain single-sample 2D textures and that the atlas is sampleable
-  before recording anything; otherwise it logs once and leaves the frame to
-  the caller's fallback.
 - **OpenVR.** `is_quad_view_active()` is false on OpenVR, so the game renders
-  Native Stereo instead of an atlas the runtime cannot show; the panel and the
-  log say so.
+  Native Stereo instead of an atlas the runtime cannot show; the panel says so.
 - **LOD.** With *LOD scale* at 1.0 the init options are neither scanned nor
   written (status "off"). The heuristic offset search is still what finds
   `LODDistanceFactor` when the option is in use.
 
 Still open from that review: per-engine-version view adapters, verified
 member discovery for the LOD field, actor-lifetime and per-view handling in
-the experimental culling, fence-based retirement of the retired atlas views
-(they are kept for four swaps today), the layered-submit fallback when the
-compose is off, and replacing the filename-based plugin skip with an explicit
-conflict report.
+the experimental culling, and replacing the filename-based plugin skip with an
+explicit conflict report.
 
 ## Choosing the UE4 or UE5 path
 
@@ -474,6 +393,7 @@ secondaries right after it. With one primary and three secondaries the fourth
 view got no table, and the first pass that read it crashed (the registers show
 view 3). In the same game, modes that give the engine a single view crashed
 because the second view was missing.
+
 **What did not work.** Setting `vr.InstancedStereo` to 0 before the four views.
 The game then stopped with "Missing uniform buffer ... stage SF_Vertex" for many
 shaders, most likely because they were compiled for instanced stereo.
@@ -482,8 +402,7 @@ shaders, most likely because they were compiled for instanced stereo.
 The sharp pair then has its own exposure; *Freeze auto-exposure* evens it out.
 
 **Still open.** The crash is gone, but in Assetto Corsa Rally trees in the wide
-views flicker black and scenery goes missing, with UEVR's own output and with the
-Quad-Views-Foveated layer. The cause is not known. That engine also has its own
+views flicker black and scenery goes missing. The cause is not known. That engine also has its own
 triple-stereo code. The panel calls Quad View experimental in such games; use
 Native Stereo there.
 
@@ -498,8 +417,8 @@ The same game also asks for a view with an index of 2 of its own.
 - **UE4 support is experimental and thinly verified.** The bring-up title was
   UE4.26 on D3D11, where the four-view path failed. Treat UE4 + D3D12 as the
   intended path and validate per game.
-- **OpenVR.** Quad View falls back to Native Stereo there; the sharp window
-  and the composed image are OpenXR features.
+- **OpenVR.** Quad View falls back to Native Stereo there; the layer that puts the
+  four views together is an OpenXR one.
 - **Depth.** Quad View does not submit depth because the atlas layout is not
   the stereo layout the runtime would reproject with.
 - **Nanite.** Nanite meshes ignore the wide-view LOD scale.
@@ -518,8 +437,7 @@ The same game also asks for a view with an index of 2 of its own.
   auto-exposure* (`QuadViewFreezeExposure`, off) is the fallback. The older
   `QuadViewSharedExposure` only applies to UE4, where the left sharp view is a
   primary as well (it needs its own scene state), so exposure can only be kept
-  equal by freezing it. UEVR's own composes apply the *Brightness* multiplier
-  while exposure is frozen; the OpenXR layer does not.
+  equal by freezing it.
 - **Sharp-first order.** The left sharp view drives exposure and shadows, so
   lighting can differ from the default order.
 - **Per-view post-processing.** The wide views run the same post-processing
@@ -560,29 +478,22 @@ allocated for two views may still hold. To narrow it down with the game:
 3. Check whether the crash follows the view-state swap: with *Render sharp
    views first* the swap order changes.
 
-### OpenVR
-
-The compose does not depend on the runtime: OpenVR could receive the composed
-image too, but OpenVR has no eye gaze, so it would only ever be fixed
-foveation.
-
 ## Verification
 
 The portable parts are covered by `tests/QuadViewTests.cpp` and run by
 `quad-view-tests` in CI: slot mapping (zero- and one-based), layout fitting,
 focus-window clamping and offsets, gaze filtering (noise averaging, saccade
 response, dead zone, spike rejection, recentring), the off-axis projection,
-compose rectangles and alpha, focus shapes, LOD offset detection and pixel
-share. The rendering paths themselves are checked in the test build; the log
+the outline, the layer's settings, LOD offset detection and pixel share. The rendering paths themselves are checked in the test build; the log
 shows the selected path and output state:
 
 | Log line | What it tells you |
 | --- | --- |
 | `Double precision (LWC) view math: YES/NO` | Which engine path Quad View will use. |
 | `[QuadView] AdjustViewRect: atlas …` | The atlas and the four view rectangles for this headset. |
-| `[QuadView] UE4: occlusion queries settled, starting the four views` | The 60-frame UE4 settle gate has opened. |
-| `[QuadView][D3D11] compose target created …` / `edge blend shader ready` | The D3D11 single-layer compose is ready. |
-| `[QuadView][D3D12] Compositor ready: …` | The D3D12 compositor is ready; otherwise it falls back to the overlay layer. |
+| `[QuadView] UE4: starting the four views …` | The 60-frame UE4 settle gate has opened. |
+| `[QuadView][Layer] bundled=… found=…` | Whether the Quad-Views-Foveated layer was found, and why not. |
+| `[QuadView][Layer] Quad views session started` | The layer is running; the four views can start. |
 | `[QuadView][Gaze] mask=… age=…` | Raw/filtered gaze, window centres and tracker sample age. |
 
 These fixes are not a substitute for per-game testing. In particular, UE4
@@ -596,11 +507,10 @@ The full list of touch points, per function, is in
 | File | Responsibility |
 | --- | --- |
 | `src/mods/vr/FFakeStereoRenderingHook.cpp` | View count, pass/index mapping, call order, view states, projection, UE4 query workarounds, LOD. |
-| `src/mods/vr/QuadView.hpp` | Portable slot/layout/gaze/projection/compose math and the LOD offset finder. |
-| `src/mods/vr/D3D11Component.cpp` | D3D11 offscreen compose and sRGB handling. |
-| `src/mods/vr/d3d12/QuadViewCompositor.cpp` | D3D12 atlas compositor, drawing straight into the swapchain image (copy fallback). |
-| `src/mods/vr/shaders/quad_view_compose.hlsli` | The compose pixel logic shared by D3D11 and D3D12: bicubic wide views, sharpening, shapes, edge blend, outline. |
-| `src/mods/vr/runtimes/OpenXR.cpp` | Gaze sampling, the per-frame focus state, wide/sharp layer submission. |
+| `src/mods/vr/QuadView.hpp` | Portable slot/layout/gaze/projection math and the LOD offset finder. |
+| `src/mods/vr/QuadViewLayer.cpp` | Finds and configures the Quad-Views-Foveated layer. |
+| `src/mods/vr/D3D11Component.cpp`, `D3D12Component.cpp` | The optional outline. |
+| `src/mods/vr/runtimes/OpenXR.cpp` | Gaze sampling, the per-frame focus state, the quad views session and submit. |
 | `src/mods/vr/QuadViewVR.cpp` | Cvar overrides, UE4 settle gate, culling driver, frame snapshot accessors, panel. |
 | `src/mods/VR.hpp` | Settings and accessors. |
 | `src/mods/PluginLoader.cpp` | Foveated-plugin skip. |

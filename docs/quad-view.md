@@ -8,11 +8,11 @@ images, Unreal renders four views per frame:
 | Wide L/R | the whole per-eye field of view                     | `Quad View Wide Scale` of native  |
 | Sharp L/R| a small window around where you look                | `Focus Width/Height` × density    |
 
-UEVR places all four in one atlas render target, then either submits the wide
-views plus the sharp windows as two OpenXR projection layers, or composes the
-atlas into one normal stereo image. The point is to spend pixels where the eye
-can resolve them: the periphery is cheap and low resolution, while the sharp
-window keeps text and detail crisp.
+UEVR places all four in one atlas render target and sends them to mbucchia's
+[Quad-Views-Foveated](https://github.com/mbucchia/Quad-Views-Foveated) OpenXR
+layer, which puts them together into one image per eye. The point is to spend
+pixels where the eye can resolve them: the periphery is cheap and low
+resolution, while the sharp window keeps text and detail crisp.
 
 With the default settings (wide 0.2, focus 0.35, density 1.0) the atlas costs
 about 16% of the pixels of native stereo at 3840×3552. The panel prints the
@@ -25,11 +25,11 @@ in [Quad View on UE4 and UE5](quad-view-ue4-ue5.md).
 
 - **OpenXR.** On OpenVR Quad View does not start: the game renders plain
   Native Stereo and the panel says so.
-- **D3D12 (preferred) or D3D11.** In both cases UEVR composes the atlas into a
-  normal stereo image, so the runtime gets one layer per eye. Both use the
-  same compose shader: bicubic wide views, sharpening, edge blending, the
-  sharp-area shapes and an optional outline. On D3D12 the compose draws
-  straight into the headset's swapchain image.
+- **The Quad-Views-Foveated layer**, version 2.0 or later. Put its files in a
+  `quad-views-layer` folder next to `UEVRBackend.dll` (see
+  [Installing the layer](#installing-the-layer)). Without it the game renders
+  plain Native Stereo and the panel says why.
+- **D3D12 (preferred) or D3D11.**
 - **Eye tracking is optional.** When the runtime exposes
   `XR_EXT_eye_gaze_interaction` (Steam Frame, Pimax, Varjo, Virtual Desktop,
   SteamVR eye-tracking drivers), the sharp window follows the gaze. Where it
@@ -51,22 +51,35 @@ hidden objects in all four views: in one UE4.26 D3D11 game the draw time went
 from 28 ms to 14 ms with culling kept, and the crash did not return. Untick it
 only if a game crashes with a D3D11 query error.
 
-UE4 + D3D11 was first seen crashing with four views (D3D11 query error).
-Use Native Stereo there.
-
 The UE4 path uses float view math, declares four views before Unreal allocates
 `LocalPlayer::ViewStates`, gives each view its own stereo pass (1–4) and view
 state, and maps views by call order because UE4's `GetViewPassForIndex` cannot
-tell the four views apart. While Quad View runs on UE4, occlusion queries and
-GPU stats are turned off and the four views start only after 60 settled frames.
+tell the four views apart. While Quad View runs on UE4, GPU stats (and occlusion
+queries, if you untick the option above) are turned off, and the four views start
+only after 60 settled frames.
 These workarounds, and the reason each one exists, are in
 [Quad View on UE4 and UE5](quad-view-ue4-ue5.md).
 
+## Installing the layer
+
+Take the x64 files of the layer's `Embed` download and put them in a folder named
+`quad-views-layer` next to `UEVRBackend.dll`:
+
+- `XR_APILAYER_MBUCCHIA_quad_views_foveated.dll` and `.json`
+- `LICENSE` and `THIRD_PARTY`
+
+Leave the `-32` files out: their manifest has the same layer name. UEVR writes
+`settings-quadviews.cfg` in that folder each time OpenXR starts. A copy of the
+layer installed on the PC works too, and is then used with its own settings.
+
+Do not run the game as administrator: Windows OpenXR then ignores the folder.
+
 ## How to enable
 
-1. Use the OpenXR runtime.
+1. Use the OpenXR runtime and install the layer (above).
 2. In the UEVR menu, set **Rendering Method** to **Quad View (Experimental)**.
-3. Start with D3D12.
+3. Restart the game. The layer is loaded when OpenXR starts; until then the game
+   renders Native Stereo and the panel says so.
 4. Adjust the sharp window and the wide views; watch the atlas line in the
    panel to see the pixel cost.
 5. Optional: enable *Follow gaze* under *Sharp views* and restart the game.
@@ -110,29 +123,24 @@ place for 500 ms, then eases back to the centre over 150 ms instead of jumping.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| Compose into one image | on | Compose the atlas into one stereo image and send the normal single-layer submit. |
-| Edge blend | 0.2 | Share of the sharp window that fades into the wide view. |
-| Sharp area shape | Rounded rectangle | Rectangle, rounded rectangle or ellipse. |
-| Sharpen the sharp views | 0.5 | Contrast-adaptive sharpening of the sharp window, 0 to 1. `0` turns it off. |
-| Smooth wide-view upscaling | on | Bicubic (Catmull-Rom) upscaling of the wide views. They are stretched about five times at the default resolution, and bilinear filtering shimmers. |
+| Edge blend | 0.2 | Share of the sharp window that fades into the wide view. Applies after a restart. |
+| Sharpen the sharp views | 0.5 | Contrast-adaptive sharpening of the sharp window, 0 to 1. `0` turns it off. Applies after a restart. |
 | Show sharp area outline | off | Green outline for tuning the window. |
 | Remove vignette | on | Sets `r.Tonemapper.Quality` while Quad View runs so each sharp view does not get its own dark edges. |
 | Freeze auto-exposure (UE5) | off | Sets `r.DefaultFeature.AutoExposure` and `r.EyeAdaptationQuality` to 0. When off, exposure adapts as the game intends and follows the first view rendered (wide left, or sharp left with *Render sharp views first*). |
 | Same exposure in the four views (UE4) | on | Freezes the same two variables; UE4 cannot share live exposure here. |
-| Brightness | 1.0 | Multiplier for the composed image (D3D11 and D3D12); shown and applied only while exposure is frozen. |
 | Render sharp views first | off | Renders the sharp pair as views 0/1. Workaround for games whose Groom hair only draws in the first two views. |
 
-### Debug
-
-- **Show wide views only** hides the sharp views to inspect periphery quality.
-- **Submit the sharp layer only** sends just the sharp windows.
-- Log lines are prefixed with `[QuadView]` (D3D11 compose logs with
-  `[QuadView][D3D11]`).
+Log lines are prefixed with `[QuadView]`; those about the layer with
+`[QuadView][Layer]`.
 
 ## Known limitations
 
 - The feature is experimental and is not enabled by default.
 - OpenVR is not supported; it falls back to Native Stereo.
+- The sharp area is a rectangle; the layer has no other shape.
+- Games that draw both eyes in one pass (instanced stereo) may flicker or miss
+  scenery. The panel warns about it; use Native Stereo there.
 - UE4 support is opt-in and should use D3D12; UE4 + D3D11 crashes with four
   views. See [Quad View on UE4 and UE5](quad-view-ue4-ue5.md) for the full
   engine-specific list.
@@ -152,9 +160,10 @@ The settings are stored in `config.txt` like other UEVR options:
 `QuadViewFocusHeight`, `QuadViewFixedWidth`, `QuadViewFixedHeight`,
 `QuadViewFocusDensity`, `QuadViewFollowGaze`,
 `QuadViewGazeDeadZone`, `QuadViewGazeSmoothingMs`, `QuadViewWideLODScale`, `QuadViewSharedExposure`, `QuadViewFreezeExposure`,
-`QuadViewExposureBias`, `QuadViewEdgeBlend`, `QuadViewShowOutline`,
-`QuadViewCompose`, `QuadViewFocusShape`, `QuadViewOffsetX`, `QuadViewOffsetY`,
+`QuadViewEdgeBlend`, `QuadViewShowOutline`, `QuadViewOffsetX`, `QuadViewOffsetY`,
 `QuadViewWideMinPixels`, `QuadViewCullSmallActors`, `QuadViewCPUParticles`,
 `QuadViewSharpFirst`, `QuadViewAllowUE4`, `QuadViewUE4KeepOcclusion`, `QuadViewDisableVignette`,
-`QuadViewDebugWideOnly`, `QuadViewDebugSharpOnly`, `QuadViewSharpen`,
-`QuadViewWideBicubic`.
+`QuadViewSharpen`.
+
+Keys of removed options (`QuadViewCompose`, `QuadViewUseLayer`, `QuadViewFocusShape`,
+`QuadViewWideBicubic`, `QuadViewExposureBias`, `QuadViewDebug*`) are ignored.
