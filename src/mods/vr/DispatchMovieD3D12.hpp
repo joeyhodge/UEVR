@@ -12,8 +12,10 @@ inline bool movie_desc(const D3D12_RESOURCE_DESC& d) noexcept {
          d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
 }
 inline bool copy_movie(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source,
-    D3D12_RESOURCE_STATES state) {
-    if (!list || !source || !destination || source == destination || !shader_read_state(state)) { return false; }
+     D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES destination_state = D3D12_RESOURCE_STATE_RENDER_TARGET) {
+    if (!list || !source || !destination || source == destination || !shader_read_state(state) ||
+        (destination_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
+         destination_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) { return false; }
     const auto a=source->GetDesc(), b=destination->GetDesc();
     if (!movie_desc(a) || !movie_desc(b) || a.Width != b.Width || a.Height != b.Height || b.MipLevels != 1) { return false; }
     Microsoft::WRL::ComPtr<ID3D12Device> x,y,z;
@@ -23,7 +25,7 @@ inline bool copy_movie(ID3D12GraphicsCommandList* list, ID3D12Resource* destinat
     for (auto& barrier:barriers) { barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; }
     // Only mip zero has been validated. Never transition the other media mips.
     barriers[0].Transition={source,0,state,D3D12_RESOURCE_STATE_COPY_SOURCE};
-    barriers[1].Transition={destination,0,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_DEST};
+    barriers[1].Transition={destination,0,destination_state,D3D12_RESOURCE_STATE_COPY_DEST};
     list->ResourceBarrier(2,barriers);
     D3D12_TEXTURE_COPY_LOCATION src{},dst{};
     src.pResource=source; src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;

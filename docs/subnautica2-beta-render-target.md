@@ -1,8 +1,8 @@
 # Subnautica 2 beta viewport texture handoff
 
-This adapter applies only to `Subnautica2-Win64-Test.exe`, UE5.7, D3D12.
-The Shipping and WinGDK Shipping identities and their existing Subnautica
-compatibility paths are unchanged.
+The original adapter applies to `Subnautica2-Win64-Test.exe`, UE5.7, D3D12.
+The Win64 Shipping update below shares the viewport Finalize adapter.
+WinGDK and other Shipping images retain their existing paths.
 
 The matching developer PDB identifies `FSceneViewport::InitRHI`,
 `FRHICommandListBase::CreateTextureInitializer`, and
@@ -70,3 +70,55 @@ in RCX, as that guarded bootstrap expects. Existing entry discovery, callable
 PostInit validation, one-time completion and fail-closed handling are preserved.
 There is no timer, settings change, exception-retry bypass or shared SafetyHook
 protection change. The corrected scene and Slate paths are unchanged.
+
+## Verified Win64 Shipping builds (UE5.7.4)
+
+The shipped `BufferedRT` allocation also uses a separate stack output for
+`Finalize`, then transfers that reference into the viewport's owning slot.
+UEVR enables the existing two-LEA decoder and device, format, extent and
+ownership checks for this verified D3D12 image. An unproven sequence leaves
+the ordinary Shipping discovery path unchanged.
+
+The Shipping `FSlateRenderTargetRHI` constructor retains the texture at `+8`,
+and its width/height getters read `+0x20/+0x24`. It does not use the beta's
+`+0x10` texture cell. Shipping already selects the safe projection-entry
+bootstrap, so neither its Slate path nor its startup path is changed.
+
+With Native Fix selected, the older Shipping constructor override labeled
+the right eye PRIMARY and placed both eyes at x=0 up front. The newer linked
+renderer rejected that already-modified view, then fell back to the pair
+with overlapping rectangles. The successful Finalize scene-source adoption
+is not involved in this rejection.
+
+Both CL-137997 and CL-141370 preserve the original PRIMARY/SECONDARY pair and packed eye
+rectangles during construction and fallback. The validated linked renderer
+copies the family, then rebases only the right rectangle and treats that
+singleton as PRIMARY for one renderer call. The original rectangles,
+metadata and family are restored before publishing. A changed constructor,
+unproven layout, or invalid eye pair stays on the original packed render
+path. This does not apply the ordinary-Native water CVar preset to Native Fix.
+
+CL-141370 has a different PE image size and stamp. Its viewport Finalize
+call uses the same output ABI, and its live-discovered view constructor
+has the same rectangle/pass/index code at the same function-relative
+offsets. Each build has its own constructor and secondary predicate RVAs;
+matching only the executable name or reported UE version does not authorize
+the exact-build route.
+
+## Fallback for relocated Shipping code
+
+An unlisted Win64 Shipping UE5.7.4 D3D12 image can use the same Native Fix
+transaction when the discovered functions prove the same contracts. The
+fallback checks the constructor's actual secondary predicate call target,
+the plural renderer's `TArrayView` access, and the viewport Finalize result
+write and ownership transfer. Checks are bounded to the main executable and
+do not introduce an additional signature scan. The existing family copy,
+eye-pair, capture-generation and resource validations still apply.
+
+For a relocated Finalize result, the proven initialized texture getter is
+read without calling an engine virtual. Resource type, device and packed eye
+extent must match before publishing the scene identity. A new allocation
+invalidates that identity. Until the checks succeed, the constructor keeps
+both original eye identities and packed rectangles, and the renderer leaves
+the pair intact. Different engine patches, GDK and Test do not take this
+fallback. The two exact builds still use their original verified routes.

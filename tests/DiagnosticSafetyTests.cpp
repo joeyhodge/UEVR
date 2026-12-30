@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef TRACY_ENABLE
+#include <tracy/Tracy.hpp>
+#endif
+
 #include <spdlog/sinks/base_sink.h>
 #include "utility/Logging.hpp"
 #include "utility/SupportDiagnostics.hpp"
@@ -22,6 +26,8 @@
 #include "SupportHealthTests.hpp"
 #include "SceneStateValidationTests.hpp"
 #include "SceneStateWindowsTests.hpp"
+#include "ValidationThresholdTests.hpp"
+#include "VtableExecutableValidationTests.hpp"
 #include "utility/PostInitValidation.hpp"
 #include "utility/PostInitCodeMemory.hpp"
 // Some backend translation units still include Windows headers without NOMINMAX.
@@ -638,10 +644,18 @@ void test_uobject_allocator_discovery() {
 }
 
 int main() {
+#ifdef TRACY_ENABLE
+    tracy::StartupProfiler();
+    struct StopProfiler {
+        ~StopProfiler() { tracy::ShutdownProfiler(); }
+    } stop_profiler;
+#endif
     pacing_recorder_tests::run(expect);
     support_health_tests::run(expect);
     scene_state_validation_tests::run(expect);
     scene_state_windows_tests::run(expect);
+    validation_threshold_tests::run(expect);
+    vtable_executable_validation_tests::run(expect);
     test_scene_capture_lifecycle();
     test_source_post_init_validation();
     test_opaque_states();

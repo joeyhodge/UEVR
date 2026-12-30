@@ -1,10 +1,13 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
+#include <utility>
 
-// Exact original and Auto-386500 image bodies; fixtures are never executed.
+// Exact image bodies for the observed builds; fixtures are never executed.
 namespace swgr_panini_fixture {
 struct Function { uint32_t rva; std::span<const uint8_t> code; };
 
@@ -242,6 +245,55 @@ inline constexpr std::array<Function, 4> new_{{
     {0x2f231a, new_1},
     {0x2f242a, new_2},
     {0x2f24d2, new_3},
+}};
+
+template<std::size_t N>
+consteval auto relocate(std::array<uint8_t, N> code,
+    std::initializer_list<std::pair<std::size_t, uint32_t>> operands) {
+    for (const auto& [offset, value] : operands) {
+        for (std::size_t i = 0; i < sizeof(value); ++i) {
+            code[offset + i] = static_cast<uint8_t>(value >> (8 * i));
+        }
+    }
+    return code;
+}
+
+// The four Auto-399168 bodies differ from Auto-386500 only in these rel32 operands.
+inline constexpr auto code_399168_0 = relocate(new_0, {
+    {0x20, 0x0a73f5d2}, {0x2e, 0x0a890d38}, {0x34, 0x0a7ec972},
+    {0x53, 0x0a8bf11e}, {0x60, 0x0a890d01}, {0x78, 0x0365d50c},
+    {0x7e, 0x0abd786c}, {0x84, 0x0a7ec922}, {0xa4, 0x0abd781d},
+    {0xb2, 0x0abd7817}, {0xc0, 0x0abd7792}, {0x10e, 0x0a9a91d8},
+    {0x11e, 0x0a9a91b4}, {0x181, 0xffe6846f}, {0x1a6, 0x0a73f44c},
+    {0x1bf, 0x03b94e73}, {0x1c7, 0x0abd76fb}, {0x213, 0x0abd76b7},
+    {0x238, 0x080819a6}, {0x258, 0x0abd7692}, {0x25d, 0x03a89681},
+    {0x263, 0x0abd7686}, {0x271, 0x0a88c3e9}, {0x281, 0x0abd7661},
+    {0x288, 0x0abd7662}, {0x28d, 0x03a895e5}, {0x299, 0x0abd7649},
+    {0x2a3, 0x0a388b79}, {0x2b3, 0x0abd760f}, {0x2bf, 0x0abd7623},
+    {0x2c9, 0x0a37654f}, {0x2d9, 0x0abd75f1}, {0x2e5, 0x0a890a81},
+    {0x2ea, 0x03a895f4}, {0x2f0, 0x0a890a75}, {0x2fc, 0x007d5506},
+    {0x303, 0x0a1e694d}, {0x30b, 0x000567d3}, {0x311, 0x0a890a51},
+    {0x318, 0x0a890a4e}, {0x31d, 0x03a89555}, {0x328, 0x0a8bee4a},
+    {0x335, 0x0a890a2c}, {0x346, 0x042b9a8c}, {0x34d, 0x0a88c30d},
+});
+inline constexpr auto code_399168_1 = relocate(new_1, {
+    {0xe, 0x0a73f28e}, {0x2b, 0xffe6826f}, {0x32, 0x0abd74e2},
+    {0x42, 0x0abd752a}, {0x5d, 0x080815ff}, {0xbc, 0x0a73f1e0}, {0xcf, 0x03b94c0d},
+});
+inline constexpr auto code_399168_2 = relocate(new_2, {
+    {0x12, 0x0a73f17a}, {0x25, 0x0a21a23f}, {0x37, 0x035be519},
+    {0x4b, 0x0a55fbc1}, {0x83, 0x034876cf}, {0x92, 0x0a73f0fa}, {0xa3, 0x03b94b29},
+});
+inline constexpr auto code_399168_3 = relocate(new_3, {
+    {0xe, 0x0a73f0d6}, {0x2b, 0xffe680b7}, {0x32, 0x0abd7342},
+    {0x42, 0x0abd737a}, {0x5d, 0x08081447}, {0xbc, 0x0a73f028}, {0xcf, 0x03b94a55},
+});
+
+inline constexpr std::array<Function, 4> auto_399168{{
+    {0x30e64a, code_399168_0},
+    {0x30e9a0, code_399168_1},
+    {0x30eab0, code_399168_2},
+    {0x30eb58, code_399168_3},
 }};
 
 }

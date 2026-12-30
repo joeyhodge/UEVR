@@ -384,6 +384,12 @@ constexpr bool is_ghosting_bootstrap_allocator_ready(
         : localplayer_post_init_complete;
 }
 
+template <typename IsEligible, typename ReadReady>
+constexpr bool ghosting_bootstrap_ready_when_eligible(IsEligible&& eligible, ReadReady&& read_ready) {
+    // The readiness read can block behind view construction, so recheck eligibility before using it.
+    return eligible() && read_ready() && eligible();
+}
+
 constexpr bool is_dibr_selected(RenderingMethod method) noexcept {
     return method == RenderingMethod::SyntheticDibr ||
         method == RenderingMethod::SyntheticDibrSingleView;

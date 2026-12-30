@@ -11,6 +11,14 @@ template<class Expect> void run(Expect&& expect) {
         expect(s.enabled() == ((mask&15)==15 && !(mask&48) && ((mask&192)==64 || (mask&192)==128)),
             "Dispatch movies require explicit opt-in Native OpenXR and exactly one reviewed RHI");
     }
+    for (unsigned mask=0;mask<512;++mask) {
+        const movie::Scope s{bool(mask&1),bool(mask&2),bool(mask&4),bool(mask&8),bool(mask&16),bool(mask&32),
+            bool(mask&64),bool(mask&128),bool(mask&256)};
+        const bool runtime = bool(mask&4) != bool(mask&256);
+        const bool rhi = bool(mask&64) != bool(mask&128);
+        expect(s.enabled() == ((mask&11)==11 && !(mask&48) && runtime && rhi),
+            "only one actual runtime and RHI can arm an opted-in Native Dispatch layer");
+    }
     expect(movie::contract(movie::image_timestamp,movie::image_size,movie::setter_code,movie::draw_code),"exact Dispatch callback contract accepted");
     expect(!movie::contract(movie::image_timestamp+1,movie::image_size,movie::setter_code,movie::draw_code) &&
         !movie::contract(movie::image_timestamp,movie::image_size-1,movie::setter_code,movie::draw_code),"other executable revisions fail closed");

@@ -24,6 +24,7 @@
 #include "../../VR.hpp"
 #include "../../../utility/Logging.hpp"
 #include "../../../utility/PacingRecorder.hpp"
+#include <utility/TracyProfiling.hpp>
 #include "OpenXR.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../SteamFrameBindings.hpp"
@@ -52,6 +53,7 @@ constexpr auto SLOW_POSE_UPDATE_LOG_THRESHOLD_MS = 10.0;
 constexpr auto STALE_POSE_REFRESH_MIN_AGE_MS = 50LL;
 constexpr auto EVERSPACE2_COHERENT_SUBMIT_LOG_INTERVAL = std::chrono::seconds(2);
 constexpr auto EVERSPACE2_COHERENT_SUBMIT_SUMMARY_INTERVAL = std::chrono::seconds(5);
+constexpr auto NATIVE_FIX_SUBMIT_GUARD_KEY = "OpenXR_GuardNativeFixStereoSubmit";
 
 bool collect_openxr_frame_timing() {
     const auto vr = VR::get();
@@ -506,6 +508,17 @@ void OpenXR::on_draw_ui() {
             this->debug_skip_ui_copy->draw("Skip UI Copy");
             this->debug_disable_depth_submit->draw("Disable Depth Submit");
             this->refresh_stale_pose_before_submit_enabled->draw("Refresh Stale Pose Before Submit");
+            auto guard_enabled = this->guard_native_fix_stereo_submit.load(std::memory_order_relaxed);
+            if (ImGui::Checkbox("Guard Native Fix Stereo Submit (Experimental)", &guard_enabled)) {
+                this->guard_native_fix_stereo_submit.store(guard_enabled, std::memory_order_relaxed);
+            }
+            if (guard_enabled) {
+                ImGui::TextWrapped("D3D12 Native Fix with standard packed OpenXR submission only. Skips one scene frame per "
+                    "recent stale right-eye packet, keeping separate UI layers. Both eyes may briefly lose the scene. "
+                    "Does not run with texture-array submit, async wait, or alternate scene paths.");
+                ImGui::Text("Scene frames withheld: %llu",
+                    static_cast<unsigned long long>(this->native_fix_scene_omissions.load(std::memory_order_relaxed)));
+            }
             ImGui::TreePop();
         }
         
@@ -575,12 +588,15 @@ void OpenXR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     for (IModValue& option : this->options) {
         option.config_load(cfg, set_defaults);
     }
+    this->guard_native_fix_stereo_submit.store(!set_defaults && cfg.get<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY).value_or(false),
+        std::memory_order_relaxed);
 }
 
 void OpenXR::on_config_save(utility::Config& cfg) {
     for (IModValue& option : this->options) {
         option.config_save(cfg);
     }
+    cfg.set<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY, this->guard_native_fix_stereo_submit.load(std::memory_order_relaxed));
 }
 
 void OpenXR::on_pre_render_game_thread(uint32_t frame_count) {
@@ -748,6 +764,7 @@ void OpenXR::clear_frame_synced(const char* reason) {
 }
 
 VRRuntime::Error OpenXR::refresh_stale_pose_before_submit(uint32_t frame_count, const char* caller) {
+    ZoneScopedN("OpenXR/Pose refresh");
     if (this->is_everspace2_coherent_submit_active()) {
         SPDLOG_INFO_ONCE(
             "[Everspace2][OpenXR][coherent-submit] Legacy stale-pose refresh is bypassed; "
@@ -962,7 +979,7 @@ bool OpenXR::recover_focused_stale_frame_loop(const char* caller) {
         const auto begin_frame_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        const auto begin_result = xrBeginFrame(this->session, &frame_begin_info);
+        const auto begin_result = UEVR_TRACY_CALL("OpenXR/xrBeginFrame", xrBeginFrame(this->session, &frame_begin_info));
         if (collect_frame_timing) {
             this->begin_frame_timing.add(std::chrono::steady_clock::now() - begin_frame_start);
         }
@@ -988,7 +1005,7 @@ bool OpenXR::recover_focused_stale_frame_loop(const char* caller) {
         const auto end_frame_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        const auto end_result = xrEndFrame(this->session, &frame_end_info);
+        const auto end_result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
         if (collect_frame_timing) {
             this->end_frame_timing.add(std::chrono::steady_clock::now() - end_frame_start);
         }
@@ -1031,7 +1048,7 @@ XrResult OpenXR::recover_wedged_frame(const char* reason) {
     frame_end_info.layerCount = 0;
     frame_end_info.layers = nullptr;
 
-    const auto result = xrEndFrame(this->session, &frame_end_info);
+    const auto result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
 
     if (result != XR_SUCCESS) {
         spdlog::error("[OpenXR] Recovery xrEndFrame failed ({}): {}", reason, this->get_result_string(result));
@@ -1067,7 +1084,7 @@ bool OpenXR::close_synced_frame_without_layers(const char* reason) {
         const auto begin_frame_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        const auto begin_result = xrBeginFrame(this->session, &frame_begin_info);
+        const auto begin_result = UEVR_TRACY_CALL("OpenXR/xrBeginFrame", xrBeginFrame(this->session, &frame_begin_info));
         if (collect_frame_timing) {
             this->begin_frame_timing.add(std::chrono::steady_clock::now() - begin_frame_start);
         }
@@ -1095,7 +1112,7 @@ bool OpenXR::close_synced_frame_without_layers(const char* reason) {
     const auto end_frame_start = collect_frame_timing
         ? std::chrono::steady_clock::now()
         : std::chrono::steady_clock::time_point{};
-    const auto result = xrEndFrame(this->session, &frame_end_info);
+    const auto result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
     if (collect_frame_timing) {
         this->end_frame_timing.add(std::chrono::steady_clock::now() - end_frame_start);
     }
@@ -1263,6 +1280,7 @@ void OpenXR::fail_native_wait_only(uevr::openxr_wait::Reservation request) {
 }
 
 VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, SyncFrameCallsite callsite) {
+    ZoneScopedN("OpenXR/Frame synchronization");
     std::scoped_lock _{sync_mtx};
     if (native_wait_only_handoff.faulted()) { return VRRuntime::Error::UNSPECIFIED; }
     return uevr::openxr_wait::guarded_wait(native_wait_only_handoff, [&]() -> VRRuntime::Error {
@@ -1345,7 +1363,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
     pacing_wait.data().runtime_id = diagnostic_id;
     pacing_wait.data().callsite = static_cast<uint32_t>(callsite);
     const auto wait_frame_start = std::chrono::steady_clock::now();
-    auto result = xrWaitFrame(this->session, &frame_wait_info, &local_frame_state);
+    auto result = UEVR_TRACY_CALL("OpenXR/xrWaitFrame", xrWaitFrame(this->session, &frame_wait_info, &local_frame_state));
     const auto wait_frame_end = std::chrono::steady_clock::now();
     const auto wait_frame_duration = wait_frame_end - wait_frame_start;
     pacing_wait.data().start_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1461,6 +1479,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
 }
 
 VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_count) {
+    ZoneScopedN("OpenXR/Update poses");
     if (native_wait_only_handoff.faulted()) { return VRRuntime::Error::UNSPECIFIED; }
     // A delayed/cancelled queued worker must not let the next pose use the old
     // clock. A normal consumer may complete its reserved wait under the SAME
@@ -1634,7 +1653,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     view_locate_info.space = this->view_space;
 
     const auto view_locate_start = std::chrono::steady_clock::now();
-    auto result = xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data());
+    auto result = UEVR_TRACY_CALL("OpenXR/xrLocateViews", xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data()));
     view_locate_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - view_locate_start}.count();
 
     if (result != XR_SUCCESS) {
@@ -1648,7 +1667,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     view_locate_info.space = this->stage_space;
 
     const auto stage_locate_start = std::chrono::steady_clock::now();
-    result = xrLocateViews(this->session, &view_locate_info, &this->stage_view_state, (uint32_t)this->stage_views.size(), &view_count, this->stage_views.data());
+    result = UEVR_TRACY_CALL("OpenXR/xrLocateViews", xrLocateViews(this->session, &view_locate_info, &this->stage_view_state, (uint32_t)this->stage_views.size(), &view_count, this->stage_views.data()));
     stage_locate_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - stage_locate_start}.count();
 
     if (result != XR_SUCCESS) {
@@ -1666,7 +1685,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     }
 
     const auto space_locate_start = std::chrono::steady_clock::now();
-    result = xrLocateSpace(this->view_space, this->stage_space, display_time, &this->view_space_location);
+    result = UEVR_TRACY_CALL("OpenXR/xrLocateSpace", xrLocateSpace(this->view_space, this->stage_space, display_time, &this->view_space_location));
     space_locate_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - space_locate_start}.count();
 
     if (result != XR_SUCCESS) {
@@ -1697,7 +1716,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     for (auto i = 0; i < this->hands.size(); ++i) {
         auto& hand = this->hands[i];
         hand.aim_location.next = &hand.aim_velocity;
-        result = xrLocateSpace(hand.aim_space, this->stage_space, display_time, &hand.aim_location);
+        result = UEVR_TRACY_CALL("OpenXR/xrLocateSpace", xrLocateSpace(hand.aim_space, this->stage_space, display_time, &hand.aim_location));
 
         if (result != XR_SUCCESS) {
             spdlog::error("[VR] xrLocateSpace for hand space failed: {}", this->get_result_string(result));
@@ -1714,7 +1733,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         this->aim_matrices[i][3] = Vector4f{*(Vector3f*)&hand.aim_location.pose.position, 1.0f};
 
         hand.grip_location.next = &hand.grip_velocity;
-        result = xrLocateSpace(hand.grip_space, this->stage_space, display_time, &hand.grip_location);
+        result = UEVR_TRACY_CALL("OpenXR/xrLocateSpace", xrLocateSpace(hand.grip_space, this->stage_space, display_time, &hand.grip_location));
 
         if (result != XR_SUCCESS) {
             spdlog::error("[VR] xrLocateSpace for hand space failed: {}", this->get_result_string(result));
@@ -3771,6 +3790,7 @@ void OpenXR::save_bindings(const std::string& interaction_profile) {
 }
 
 XrResult OpenXR::begin_frame(const char* caller) {
+    ZoneScopedN("OpenXR/Begin frame");
     std::scoped_lock _{sync_mtx};
 
     this->trace_begin_frame_request(caller);
@@ -3798,7 +3818,7 @@ XrResult OpenXR::begin_frame(const char* caller) {
     pacing_begin.data().runtime_id = diagnostic_id;
     pacing_begin.data().wait_sequence = last_wait_trace_sequence;
     pacing_begin.data().display_time = frame_state.predictedDisplayTime;
-    auto result = xrBeginFrame(this->session, &frame_begin_info);
+    auto result = UEVR_TRACY_CALL("OpenXR/xrBeginFrame", xrBeginFrame(this->session, &frame_begin_info));
     pacing_begin.finish(static_cast<int32_t>(result));
     if (collect_frame_timing) {
         this->begin_frame_timing.add(std::chrono::steady_clock::now() - begin_frame_start);
@@ -3817,7 +3837,7 @@ XrResult OpenXR::begin_frame(const char* caller) {
         const auto retry_begin_frame_start = collect_frame_timing
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        result = xrBeginFrame(this->session, &frame_begin_info);
+        result = UEVR_TRACY_CALL("OpenXR/xrBeginFrame", xrBeginFrame(this->session, &frame_begin_info));
         if (collect_frame_timing) {
             this->begin_frame_timing.add(std::chrono::steady_clock::now() - retry_begin_frame_start);
         }
@@ -3852,7 +3872,7 @@ XrResult OpenXR::begin_frame(const char* caller) {
             frame_end_info.layerCount = 0;
             frame_end_info.layers = nullptr;
 
-            const auto end_result = xrEndFrame(this->session, &frame_end_info);
+            const auto end_result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
             this->frame_began = false;
             this->clear_frame_synced("startup_empty_frame");
             ++this->forced_frame_recovery_count;
@@ -3882,7 +3902,8 @@ void OpenXR::note_native_array_copy(bool success) {
 }
 
 XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth,
-    PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie) {
+    PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene) {
+    ZoneScopedN("OpenXR/End frame and layers");
     std::scoped_lock _{sync_mtx};
     if (packed_stereo) { packed_stereo->submitted = false; }
     if (native_wait_only_handoff.faulted()) { last_dispatch_movie={}; return XR_ERROR_SESSION_NOT_READY; }
@@ -3908,7 +3929,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
     auto vr = VR::get();
     const auto is_afr = vr->is_using_afr();
-    const bool movie_eligible=(dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
+    const bool movie_eligible=!omit_native_fix_scene &&
+        (dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
         !is_afr && !vr->is_stereo_emulation_enabled() &&
         vr->is_using_native_stereo() && !vr->is_using_2d_screen();
     constexpr auto movie_index=static_cast<uint32_t>(SwapchainIndex::DISPATCH_MOVIE);
@@ -3988,6 +4010,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // the runtime would reproject with. Leave depth out rather than mislead it.
     if (FFakeStereoRenderingHook::is_quad_view_active()) { has_depth = false; }
     const auto debug_submit_empty = this->debug_submit_empty_frame->value();
+    const bool keep_independent_ui = omit_native_fix_scene && !debug_submit_empty &&
+        pipelined_frame_state.shouldRender == XR_TRUE && pipelined_stage_views.size() == 2;
 
     if (pipelined_stage_views.empty()) {
         spdlog::warn("[VR] No stage views to submit");
@@ -4004,7 +4028,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     // Dummy projection layers for Virtual Desktop. If we don't do this, timewarp does not work correctly on VD.
     // the reasoning from ggodin (VD dev) is that VD composites all layers using the top layer's pose (apparently)
     // I am actually not sure why this fixes the issue, but it does. and even makes the SteamVR overlay work completely fine.
-    const auto should_push_dummy = this->push_dummy_projection == true && 
+    const auto should_push_dummy = !omit_native_fix_scene && this->push_dummy_projection == true &&
                                    !pipelined_stage_views.empty() && 
                                    this->ever_submitted == true;
 
@@ -4045,7 +4069,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto scene = swapchains.find((uint32_t)SwapchainIndex::DOUBLE_WIDE);
         return scene != swapchains.end() && scene->second.handle == packed_stereo->color_swapchain;
     };
-    if (packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty()) {
+    if (!omit_native_fix_scene && packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty()) {
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
 
@@ -4245,6 +4269,9 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 reinterpret_cast<XrCompositionLayerQuad*>(l)->subImage.swapchain == movie->second.handle) { continue; }
             layers.push_back(l);
         }
+    } else if (keep_independent_ui) {
+        // The scene and its depth are not a valid pair. Keep the separate Slate/overlay layers.
+        layers.assign(quad_layers.begin(), quad_layers.end());
     } else if (debug_submit_empty) {
         SPDLOG_INFO_EVERY_N_SEC(
             2,
@@ -4280,8 +4307,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().runtime_id = diagnostic_id;
     pacing_end.data().wait_sequence = last_wait_trace_sequence;
     pacing_end.data().display_time = frame_end_info.displayTime;
-    auto result = xrEndFrame(this->session, &frame_end_info);
+    auto result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
     pacing_end.finish(static_cast<int32_t>(result));
+    if (keep_independent_ui && result == XR_SUCCESS) {
+        const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;
+        SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][Native Fix Submit Guard] Withheld scene after stale right-eye packet; UI layers={} total={}",
+            layers.size(), count);
+    }
     const auto* submitted_quad=held_movie ? &last_dispatch_movie.quad : fresh_movie;
     const bool movie_presented=result == XR_SUCCESS && submitted_quad &&
         std::find(layers.begin(),layers.end(),reinterpret_cast<const XrCompositionLayerBaseHeader*>(submitted_quad)) != layers.end();

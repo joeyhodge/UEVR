@@ -42,7 +42,9 @@
 #include "pluginloader/FRenderTargetPoolHook.hpp"
 #include "pluginloader/FRHITexture2DFunctions.hpp"
 #include "pluginloader/FUObjectArrayFunctions.hpp"
+#include "pluginloader/ModCapabilities.hpp"
 #include "pluginloader/UScriptStructFunctions.hpp"
+#include "vr/SatisfactoryRuntime.hpp"
 
 #include "LuaLoader.hpp"
 #include "UObjectHook.hpp"
@@ -1467,7 +1469,7 @@ void set_decoupled_pitch_enabled(bool enabled) {
 
 // TODO: Optimize this with a map
 void set_mod_value(const char* key, const char* value) {
-    if (key == nullptr || value == nullptr) {
+    if (key == nullptr || value == nullptr || mod_capabilities::is_read_only(key)) {
         return;
     }
 
@@ -1485,6 +1487,14 @@ void set_mod_value(const char* key, const char* value) {
 
 void get_mod_value(const char* key, char* out_value, unsigned int max_size) {
     if (key == nullptr || out_value == nullptr || max_size == 0) {
+        return;
+    }
+
+    if (mod_capabilities::read_if_known(key, out_value, max_size, [] {
+        // Report eligibility before a profile enables Native Fix.
+        return g_framework != nullptr && g_framework->is_dx12() &&
+            satisfactory::use_modular_renderer(satisfactory::is_current_runtime(), true, true);
+    })) {
         return;
     }
 

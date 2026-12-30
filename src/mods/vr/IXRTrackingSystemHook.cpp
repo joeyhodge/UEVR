@@ -1,3 +1,4 @@
+#include "UECompatibility.hpp"
 #include "utility/NascarHookCompatibility.hpp"
 #include <algorithm>
 #include <array>
@@ -366,6 +367,10 @@ bool write_payday3_control_rotation_property(sdk::APlayerController* controller,
 }
 
 detail::IXRTrackingSystemVT& get_tracking_system_vtable(std::optional<std::string> version_override = std::nullopt) {
+    if (!version_override && uevr::compat::get().version.major == 6) {
+        return uevr::compat::get().xr_layout == uevr::compat::XRLayout::UE60
+            ? static_cast<detail::IXRTrackingSystemVT&>(ue5_8::IXRTrackingSystemVT::get()) : detail::IXRTrackingSystemVT::get();
+    }
     if (sdk::ue59::is_runtime()) {
         return sdk::ue59::reviewed_runtime() ? static_cast<detail::IXRTrackingSystemVT&>(ue5_9::IXRTrackingSystemVT::get()) : detail::IXRTrackingSystemVT::get();
     }
@@ -476,6 +481,10 @@ detail::IXRTrackingSystemVT& get_tracking_system_vtable(std::optional<std::strin
 
 
 detail::IXRCameraVT& get_camera_vtable(std::optional<std::string> version_override = std::nullopt) {
+    if (!version_override && uevr::compat::get().version.major == 6) {
+        return uevr::compat::get().xr_layout == uevr::compat::XRLayout::UE60
+            ? static_cast<detail::IXRCameraVT&>(ue5_8::IXRCameraVT::get()) : detail::IXRCameraVT::get();
+    }
     if (sdk::ue59::is_runtime()) {
         return sdk::ue59::reviewed_runtime() ? static_cast<detail::IXRCameraVT&>(ue5_9::IXRCameraVT::get()) : detail::IXRCameraVT::get();
     }
@@ -581,6 +590,10 @@ detail::IXRCameraVT& get_camera_vtable(std::optional<std::string> version_overri
 }
 
 detail::IHeadMountedDisplayVT& get_hmd_vtable(std::optional<std::string> version_override = std::nullopt) {
+    if (!version_override && uevr::compat::get().version.major == 6) {
+        return uevr::compat::get().xr_layout == uevr::compat::XRLayout::UE60
+            ? static_cast<detail::IHeadMountedDisplayVT&>(ue5_8::IHeadMountedDisplayVT::get()) : detail::IHeadMountedDisplayVT::get();
+    }
     if (sdk::ue59::is_runtime()) {
         return sdk::ue59::reviewed_runtime() ? static_cast<detail::IHeadMountedDisplayVT&>(ue5_9::IHeadMountedDisplayVT::get()) : detail::IHeadMountedDisplayVT::get();
     }
@@ -1341,6 +1354,7 @@ IXRTrackingSystemHook::IXRTrackingSystemHook(FFakeStereoRenderingHook* stereo_ho
 }
 
 void IXRTrackingSystemHook::pre_initialize() {
+    if (sdk::get_engine_version().is_unvalidated_ue6()) { return; }
     SPDLOG_INFO("IXRTrackingSystemHook::pre_initialize");
 
     for (auto i = 0; i < m_xrtracking_vtable.size(); ++i) {
@@ -1403,7 +1417,7 @@ void IXRTrackingSystemHook::pre_initialize() {
 
     const auto version = sdk::get_file_version_info();
     const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
-    
+
     try {
         const auto first_half = std::stoi(str_version.substr(0, str_version.find('.')));
         const auto second_half = std::stoi(str_version.substr(str_version.find('.') + 1, str_version.size() - 1));

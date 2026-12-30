@@ -341,6 +341,10 @@ Framework::Framework(HMODULE framework_module)
     // Keep immediate flushing for actual errors only.
     spdlog::flush_on(spdlog::level::err);
     spdlog::info("UnrealVR entry");
+#ifdef TRACY_ENABLE
+    spdlog::info("Tracy 0.15.1 diagnostic backend: on-demand, localhost only, CPU zones");
+    TracyAppInfo("UEVR " UEVR_COMMIT_HASH, sizeof("UEVR " UEVR_COMMIT_HASH) - 1);
+#endif
     spdlog::info("Commit hash: {}", UEVR_COMMIT_HASH);
     spdlog::info("UESDK commit: {} (tracked changes: UEVR={}, UESDK={})",
         UEVR_UESDK_COMMIT_HASH, UEVR_TRACKED_DIRTY, UEVR_UESDK_TRACKED_DIRTY);

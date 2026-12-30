@@ -1,0 +1,53 @@
+name: Tracy Diagnostic Build
+on: workflow_dispatch
+permissions:
+  contents: read
+env:
+  BUILD_TYPE: Release
+jobs:
+  tracy-diagnostic:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          submodules: recursive
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Configure separate profiling build
+        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build-tracy -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=ON -DUEVR_BUILD_COMPATIBILITY_TESTS=ON
+
+      - name: Build profiler lifecycle tests
+        run: cmake --build ${{github.workspace}}/build-tracy --config ${{env.BUILD_TYPE}} --target tracy-profiling-tests diagnostic-safety-tests
+
+      - name: Test profiling lifecycle and SDK smoke tests
+        run: ctest --test-dir ${{github.workspace}}/build-tracy -C ${{env.BUILD_TYPE}} -R "^(tracy-profiling-tests|diagnostic-safety-tests)$" --output-on-failure --no-tests=error
+
+      - name: Build diagnostic backend
+        run: cmake --build ${{github.workspace}}/build-tracy --config ${{env.BUILD_TYPE}} --target uevr
+
+      - name: Label diagnostic artifacts
+        shell: pwsh
+        run: |
+          $dir = Join-Path '${{github.workspace}}' 'build-tracy/bin/uevr'
+          $pair = Get-Item -LiteralPath (Join-Path $dir 'UEVRBackend.dll'),(Join-Path $dir 'UEVRBackend.pdb')
+          [ordered]@{
+              revision = '${{github.sha}}'
+              tracy = '0.15.1'
+              profiling = 'on-demand, localhost-only CPU zones'
+              files = @($pair | ForEach-Object { @{ name = $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash } })
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dir 'tracy-build.json') -Encoding utf8
+
+      - name: Upload diagnostic-only backend
+        uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8
+        with:
+          name: uevr-tracy-diagnostic-${{github.sha}}
+          path: |
+            ${{github.workspace}}/build-tracy/bin/uevr/UEVRBackend.dll
+            ${{github.workspace}}/build-tracy/bin/uevr/UEVRBackend.pdb
+            ${{github.workspace}}/build-tracy/bin/uevr/openvr_api.dll
+            ${{github.workspace}}/build-tracy/bin/uevr/tracy-build.json
+            ${{github.workspace}}/build-tracy/bin/uevr/support/*
+          if-no-files-found: error

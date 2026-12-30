@@ -49,18 +49,34 @@ constexpr bool matches_accessor(std::span<const uint8_t> code, const std::array<
     return true;
 }
 
+// The UE6 Shipping resource grew a pointer before FRenderTarget, not
+// before TextureRHI or the size fields. Never try both shapes on a miss.
+enum class Shape : uint8_t { stock, ue6_glory };
+constexpr uintptr_t target_offset(Shape shape) {
+    return shape == Shape::ue6_glory ? 0x48 : render_target_offset;
+}
+constexpr uintptr_t resource_owner_offset(Shape shape) {
+    return shape == Shape::ue6_glory ? 0x88 : owner_offset;
+}
+constexpr uintptr_t target_texture_offset(Shape shape) {
+    return shape == Shape::ue6_glory ? 0x50 : render_target_texture_offset;
+}
+
 struct Resource {
     uintptr_t private_resource_offset{};
     uintptr_t resource{};
     uintptr_t rhi_texture{};
     size_t owner_size{};
+    Shape shape{Shape::stock};
+    constexpr uintptr_t target_offset() const { return ue58_owned_ui::target_offset(shape); }
     bool operator==(const Resource&) const = default;
 };
 
 // Recognize the owned resource before InitRHI finishes. Once recognized, a
 // missing RT mirror/RHI/device is a retry, not permission to run a broad scan.
 template <typename Read, typename ValidateLayout>
-bool recognizes_resource(uintptr_t owner, size_t owner_size, const Read& read, const ValidateLayout& validate_layout) {
+bool recognizes_resource(uintptr_t owner, size_t owner_size, const Read& read, const ValidateLayout& validate_layout,
+    Shape shape = Shape::stock) {
     if (owner == 0 || owner_size < 2 * sizeof(uintptr_t) || owner_size > max_owner_size ||
         owner > (std::numeric_limits<uintptr_t>::max)() - owner_size)
     {
@@ -73,7 +89,7 @@ bool recognizes_resource(uintptr_t owner, size_t owner_size, const Read& read, c
         }
         if (resource != 0 && (resource % alignof(uintptr_t)) == 0 &&
             resource <= (std::numeric_limits<uintptr_t>::max)() - resource_size &&
-            read(resource + owner_offset, actual_owner) && actual_owner == owner && validate_layout(resource))
+            read(resource + resource_owner_offset(shape), actual_owner) && actual_owner == owner && validate_layout(resource))
         {
             return true;
         }
@@ -99,9 +115,9 @@ bool resource_matches(uintptr_t owner, const Resource& expected, uint32_t width,
     uint32_t actual_width{}, actual_height{};
     return read(owner + offset, resource) && resource == expected.resource &&
         read(owner + offset + sizeof(uintptr_t), rt_resource) && rt_resource == resource &&
-        read(resource + owner_offset, actual_owner) && actual_owner == owner &&
+        read(resource + resource_owner_offset(expected.shape), actual_owner) && actual_owner == owner &&
         read(resource + texture_rhi_offset, rhi) && rhi == expected.rhi_texture &&
-        read(resource + render_target_texture_offset, target_rhi) && target_rhi == rhi &&
+        read(resource + target_texture_offset(expected.shape), target_rhi) && target_rhi == rhi &&
         read(resource + width_offset, actual_width) && actual_width == width &&
         read(resource + height_offset, actual_height) && actual_height == height;
 }
@@ -109,7 +125,7 @@ bool resource_matches(uintptr_t owner, const Resource& expected, uint32_t width,
 template <typename Read, typename Validate>
 std::optional<Resource> find_resource(
     uintptr_t owner, size_t owner_size, uint32_t width, uint32_t height,
-    const Read& read, const Validate& validate) {
+    const Read& read, const Validate& validate, Shape shape = Shape::stock) {
     if (owner == 0 || owner_size < 2 * sizeof(uintptr_t) || owner_size > max_owner_size ||
         owner > (std::numeric_limits<uintptr_t>::max)() - owner_size ||
         width == 0 || height == 0 || width > 65536 || height > 65536)
@@ -131,9 +147,9 @@ std::optional<Resource> find_resource(
 
         uintptr_t actual_owner{}, rhi{}, target_rhi{};
         uint32_t actual_width{}, actual_height{};
-        if (!read(resource + owner_offset, actual_owner) || actual_owner != owner ||
+        if (!read(resource + resource_owner_offset(shape), actual_owner) || actual_owner != owner ||
             !read(resource + texture_rhi_offset, rhi) || rhi == 0 ||
-            !read(resource + render_target_texture_offset, target_rhi) || target_rhi != rhi ||
+            !read(resource + target_texture_offset(shape), target_rhi) || target_rhi != rhi ||
             !read(resource + width_offset, actual_width) || actual_width != width ||
             !read(resource + height_offset, actual_height) || actual_height != height ||
             !validate(resource, rhi))
@@ -143,7 +159,7 @@ std::optional<Resource> find_resource(
         if (result) {
             return std::nullopt; // Ambiguous owner fields must not publish an offset.
         }
-        result = Resource{offset, resource, rhi, owner_size};
+        result = Resource{offset, resource, rhi, owner_size, shape};
     }
     return result;
 }

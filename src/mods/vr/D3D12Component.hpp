@@ -23,8 +23,12 @@
 #include "d3d12/TextureContext.hpp"
 #include "d3d12/QuadViewCompositor.hpp"
 #include "DispatchMovieOpenXR.hpp"
+#include "DesktopSpectator.hpp"
 #include "Stalker2NativeD3D12.hpp"
+#include "OpenVRPoseIdentity.hpp"
 #include "NativeOpenXRArrayPolicy.hpp"
+#include "GalacticRacerOpenVRUI.hpp"
+#include "DuneWorldOffMenu.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -56,6 +60,18 @@ public:
     auto& openxr() { return m_openxr; }
     const auto& openxr() const { return m_openxr; }
     auto& get_openvr_ui_tex() { return m_openvr.ui_tex; }
+    bool openvr_ui_suppressed() const { return m_openvr_ui_suppressed.load(std::memory_order_acquire); }
+    bool openvr_ui_uses_verified_extent() const { return m_openvr_ui_verified_extent.load(std::memory_order_acquire); }
+    ID3D12CommandQueue* openvr_ui_verified_queue() const { return m_openvr_slate_queue.Get(); }
+
+    struct SwgrOpenVRSlateView {
+        ID3D12Resource* texture{};
+        ID3D12CommandQueue* queue{};
+        uevr::swgr::openvr_ui::Extent size{};
+        uint64_t generation{};
+    };
+    static bool uses_swgr_openvr_slate(const VR* vr);
+    std::optional<SwgrOpenVRSlateView> get_swgr_openvr_slate(const VR* vr) const;
 
     struct HitchFrameSnapshot {
         bool initialized{};
@@ -107,14 +123,15 @@ private:
         std::optional<DirectX::SpriteBatchPipelineStateDescription> pd = std::nullopt
     );
 
-    void draw_spectator_view(
-        ID3D12GraphicsCommandList* command_list,
+    bool draw_spectator_view(
+        d3d12::CommandContext& commands,
         bool is_right_eye_frame,
-        d3d12::TextureContext* game_tex_override = nullptr,
-        std::optional<D3D12_RESOURCE_STATES> game_tex_state = std::nullopt,
-        bool prefer_left_eye = false,
-        bool source_is_single_eye = false,
-        d3d12::TextureContext* ui_tex_override = nullptr);
+        d3d12::TextureContext& game_tex,
+        uevr::desktop_spectator::Source scene,
+        d3d12::TextureContext* ui_tex_override = nullptr,
+        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt);
+    void release_retired_spectator_capture_reads();
+    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
     bool carry_forward_spectator_backbuffer();
     bool ensure_ue58_spectator_texture(ID3D12Device* device, ID3D12Resource* source);
     void reset_ue58_converted_ui_textures(bool reset_sources = true);
@@ -127,6 +144,10 @@ private:
         DXGI_FORMAT view_format);
     void mark_ue58_converted_ui_slot_consumed(uint32_t slot_index);
     void wait_for_ue58_slate_ui_consumers();
+    bool record_openvr_slate_conversion(ID3D12Device* device, ID3D12Resource* source,
+        d3d12::CommandContext& commands, float invert_alpha);
+    bool openvr_slate_consumers_retired();
+    bool retire_openvr_guarded_slate(VR* vr);
     void clear_backbuffer();
     bool ensure_2d_screen_textures(ID3D12Device* device, const D3D12_RESOURCE_DESC& base_desc);
     bool ensure_halo_electra_quad_source_texture(ID3D12Device* device, uint64_t width, uint32_t height);
@@ -151,7 +172,7 @@ private:
     bool ensure_dune_hmd_mono_scene_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& source_desc);
     d3d12::TextureContext* render_dune_hmd_mono_scene_texture(
         ID3D12Device* device,
-        D3D12_RESOURCE_STATES source_state);
+        D3D12_RESOURCE_STATES source_state, bool packed_source = false);
 
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
@@ -184,6 +205,14 @@ private:
     void log_frame_timing_stats_if_needed(VR* vr);
     void log_openxr_swapchain_recreate(VR* vr, uint32_t reasons, uint32_t new_depth_width = 0, uint32_t new_depth_height = 0);
 
+    struct SpectatorCaptureRead {
+        ComPtr<ID3D12Fence> fence{};
+        ComPtr<ID3D12Resource> source{};
+        ComPtr<ID3D12DescriptorHeap> srv{};
+        uint64_t completion{};
+    };
+    // Keep pending reads alive until after the command contexts are destroyed.
+    std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
     std::chrono::steady_clock::time_point m_last_on_frame{};
@@ -200,6 +229,14 @@ private:
     uevr::stalker2_native::PairCache m_stalker2_pair_cache{};
     bool m_stalker2_pair_was_enabled{};
     uint64_t m_stalker2_established_epoch{};
+    struct StalkerOpenVRPair {
+        uevr::stalker2_native::PairValidity validity{};
+        uevr::openvr_pose::StereoSnapshot optics{};
+        std::shared_ptr<const void> packet;
+        size_t slot{};
+    } m_stalker2_openvr_pair{};
+    bool m_stalker2_openvr_was_enabled{};
+    uint64_t m_stalker2_openvr_established_epoch{};
 
     d3d12::TextureContext m_game_ui_tex{};
     static constexpr uint32_t UE58_CONVERTED_UI_SLOT_COUNT = 3;
@@ -230,6 +267,8 @@ private:
     bool m_ue58_dedicated_ui_spectator_valid{};
     d3d12::TextureContext m_scene_capture_tex{};
     uint64_t m_scene_capture_generation{};
+    uint64_t m_last_native_fix_guarded_serial{};
+    uint64_t m_last_openvr_native_fix_guarded_serial{};
     uint32_t m_scene_capture_width{};
     uint32_t m_scene_capture_height{};
     d3d12::TextureContext m_shf_mono_scene_tex{};
@@ -248,6 +287,8 @@ private:
     uint64_t m_dune_hmd_mono_scene_width{};
     uint32_t m_dune_hmd_mono_scene_height{};
     DXGI_FORMAT m_dune_hmd_mono_scene_format{DXGI_FORMAT_UNKNOWN};
+    ComPtr<ID3D12Resource> m_openvr_dune_expand_source;
+    ComPtr<ID3D12DescriptorHeap> m_openvr_dune_expand_srv;
     std::array<d3d12::TextureContext, 2> m_2d_screen_tex{};
     std::vector<std::unique_ptr<d3d12::TextureContext>> m_backbuffer_textures{};
     bool m_skip_spectator_view_for_volatile_external_rt{};
@@ -258,13 +299,74 @@ private:
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_game_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_sw_zero_company_scene_conversion_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_ui_batch_alpha_invert{};
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_ue60_ui_alpha_root{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ue60_ui_alpha_pso{};
 
     ID3D12Resource* m_last_checked_native{nullptr};
     std::atomic_uint64_t m_stupid_never_dies_openvr_ui_resize_pending{};
+    // Converted Slate and its SRV are consumed only by the OpenVR UI command list.
+    d3d12::TextureContext m_openvr_slate_source{};
+    d3d12::TextureContext m_openvr_converted_ui{};
+    bool m_openvr_guarded_slate_used{};
+    ComPtr<ID3D12CommandQueue> m_openvr_slate_queue;
+    ComPtr<ID3D12Fence> m_openvr_slate_retire_fence;
+    std::atomic_bool m_openvr_ui_suppressed{};
+    std::atomic_bool m_openvr_ui_verified_extent{};
+    std::atomic_uint64_t m_openvr_ui_resize_pending{};
+
+    bool prepare_swgr_openvr_slate(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue,
+        uevr::swgr::openvr_ui::Extent size);
+    struct {
+        ComPtr<ID3D12Resource> texture;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Device> device;
+        D3D12_RESOURCE_DESC desc{};
+        uevr::swgr::openvr_ui::Source copied{};
+        ComPtr<ID3D12Resource> copy_source;
+        ComPtr<ID3D12DescriptorHeap> copy_source_srv;
+        ComPtr<ID3D12Fence> copy_fence;
+        uint64_t copy_completion{};
+        ComPtr<ID3D12Fence> retire_fence;
+        std::chrono::steady_clock::time_point retry_after{};
+    } m_swgr_openvr_slate;
+
+    bool prepare_openvr_black(ID3D12Device* device, ID3D12CommandQueue* queue);
+    bool submit_openvr_movie(VR* vr, ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* source,
+        D3D12_RESOURCE_STATES source_state, uint32_t width, uint32_t height, const uevr::dispatch_movie::Frame* dispatch = nullptr,
+        const uevr::dune_menu::Observation* menu = nullptr);
+    struct {
+        d3d12::TextureContext picture;
+        d3d12::TextureContext black;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Device> device;
+        ComPtr<ID3D12Resource> source;
+        ComPtr<ID3D12Fence> retire_fence;
+        std::chrono::steady_clock::time_point retry_after{};
+        bool faulted{};
+    } m_openvr_cinematic;
 
     // Mimicking what OpenXR does.
     struct OpenVR {
         OpenVR(D3D12Component* p) : parent{p} {}
+
+        struct EyeInput {
+            ID3D12Resource* source{};
+            D3D12_RESOURCE_STATES state{};
+            bool packed{};
+            bool second_half{};
+        };
+        bool copy_verified(ID3D12Device* device, ID3D12CommandQueue* queue,
+            const EyeInput& left, const EyeInput& right);
+        bool bind_verified_queue(ID3D12Device* device, ID3D12CommandQueue* queue);
+        bool retire_verified_copies();
+        void reset_verified_copies();
+        struct ReadLease {
+            ComPtr<ID3D12Resource> first;
+            ComPtr<ID3D12Resource> second;
+        };
+        std::array<ReadLease, 3> verified_left_reads{}, verified_right_reads{};
+        ComPtr<ID3D12CommandQueue> verified_queue;
+        ComPtr<ID3D12Fence> verified_retire_fence;
         
         d3d12::TextureContext& get_left() {
             auto& ctx = this->left_eye_tex[this->texture_counter % left_eye_tex.size()];

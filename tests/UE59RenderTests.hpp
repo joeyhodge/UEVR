@@ -7,11 +7,223 @@
 #include "mods/vr/CompatibilityPolicy.hpp"
 #include "mods/vr/UE59ViewExtension.hpp"
 #include "mods/vr/UE59NativeFix.hpp"
+#include "mods/vr/UE59PlanarReflection.hpp"
+#include "mods/vr/UE59D3D12PresentState.hpp"
 
 namespace ue59_render_tests {
 template<class Expect> void run(Expect&& expect) {
     namespace ui = uevr::ue59_slate;
     using namespace uevr::vr_compatibility;
+    {
+        namespace state = uevr::ue59_present_state;
+        const auto& development = state::texture_layouts[0];
+        const auto& shipping = state::texture_layouts[1];
+        constexpr std::array<uint8_t, 5> dev_setter{0x48, 0x89, 0x51, 0x20, 0xc3}, ship_setter{0x48, 0x89, 0x51, 0x18, 0xc3};
+        constexpr std::array<uint8_t, state::getter_code_size> dev_getter{
+            0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x81, 0x90, 0x01, 0, 0,
+            0x33, 0xdb, 0x48, 0x85, 0xc0, 0x74, 0x09, 0x48, 0x8b, 0x58, 0x20, 0x48, 0x85, 0xdb, 0x75, 0x21,
+            0x48, 0x8b, 0x01, 0xff, 0x50, 0x48, 0x48, 0x85, 0xc0, 0x74, 0x16,
+            0x48, 0x8b, 0x80, 0x90, 0x01, 0, 0, 0x48, 0x85, 0xc0, 0x74, 0x0a, 0x48, 0x8b, 0x40, 0x20,
+            0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3, 0x48, 0x8b, 0xc3, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3};
+        auto ship_getter = dev_getter;
+        ship_getter[9] = ship_getter[43] = 0xd0;
+        ship_getter[10] = ship_getter[44] = 0;
+        ship_getter[34] = 0x38;
+        expect(state::matches_texture_layout(development, dev_setter, dev_getter) &&
+            state::matches_texture_layout(shipping, ship_setter, ship_getter) &&
+            !state::matches_texture_layout(development, ship_setter, ship_getter) &&
+            !state::matches_texture_layout(shipping, dev_setter, ship_getter) &&
+            !state::matches_texture_layout(development, dev_setter, ship_getter),
+            "UE5.9 Development and Shipping require their own tracked-access setter AND native resource getter");
+        for (size_t i = 0; i < dev_getter.size(); ++i) {
+            auto changed = dev_getter;
+            changed[i] ^= 0x80;
+            expect(!state::matches_texture_layout(development, dev_setter, changed),
+                "a changed UE5.9 getter cannot authorize an RHI layout");
+            expect(!state::matches_texture_layout(development, dev_setter, std::span{dev_getter}.first(i)),
+                "a truncated UE5.9 getter cannot authorize an RHI layout");
+        }
+        expect(state::tracked_present({2, 1}) && !state::tracked_present({2, 2}) &&
+            !state::tracked_present({2, 3}) && !state::tracked_present({2 | (1 << 16), 1}),
+            "only exact graphics PRESENT access is accepted");
+
+        constexpr uintptr_t begin = 0x140000000;
+        constexpr std::array<uint8_t, 20> dev_present{0x48, 0x8b, 0x8b, 0xb0, 0, 0, 0,
+            0x44, 0x8b, 0xc7, 0x8b, 0xd6, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40, 0x8b, 0xf8};
+        constexpr std::array<uint8_t, 20> ship_present{0x48, 0x8b, 0x8f, 0xa0, 0, 0, 0,
+            0x44, 0x8b, 0xc3, 0x8b, 0xd6, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x40, 0x48, 0x8b};
+        auto wrong_present = dev_present;
+        wrong_present[17] = 0x48;
+        expect(state::matches_dxgi_present(dev_present) && state::matches_dxgi_present(ship_present) &&
+            !state::matches_dxgi_present(wrong_present) && !state::matches_dxgi_present(std::span{ship_present}.first<18>()),
+            "only reviewed DXGI Present callsite shapes qualify");
+        constexpr std::array<uint8_t, 16> checked_call{0x8b, 0xd6, 0x48, 0x8b, 0xcf, 0xe8,
+            0x30, 0xff, 0xff, 0xff, 0x8b, 0xd8, 0x85, 0xc0, 0x78, 0x0f};
+        constexpr std::array<uint8_t, 16> end_call{0x8b, 0xd6, 0x48, 0x8b, 0xcf, 0xe8,
+            0x98, 0x62, 0, 0, 0x41, 0xb7, 0x01, 0x4d, 0x85, 0xed};
+        auto wrong_end = end_call;
+        wrong_end[5] = 0xe9;
+        expect(state::present_checked_target(checked_call, begin) == begin - 0xd0 &&
+            state::end_rendering_target(end_call, begin) == begin + 0x6298 &&
+            !state::end_rendering_target(wrong_end, begin) &&
+            !state::rip_target(UINTPTR_MAX, state::u32_bytes(1)) && !state::rip_target(1, state::u32_bytes(0xfffffffe)),
+            "checked Present edges resolve signed displacements and reject jumps or overflow");
+
+        constexpr state::UnwindRecord first{0x1000, 0x1010, 0x4000}, prologue{0x1010, 0x1030, 0x4010},
+            sibling{0x10d0, 0x1120, 0x4030};
+        const auto lookup = [&](uint32_t rva) -> std::optional<state::UnwindRecord> {
+            for (auto e : {first, prologue, sibling}) {
+                if (rva >= e.begin && rva < e.end) { return e; }
+            }
+            return {};
+        };
+        auto parent = prologue;
+        auto read = [&]<class T>(uint32_t rva, T& value) {
+            if constexpr (sizeof(T) == 4) {
+                if (rva == first.unwind) { value = {1, 0, 0, 0}; return true; }
+                if (rva == prologue.unwind) { value = {0x21, 0, 3, 0}; return true; }
+                if (rva == sibling.unwind) { value = {0x21, 0, 0, 0}; return true; }
+            } else {
+                if (rva == prologue.unwind + 12) { value = first; return true; }
+                if (rva == sibling.unwind + 4) { value = parent; return true; }
+            }
+            return false;
+        };
+        expect(state::function_root(0x10e0, lookup, read) == first.begin &&
+            state::function_root(0x1015, lookup, read) == first.begin && !state::function_root(0x1040, lookup, read),
+            "the Present proof follows verified chained unwind siblings, not unrelated code in a gap");
+        parent.unwind++;
+        expect(!state::function_root(0x10e0, lookup, read), "reject an unwind chain parent that is not in the image table");
+        parent = sibling;
+        expect(!state::function_root(0x10e0, lookup, read), "reject a cyclic unwind chain");
+
+        constexpr std::array<uint8_t, 36> dev_gate{
+            0x44, 0x38, 0x2d, 0xf9, 0x1f, 0, 0, 0x74, 0x13,
+            0x4d, 0x8b, 0xc4, 0x49, 0x8b, 0xd7, 0x48, 0x8b, 0xce, 0xe8, 0xe9, 0x2f, 0, 0,
+            0xe9, 0xe4, 0x01, 0, 0, 0x8b, 0x0d, 0, 0, 0, 0, 0x48, 0x89};
+        auto ship_gate = dev_gate;
+        ship_gate[0] = 0x40;
+        ship_gate[2] = 0x35;
+        ship_gate[9] = 0x4c;
+        ship_gate[11] = 0xc3;
+        ship_gate[14] = 0xd4;
+        ship_gate[17] = 0xcf;
+        for (const auto& gate : {dev_gate, ship_gate}) {
+            std::array<uint8_t, 0x100> body{};
+            std::memcpy(body.data(), gate.data(), gate.size());
+            const auto result = state::sync_gate(body, begin);
+            expect(result && result->submission_thread_flag == begin + 0x2000 &&
+                result->schedule_present == begin + 0x3000 && result->skip_sync == begin + 0x200,
+                "both UE5.9 code shapes resolve a separate branch that skips the observed synchronous Present");
+            std::memcpy(body.data() + gate.size(), gate.data(), gate.size());
+            expect(!state::sync_gate(body, begin), "two plausible submission flags are ambiguous");
+            std::memset(body.data() + gate.size(), 0, gate.size());
+            body[25] = 0; // The asynchronous arm now jumps into the observed synchronous path.
+            expect(!state::sync_gate(body, begin), "the scheduled arm must skip the observed PresentChecked call");
+        }
+        {
+            const state::PresentCallScope outer{begin};
+            {
+                const state::PresentCallScope nested{0};
+                expect(state::present_caller == 0, "DXGI Present1 cannot borrow the enclosing Present proof");
+            }
+            expect(state::present_caller == begin, "nested Present preserves the enclosing caller");
+        }
+        expect(state::present_caller == 0, "Present evidence does not survive the callback scope");
+    }
+    {
+        namespace planar = uevr::ue59_planar;
+        constexpr planar::Owner owner{0x300000, 0x400000, 0x500000, 7};
+        constexpr uintptr_t view = 0x600000;
+        constexpr planar::ViewPrefix prefix{0x100000, 0x200000, owner.right_state};
+        planar::FamilyPrefix family{};
+        family.views = 0x210000;
+        family.count = family.capacity = 1;
+        family.target = owner.target;
+        family.scene = owner.scene;
+        constexpr planar::EyeFields right{1, 1, 0};
+        expect(planar::owns_split_right(owner, 7, view, prefix, family, view, right) &&
+            !planar::owns_split_right(owner, 8, view, prefix, family, view, right) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view + 8, right) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {1, 0, 0}) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {2, 1, 0}) &&
+            !planar::owns_split_right(owner, 7, view, prefix, family, view, {1, 1, 1}),
+            "planar reflection repair is confined to the generation-safe logical right singleton");
+        auto wrong_family = family;
+        wrong_family.count = wrong_family.capacity = 2;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right),
+            "a packed stereo family must retain its real slot 1");
+        wrong_family = family;
+        wrong_family.target += 8;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right),
+            "a different render target cannot borrow the Native Fix right-eye authorization");
+        wrong_family = family;
+        wrong_family.scene += 8;
+        expect(!planar::owns_split_right(owner, 7, view, prefix, wrong_family, view, right) &&
+            !planar::owns_split_right(owner, 7, view, {prefix.vtable, prefix.family, owner.right_state + 8}, family, view, right),
+            "planar reflection ownership must match both the scene and temporal view state");
+
+        planar::Uniforms original{};
+        original.plane = {0, 0, 1, -444};
+        original.projection[0] = {1.2f, 0, 0, 0, 0, 1.4f, 0, 0, -0.07f, 0.01f, 0.01f, 1, 0, 0, 10, 0};
+        original.projection[1].fill(-1.f);
+        original.uv[0] = {0.5f, -0.5f, 0.5f, 0.5f};
+        original.bounds = {0.98f, 0.97f};
+        original.stereo = 1;
+        original.texture = 0x900000;
+        original.sampler = 0x910000;
+        auto repaired = original;
+        expect(planar::fill_missing_right_slot(repaired) && repaired.projection[1] == original.projection[0] &&
+            repaired.uv[1] == original.uv[0] && repaired.projection[0] == original.projection[0] &&
+            repaired.uv[0] == original.uv[0] && repaired.plane == original.plane &&
+            repaired.stereo == original.stereo && repaired.bounds == original.bounds &&
+            repaired.texture == original.texture && repaired.sampler == original.sampler,
+            "only the missing planar projection and UV slot change, never any shared texture or settings");
+        expect(!planar::fill_missing_right_slot(repaired), "existing stereo planar data must not be overwritten");
+        auto invalid = original;
+        invalid.stereo = 0;
+        expect(!planar::fill_missing_right_slot(invalid), "mono or null-proxy uniforms cannot authorize a repair");
+        invalid = original;
+        invalid.uv[0][1] = 0;
+        expect(!planar::fill_missing_right_slot(invalid), "an empty source slot cannot be mirrored");
+        invalid = original;
+        invalid.projection[0][0] = std::numeric_limits<float>::quiet_NaN();
+        expect(!planar::fill_missing_right_slot(invalid), "invalid projection data is not copied into the right slot");
+
+        // Explicit interleavings for the owner observed after the packet/capture
+        // checks. The render-side views are copies, not the source family/view.
+        const auto callback = [&](const planar::Owner* observed, uint64_t generation,
+                const planar::FamilyPrefix& current_family, planar::EyeFields current_eye, planar::Uniforms& sample) {
+            constexpr uintptr_t render_view = 0xa00000;
+            const planar::ViewPrefix render_prefix{prefix.vtable, 0xb00000, prefix.state};
+            return observed && planar::owns_split_right(*observed, generation, render_view,
+                render_prefix, current_family, render_view, current_eye) && planar::fill_missing_right_slot(sample);
+        };
+        auto current = original;
+        expect(!callback(nullptr, 7, family, right, current) && current.uv[1] == original.uv[1],
+            "first queued callback before publication leaves the engine result alone");
+        expect(callback(&owner, 7, family, right, current), "callback after publication can repair the right singleton");
+
+        current = original;
+        current.projection[0][0] = 1.7f;
+        current.uv[0][2] = 0.4f;
+        expect(callback(&owner, 7, family, right, current) && current.projection[1][0] == 1.7f &&
+            current.uv[1][2] == 0.4f, "queued work may see a prior owner but copies only this invocation's uniforms");
+
+        current = original;
+        auto main_family = family;
+        main_family.target += 8;
+        expect(!callback(&owner, 7, main_family, right, current) &&
+            !callback(&owner, 7, main_family, {0, 0, 0}, current) && current.uv[1] == original.uv[1],
+            "a still-published owner cannot change an ordinary Synced or Mono main view");
+        expect(!callback(nullptr, 7, family, right, current),
+            "queued work starting after a failed transaction cleared publication has no owner");
+        expect(!callback(&owner, 8, family, right, current) && current.uv[1] == original.uv[1],
+            "a held owner cannot authorize a new capture generation even if the addresses match");
+        auto recreated = owner;
+        recreated.generation = 8;
+        expect(callback(&recreated, 8, family, right, current), "a fresh validated capture can resume repair");
+    }
     {
         const bool lazy=sdk::ue59::lazy_viewstates(sdk::ue59::Identity::ReviewedSnapshot);
         expect(lazy && is_ghosting_bootstrap_allocator_ready(false,lazy,true,true) &&
@@ -73,22 +285,58 @@ template<class Expect> void run(Expect&& expect) {
     input.screenshot={{-100,-200,3,4},UINTPTR_MAX,UINTPTR_MAX-1,UINTPTR_MAX-2};
     input.cursor={123,456}; input.scene={0,0,2000,1000}; input.scale=1.25f;
     const auto bytes=std::span{reinterpret_cast<const uint8_t*>(&input),sizeof(input)};
-    const auto decoded=ui::decode(bytes,input.renderer);
+    using Layout = ui::InputLayout;
+    const auto decoded=ui::decode(bytes,input.renderer,Layout::screenshot);
     expect(decoded && decoded->cursor==input.cursor && decoded->scene.right==2000 &&
         decoded->scene.bottom==1000 && decoded->scale==1.25f && decoded->screenshot.colors==UINTPTR_MAX-1,
         "5.9 reader skips screenshot fields and preserves correct cursor/scene rect/scale");
     for (size_t size=0; size<sizeof(input); ++size) {
-        expect(!ui::decode(bytes.first(size),input.renderer), "truncated new Slate prefix is never read as an older layout");
+        expect(!ui::decode(bytes.first(size),input.renderer,Layout::screenshot), "truncated Slate prefix is rejected");
     }
-    expect(!ui::decode(bytes,0) && !ui::decode(bytes,0x220000), "wrong renderer and missing owner are rejected");
+    expect(!ui::decode(bytes,0,Layout::screenshot) && !ui::decode(bytes,0x220000,Layout::screenshot) &&
+        !ui::decode(bytes,input.renderer,Layout::unobserved), "unproven layout, wrong renderer and missing owner are rejected");
     auto bad=input; bad.window=0;
-    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer), "missing live window cannot publish UI metadata");
+    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer,Layout::screenshot), "missing live window cannot publish UI metadata");
     bad=input; bad.viewport=0;
-    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer), "missing viewport cannot publish UI metadata");
+    expect(!ui::decode({reinterpret_cast<const uint8_t*>(&bad),sizeof(bad)},input.renderer,Layout::screenshot), "missing viewport cannot publish UI metadata");
     // A decoder cannot establish actual window/resource ownership; production
     // still performs the independent checked-pointer and texture validations.
     expect(input.renderer==0x110000 && input.screenshot.viewport==UINTPTR_MAX,
         "read-only decoding never mutates engine input or screenshots");
+
+    {
+        const uintptr_t sret = 0x180000;
+        ui::LayoutProbe probe{};
+        std::memcpy(&probe, bytes.data(), sizeof(probe));
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::screenshot,
+            "original 5.9 Slate layout is confirmed by its own returned viewport info");
+
+        auto shifted = ui::ViewportSnapshotInputs{input.renderer, input.elements, input.window, 0x160000,
+            input.viewport, input.screenshot, input.cursor, input.scene, input.scale};
+        const auto snapshot = std::span{reinterpret_cast<const uint8_t*>(&shifted), sizeof(shifted)};
+        std::memcpy(&probe, snapshot.data(), sizeof(probe));
+        const auto layout = ui::observe_layout(probe, input.renderer, sret, sret, input.viewport);
+        const auto current = ui::decode(snapshot, input.renderer, layout);
+        expect(layout == Layout::viewport_snapshot && current && current->viewport == input.viewport &&
+            current->cursor == input.cursor && current->scene.right == input.scene.right &&
+            current->scene.bottom == input.scene.bottom && current->scale == input.scale &&
+            current->screenshot.colors == input.screenshot.colors,
+            "December 5.9 uses the returned viewport info, not the inserted ISlateViewport or shifted rect");
+        for (size_t size = 0; size < snapshot.size(); ++size) {
+            expect(!ui::decode(snapshot.first(size), input.renderer, layout),
+                "truncated viewport snapshot never falls back to a smaller prefix");
+        }
+        expect(ui::observe_layout(probe, input.renderer, sret, sret + 8, input.viewport) == Layout::unobserved &&
+            ui::observe_layout(probe, input.renderer, sret, sret, 0) == Layout::unobserved &&
+            ui::observe_layout(probe, input.renderer, sret, sret, 0x190000) == Layout::unobserved,
+            "non-sret, missing or unmatched ownership evidence cannot authorize a layout");
+        probe.viewport_slot[0] = input.viewport;
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::unobserved,
+            "ambiguous offsets cannot authorize a layout");
+        probe.viewport_slot[0] = 0;
+        expect(ui::observe_layout(probe, input.renderer, sret, sret, input.viewport) == Layout::viewport_snapshot,
+            "a Slate window may have no optional ISlateViewport but must still return its viewport info");
+    }
 
     const nlohmann::json cached{{"ue59_schema",1},{"index_0_called",true},{"is_active_this_frame_index",21},
         {"begin_render_viewfamily_index",4},{"pre_render_viewfamily_renderthread_index",6},{"frame_count_offset",0xa0}};

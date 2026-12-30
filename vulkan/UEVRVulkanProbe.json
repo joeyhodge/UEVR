@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_UEVR_presentation_probe",
+        "type": "GLOBAL",
+        "library_path": ".\\UEVRVulkanProbe.dll",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "UEVR Win64 presentation diagnostics (passive by default; opt-in Development image tests)"
+    }
+}

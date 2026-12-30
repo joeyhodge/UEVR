@@ -30,6 +30,8 @@
 #include "PhantomBladeZeroUITests.hpp"
 #include "Subnautica2BetaRenderTargetTests.hpp"
 #include "Subnautica2BetaSlateTests.hpp"
+#include "TrollheimRenderTargetTests.hpp"
+#include "DuneOpenVRMenuTests.hpp"
 #include "CVarExistingPriorityTests.hpp"
 #include "B1RendererTests.hpp"
 #include "StellarBladeSlateTests.hpp"
@@ -37,6 +39,7 @@
 #include "UE521ViewExtensionTests.hpp"
 #include "UE59RenderTests.hpp"
 #include "MibChaseHudTests.hpp"
+#include "DesktopSpectatorTests.hpp"
 
 namespace {
 
@@ -208,12 +211,14 @@ void test_scene_view_layouts() {
         "UE5.6 patch versions must select the UE5.6/5.7 layout");
     expect(classify_engine_version_string(L"5.8.2") == FSceneViewInitLayout::UE58,
         "UE5.8 patch versions must select the validated UE5.8 layout");
+    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
+        "UE5.9 retains its independently reviewed initializer");
+    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 string detection uses its explicit layout");
+    expect(classify_engine_version_string(L"6.1") == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor string detection fails closed");
     expect(classify_engine_version_string(L"5.8.4") == FSceneViewInitLayout::UE58,
         "source-reviewed UE5.8.4 retains the UE5.8 view-init layout");
-    expect(classify_engine_version_string(L"5.9") == FSceneViewInitLayout::UE59,
-        "UE5.9 string detection selects its separate reviewed initializer prefix");
-    expect(classify_engine_version_string(L"6.0") == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 string detection must fail closed");
     expect(!classify_engine_version_string(L"5.5.4").has_value(),
         "pre-UE5.6 string detection must retain the file-version fallback");
 
@@ -245,8 +250,10 @@ void test_scene_view_layouts() {
         "UE5.8 must use the skylight-scale layout");
     expect(classify_engine_version(5, 10) == FSceneViewInitLayout::UnsupportedNewer,
         "unknown future UE5 layouts must fail closed");
-    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UnsupportedNewer,
-        "UE6 layouts must fail closed until validated");
+    expect(classify_engine_version(6, 0) == FSceneViewInitLayout::UE60,
+        "reviewed UE6.0 layout is explicit, not a UE5 alias");
+    expect(classify_engine_version(6, 1) == FSceneViewInitLayout::UnsupportedNewer,
+        "unreviewed UE6 minor layout fails closed");
 
     expect(world_to_meters_delta(FSceneViewInitLayout::UE4_8_UE4_15) == 4,
         "UE4.8-4.15 WorldToMeters must immediately follow StereoPass");
@@ -516,6 +523,25 @@ void test_version_gates() {
         "Hellraiser DX11 must retain its original discovery path");
     expect(!hellraiser(L"Hellraiser-Win64-Shipping.exe", L"5.6.1", 0, 0, true, false),
         "Synced, Ghost Fix and synthetic rendering must not enter Hellraiser Native Fix discovery");
+    const auto womansim = [](std::wstring_view path, uint32_t version = 0x00010000,
+        uint32_t image_size = uevr::games::womansim_ue561_image_size,
+        uint32_t stamp = uevr::games::womansim_ue561_image_stamp) {
+        return uevr::games::is_womansim_ue561_owned_capture_image(path, 0x00050006, version, image_size, stamp);
+    };
+    expect(womansim(L"D:\\Games\\Woman Simulator\\WomanSimulator\\Binaries\\Win64\\WomanSimulator-Win64-Shipping.exe") &&
+        womansim(L"WOMANSIMULATOR-WIN64-SHIPPING.EXE"), "recognize the verified Woman Simulator 5.6.1 image");
+    expect(!womansim(L"OtherWomanSimulator-Win64-Shipping.exe") && !womansim(L"FactoryGame-Win64-Shipping.exe") &&
+        !womansim(L"Hellraiser-Win64-Shipping.exe"), "the owned Woman Simulator adapter must not apply to other 5.6.1 executables");
+    expect(!womansim(L"WomanSimulator-Win64-Shipping.exe", 0) &&
+        !womansim(L"WomanSimulator-Win64-Shipping.exe", 0x00010000, uevr::games::womansim_ue561_image_size + 4096) &&
+        !womansim(L"WomanSimulator-Win64-Shipping.exe", 0x00010000, uevr::games::womansim_ue561_image_size, 0),
+        "unknown Woman Simulator builds cannot reuse the capture vtable witness");
+    using uevr::games::womansim_native_fix_passes_supported;
+    expect(womansim_native_fix_passes_supported(true, false) &&
+        !womansim_native_fix_passes_supported(true, true) &&
+        !womansim_native_fix_passes_supported(false, true) &&
+        !womansim_native_fix_passes_supported(false, false),
+        "Woman Simulator Native Fix requires a primary right singleton, not an unpaired secondary view");
     expect(!hellraiser(L"Hellraiser-Win64-Shipping.exe", L"5.6.1", 0, 0, true, true, false),
         "ordinary Native must not enable the capture repair");
     expect(!hellraiser(L"Hellraiser-Win64-Shipping.exe", L"5.7.1", 0x00050006, 0x00010000),
@@ -795,6 +821,42 @@ void test_borderlands4_slate_inputs() {
         "a failed or incomplete early draw must not poison a later complete input");
 }
 
+void test_ghost_bootstrap_projection_readiness() {
+    using namespace uevr::vr_compatibility;
+    bool bootstrap_enabled = false;
+    bool using_afr = true;
+    bool ready = false;
+    unsigned reads = 0;
+    const auto eligible = [&] {
+        return bootstrap_enabled && should_enable_ghosting_remap(true, using_afr, false, false, false);
+    };
+    const auto read_ready = [&] { ++reads; return ready; };
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 0,
+        "disabled Ghost bootstrap must not read projection readiness");
+
+    bootstrap_enabled = true;
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 1,
+        "enabled Ghost bootstrap must still wait for a ready scene");
+    ready = true;
+    expect(ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 2,
+        "enabled Ghost bootstrap must still honor the locked readiness result");
+
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, [&] {
+        ++reads;
+        using_afr = false;
+        return true;
+    }) && reads == 3, "switching out of AFR during the readiness read must block Ghost bootstrap");
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, read_ready) && reads == 3,
+        "ineligible rendering modes must not read Ghost bootstrap readiness");
+
+    using_afr = true;
+    expect(!ghosting_bootstrap_ready_when_eligible(eligible, [&] {
+        ++reads;
+        bootstrap_enabled = false;
+        return true;
+    }) && reads == 4, "turning Bootstrap off during the readiness read must cancel use of that result");
+}
+
 void test_stalker2_lazy_ghost_bootstrap() {
     using namespace uevr::vr_compatibility;
     const auto supported = [](std::wstring_view path, std::wstring_view version,
@@ -1021,6 +1083,34 @@ void test_hellraiser_owned_capture_layout() {
 
     layout::StableResource stability;
     if (ready) {
+        const auto identity_only = [&](uintptr_t address, auto& value) {
+            return address < resource_table && read(address, value);
+        };
+        const auto matches = [&]() {
+            return layout::resource_matches(owner, *ready, 1920, 1080, identity_only);
+        };
+        reads = 0;
+        expect(matches() && reads <= 12,
+            "a published owned capture must reach the renderer without cached offsets or another code scan");
+        expect(!layout::resource_matches(owner, *ready, 2472, 2416, identity_only),
+            "a renderer must reject a published capture with a changed extent");
+        put(owner + layout::render_thread_resource_offset, unrelated);
+        expect(!matches(), "a replaced render-thread owner must not reach the renderer");
+        put(owner + layout::render_thread_resource_offset, resource);
+        put(resource + layout::owner_offset, owner + 8);
+        expect(!matches(), "a reused resource with a different owner must not reach the renderer");
+        put(resource + layout::owner_offset, owner);
+        put(resource + layout::render_target_offset, target_table + 8);
+        expect(!matches(), "a replaced FRenderTarget must not be used under the previous proof");
+        put(resource + layout::render_target_offset, target_table);
+        put(resource + layout::render_target_texture_offset, rhi + 8);
+        expect(!matches(), "a changed render-target RHI reference must fail closed");
+        put(resource + layout::render_target_texture_offset, rhi);
+        put(d3d + layout::native_resource_offset, native + 8);
+        expect(!matches(), "a new native texture must not inherit the published capture identity");
+        put(d3d + layout::native_resource_offset, native);
+        expect(matches(), "a coherent published chain remains consumable after transient rejection");
+
         const layout::Observation observation{1, *ready};
         expect(!stability.observe(observation) && stability.observe(observation),
             "two coherent observations are required before capture offset publication");
@@ -2583,9 +2673,11 @@ void test_ktjl_hook_contracts() {
 #include "ParadoxDriveRHITests.hpp"
 #include "UE59BinaryTests.hpp"
 #include "UE59NativeFamilyTests.hpp"
+#include "GalacticRacerOpenVRUITests.hpp"
 
 int main(int argc, char** argv) {
     mib_chase_hud_tests::run(expect);
+    desktop_spectator_tests::run(expect);
     abzu_tests::run(expect);
     if (argc == 3 && std::string_view{argv[1]} == "--abzu-image") { abzu_tests::shipping_image(argv[2],expect); }
     ue59_render_tests::run(expect);
@@ -2623,6 +2715,7 @@ int main(int argc, char** argv) {
     test_goweday_native_family();
     test_goweday_native_rects();
     test_swgr_render_targets();
+    test_swgr_openvr_ui();
     test_swgr_rhi_command_root();
     test_swgr_panini();
     if (argc == 3 && std::string_view{argv[1]} == "--swgr-panini-image") { test_swgr_panini_image(argv[2]); }
@@ -2653,6 +2746,7 @@ int main(int argc, char** argv) {
     test_glory_to_the_heroes_dedicated_ui_gate();
     test_borderlands4_dedicated_ui_gate();
     test_borderlands4_slate_inputs();
+    test_ghost_bootstrap_projection_readiness();
     test_stalker2_lazy_ghost_bootstrap();
     test_ue58_render_pose_fallback();
     test_bodycam_owned_texture_layout();
@@ -2672,6 +2766,8 @@ int main(int argc, char** argv) {
     test_sw_zero_company_binary_revisions();
     test_subnautica2_beta_render_target(expect);
     test_subnautica2_beta_slate(expect);
+    test_trollheim_render_target(expect);
+    test_dune_openvr_menu(expect);
 
     if (failures != 0) {
         std::cerr << failures << " compatibility policy test(s) failed\n";

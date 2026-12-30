@@ -40,6 +40,7 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS)
     enable_testing()
 endif()
 
+include(cmake/TracyProfiling.cmake)
 add_subdirectory(dependencies/submodules/UESDK)
 
 set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
@@ -49,6 +50,7 @@ add_subdirectory(dependencies/vendor/safetyhook)
 
 [conditions]
 compatibility-policy-tests = "UEVR_BUILD_COMPATIBILITY_TESTS"
+unprofiled-backend = "NOT UEVR_ENABLE_TRACY"
 
 [target.spdlog]
 type = "static"
@@ -92,10 +94,9 @@ tag = "2a706fd2ba355808cada31ac1eed8ce28caa6b37"
 
 [fetch-content.tracy]
 git = "https://github.com/wolfpld/tracy"
-tag = "897aec5b062664d2485f4f9a213715d2e527e0ca"
-cmake-before="""
-set(TRACY_STATIC ON CACHE BOOL "" FORCE)
-set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
+tag = "460c346d4ffae20469ce628e102ba13aace947e7"
+cmake-after="""
+uevr_configure_tracy_client()
 """
 
 [fetch-content.directxtk]
@@ -165,6 +166,7 @@ sources = ["examples/example_plugin/**.cpp", "examples/example_plugin/**.c"]
 headers = ["examples/example_plugin/**.hpp", "examples/example_plugin/**.h"]
 
 [target.sdk-test]
+condition = "unprofiled-backend"
 type = "shared"
 sources = ["side-projects/sdk-test/**.cpp", "side-projects/sdk-test/**.c"]
 headers = ["side-projects/sdk-test/**.hpp", "side-projects/sdk-test/**.h"]
@@ -174,6 +176,28 @@ link-libraries = [
     "kananlib",
     "uesdk"
 ]
+
+[target.tracy-profiling-fixture]
+condition = "compatibility-policy-tests"
+type = "shared"
+sources = ["tests/TracyProfilingFixture.cpp"]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+compile-definitions = ["UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"]
+link-libraries = ["TracyClient"]
+
+[target.tracy-profiling-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/TracyProfilingTests.cpp"]
+compile-features = ["cxx_std_23"]
+compile-definitions = ["UEVR_EXPECT_TRACY=$<BOOL:${UEVR_ENABLE_TRACY}>"]
+link-libraries = ["iphlpapi"]
+cmake-after = """
+add_dependencies(tracy-profiling-tests tracy-profiling-fixture)
+add_test(NAME tracy-profiling-tests COMMAND tracy-profiling-tests "$<TARGET_FILE:tracy-profiling-fixture>")
+set_tests_properties(tracy-profiling-tests PROPERTIES TIMEOUT 30)
+"""
 
 [target.compatibility-policy-tests]
 condition = "compatibility-policy-tests"
@@ -332,6 +356,18 @@ add_test(NAME input-hook-installation-tests COMMAND input-hook-installation-test
 set_tests_properties(input-hook-installation-tests PROPERTIES TIMEOUT 60)
 """
 
+[target.ue6-source-profile-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/UE6SourceProfileTests.cpp"]
+include-directories = ["src/", "dependencies/submodules/UESDK/src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["bddisasm"]
+cmake-after = """
+add_test(NAME ue6-source-profile-tests COMMAND ue6-source-profile-tests)
+add_test(NAME ue6-snapshot-tests COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/tests/UE6SnapshotTests.ps1")
+"""
+
 [target.ue59-native-d3d11-tests]
 condition = "compatibility-policy-tests"
 type = "executable"
@@ -367,6 +403,18 @@ link-libraries = ["d3d12", "dxgi"]
 cmake-after = """
 add_test(NAME native-openxr-array-tests COMMAND native-openxr-array-tests "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(native-openxr-array-tests PROPERTIES TIMEOUT 30)
+"""
+
+[target.openvr-parity-tests]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = ["tests/OpenVRParityTests.cpp"]
+include-directories = ["src/", "dependencies/openvr/headers"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["d3d11", "d3d12", "dxgi", "DirectXTK12", "nlohmann_json"]
+cmake-after = """
+add_test(NAME openvr-parity-tests COMMAND openvr-parity-tests)
+set_tests_properties(openvr-parity-tests PROPERTIES TIMEOUT 60)
 """
 
 [target.quad-view-tests]
@@ -581,5 +629,10 @@ add_custom_command(
 add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/tools/support" "$<TARGET_FILE_DIR:uevr>/support")
+
+option(UEVR_ENABLE_VULKAN "Build the experimental Win64 Vulkan backend, probe and optional OpenXR host" OFF)
+if(UEVR_ENABLE_VULKAN)
+    add_subdirectory(vulkan)
+endif()
 
 """

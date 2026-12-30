@@ -268,7 +268,9 @@ void test_swgr_panini() {
             for (const auto& fn : functions) { if (fn.rva == rva) { return fn.unwind; } }
             return 0;
         };
-        for (const auto* fixture : {&swgr_panini_fixture::old, &swgr_panini_fixture::new_}) {
+        constexpr std::array fixtures{
+            &swgr_panini_fixture::old, &swgr_panini_fixture::new_, &swgr_panini_fixture::auto_399168};
+        for (const auto* fixture : fixtures) {
             install(*fixture);
             expect(p::component_tick_rva(read, size) == fixture->front().rva && p::component_contract(read, size),
                 "each complete observed build selects its own validated Tick, never the other build's RVA");
@@ -291,24 +293,32 @@ void test_swgr_panini() {
                 expect(!p::component_tick_rva(read, size), "truncated companion bodies are rejected");
                 fn.code.push_back(last);
             }
-            const auto& other = fixture == &swgr_panini_fixture::old ? swgr_panini_fixture::new_ : swgr_panini_fixture::old;
-            for (size_t i = 0; i < functions.size(); ++i) {
-                const auto original = functions[i].code;
-                functions[i].code.assign(other[i].code.begin(), other[i].code.end());
-                expect(!p::component_tick_rva(read, size), "another build's bytes cannot satisfy an old RVA contract");
-                functions[i].code = original;
+            for (const auto* other : fixtures) {
+                if (other == fixture) { continue; }
+                for (size_t i = 0; i < functions.size(); ++i) {
+                    const auto original = functions[i].code;
+                    functions[i].code.assign((*other)[i].code.begin(), (*other)[i].code.end());
+                    expect(!p::component_tick_rva(read, size), "another build's bytes cannot satisfy a known RVA contract");
+                    functions[i].code = original;
+                }
             }
         }
-        for (unsigned subset = 1; subset < 15; ++subset) {
-            functions.clear();
-            for (size_t i = 0; i < 4; ++i) {
-                const auto& fn = (subset & (1u << i)) ? swgr_panini_fixture::new_[i] : swgr_panini_fixture::old[i];
-                functions.push_back({fn.rva, fn.code.size(), {fn.code.begin(), fn.code.end()}});
+        for (size_t first = 0; first < fixtures.size(); ++first) {
+            for (size_t second = first + 1; second < fixtures.size(); ++second) {
+                for (unsigned subset = 1; subset < 15; ++subset) {
+                    functions.clear();
+                    for (size_t i = 0; i < 4; ++i) {
+                        const auto& variant = (subset & (1u << i)) ? *fixtures[second] : *fixtures[first];
+                        const auto& fn = variant[i];
+                        functions.push_back({fn.rva, fn.code.size(), {fn.code.begin(), fn.code.end()}});
+                    }
+                    expect(!p::component_tick_rva(read, size), "intact helpers from mixed builds never authorize a Tick");
+                }
+                install(*fixtures[first]);
+                install(*fixtures[second], false);
+                expect(!p::component_tick_rva(read, size), "two complete matches are ambiguous, not an arbitrary hook choice");
             }
-            expect(!p::component_tick_rva(read, size), "intact helpers from mixed builds never authorize a Tick");
         }
-        install(swgr_panini_fixture::old); install(swgr_panini_fixture::new_, false);
-        expect(!p::component_tick_rva(read, size), "two complete matching variants are ambiguous, not an arbitrary hook choice");
     }
 }
 

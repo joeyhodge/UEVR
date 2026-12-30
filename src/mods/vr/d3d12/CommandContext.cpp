@@ -10,6 +10,7 @@
 #include "TextureContext.hpp"
 #include "CommandContext.hpp"
 #include "utility/GpuRetirement.hpp"
+#include <utility/TracyProfiling.hpp>
 #include "../NativeOpenXRArrayD3D12.hpp"
 
 namespace {
@@ -207,6 +208,7 @@ bool is_fence_profiler_enabled() {
 }
 
 bool CommandContext::setup(const wchar_t* name) {
+    ZoneScopedN("D3D12/CommandContext setup");
     std::scoped_lock _{this->mtx};
 
     if (this->waiting_for_fence && !this->wait(2000)) {
@@ -286,6 +288,8 @@ void CommandContext::reset() {
 }
 
 bool CommandContext::wait(uint32_t ms) {
+    ZoneScopedN("D3D12/Fence wait and command reset");
+    ZoneValue(ms);
     std::scoped_lock _{this->mtx};
 
     if (this->poisoned && !this->waiting_for_fence) {
@@ -347,6 +351,7 @@ bool CommandContext::wait(uint32_t ms) {
 }
 
 bool CommandContext::try_wait() {
+    ZoneScopedN("D3D12/Fence retirement poll");
     std::scoped_lock _{this->mtx};
 
     if (this->poisoned && !this->waiting_for_fence) {
@@ -388,6 +393,7 @@ bool CommandContext::try_wait() {
 bool CommandContext::copy_pair_to_array(ID3D12Resource* left, ID3D12Resource* right, ID3D12Resource* dst,
     const D3D12_BOX& left_box, const D3D12_BOX& right_box,
     D3D12_RESOURCE_STATES left_state, D3D12_RESOURCE_STATES right_state) {
+    ZoneScopedN("D3D12/Record paired array copy");
     std::scoped_lock lock{mtx};
     if (!ready() || waiting_for_fence) { return false; }
     const auto plan = uevr::native_array::array_copy_plan(left, right, dst, left_box, right_box, left_state, right_state);
@@ -400,6 +406,7 @@ bool CommandContext::copy_pair_to_array(ID3D12Resource* left, ID3D12Resource* ri
 }
 
 void CommandContext::copy(ID3D12Resource* src, ID3D12Resource* dst, D3D12_RESOURCE_STATES src_state, D3D12_RESOURCE_STATES dst_state) {
+    ZoneScopedN("D3D12/Record texture copy");
     std::scoped_lock _{this->mtx};
 
     if (src == nullptr || dst == nullptr) {
@@ -455,6 +462,7 @@ void CommandContext::copy_region(ID3D12Resource* src, ID3D12Resource* dst, D3D12
 }
 
 void CommandContext::copy_region_to_subresource(ID3D12Resource* src, ID3D12Resource* dst, D3D12_BOX* src_box, UINT dst_subresource, D3D12_RESOURCE_STATES src_state, D3D12_RESOURCE_STATES dst_state) {
+    ZoneScopedN("D3D12/Record subresource copy");
     std::scoped_lock _{this->mtx};
 
     if (src == nullptr || dst == nullptr) {
@@ -580,9 +588,11 @@ void CommandContext::copy_region(ID3D12Resource* src, ID3D12Resource* dst, D3D12
 void CommandContext::copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource* srcright, ID3D12Resource* dst, D3D12_BOX* srcleft_box, D3D12_BOX* srcright_box,
     UINT dstleft_x, UINT dstleft_y, UINT dstleft_z,
     UINT dstright_x, UINT dstright_y, UINT dstright_z,
-    D3D12_RESOURCE_STATES src_state,
+    D3D12_RESOURCE_STATES left_state,
+    D3D12_RESOURCE_STATES right_state,
     D3D12_RESOURCE_STATES dst_state)
 {
+    ZoneScopedN("D3D12/Record stereo copy");
     if (srcleft == nullptr || srcright == nullptr || dst == nullptr) {
         spdlog::error("[VR] nullptr passed to copy_region_stereo");
         return;
@@ -591,8 +601,8 @@ void CommandContext::copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource*
     // Transition states to copy source / dest.
     D3D12_RESOURCE_BARRIER barriers[3]
     {
-        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
-        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
+        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, left_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
+        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, right_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
         { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, dst_state, D3D12_RESOURCE_STATE_COPY_DEST} }
     };
     
@@ -611,8 +621,8 @@ void CommandContext::copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource*
     this->cmd_list->CopyTextureRegion(&dst_loc, dstright_x, dstright_y, dstright_z, &src_loc_right, srcright_box);
 
     // Transition states back to original.
-    barriers[0] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state} };
-    barriers[1] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state} };
+    barriers[0] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, left_state} };
+    barriers[1] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, right_state} };
     barriers[2] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, dst_state} };
 
     record_barriers("VR::CommandContext::copy_region_stereo/Restore", 3, barriers);
@@ -676,7 +686,8 @@ bool CommandContext::references_retired() {
         [&] { return this->fence->GetCompletedValue(); });
 }
 
-void CommandContext::execute() {
+void CommandContext::execute(ID3D12CommandQueue* verified_queue) {
+    ZoneScopedN("D3D12/Command list submission");
     std::scoped_lock _{this->mtx};
 
     if (this->poisoned || !this->ready()) {
@@ -701,7 +712,7 @@ void CommandContext::execute() {
 
         this->close_failure_count = 0;
         
-        auto command_queue = g_framework->get_d3d12_hook()->get_command_queue();
+        auto command_queue = verified_queue ? verified_queue : g_framework->get_d3d12_hook()->get_command_queue();
         if (command_queue == nullptr) {
             this->poisoned = true;
             spdlog::error("[VR] Cannot execute command list without a command queue. ({})", utility::narrow(this->internal_name));
@@ -713,9 +724,9 @@ void CommandContext::execute() {
         const auto execute_start = profile_fence
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
-        command_queue->ExecuteCommandLists(1, cmd_lists);
+        UEVR_TRACY_CALL("D3D12/ExecuteCommandLists", command_queue->ExecuteCommandLists(1, cmd_lists));
         const auto next_fence_value = this->fence_value + 1;
-        const auto signal_result = command_queue->Signal(this->fence.Get(), next_fence_value);
+        const auto signal_result = UEVR_TRACY_CALL("D3D12/Signal", command_queue->Signal(this->fence.Get(), next_fence_value));
         if (FAILED(signal_result)) {
             this->poisoned = true;
             spdlog::error(

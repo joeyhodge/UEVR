@@ -76,7 +76,7 @@ inline bool renderer_layout(const sdk::discovery::Memory& memory, uintptr_t rend
         matches(memory, renderer + 0x19c, renderer_frame_code, renderer_frame_mask);
 }
 
-struct FamilyFunctions { uintptr_t copy{}, destroy{}, vtable{}; bool development_layout{}; };
+struct FamilyFunctions { uintptr_t copy{}, destroy{}, vtable{}; bool development_layout{}, glory_layout{}; };
 
 template<class FunctionSize>
 std::optional<FamilyFunctions> family_functions(const sdk::discovery::Memory& memory,
@@ -129,7 +129,8 @@ static_assert(sizeof(ViewArray) == 16);
 
 // Native construction retains shared-ref members and deep-copies every array.
 // Only the base destructor is permitted: the context destructor deletes views.
-template<size_t FamilySize, size_t InterfacesOffset> class FamilyCloneStorage {
+template<size_t FamilySize, size_t InterfacesOffset, size_t Additional = 0xb0, size_t First = 0xb7>
+class FamilyCloneStorage {
 public:
     FamilyCloneStorage() = default;
     FamilyCloneStorage(const FamilyCloneStorage&) = delete;
@@ -164,8 +165,8 @@ public:
         std::memcpy(&renderer, bytes.data() + InterfacesOffset - sizeof(uintptr_t), sizeof(renderer));
         std::memcpy(m_borrowed.data(), bytes.data() + InterfacesOffset, sizeof(m_borrowed));
         m_original_render_safe = renderer == 0 && fresh_interfaces(m_borrowed);
-        if (table != expected_vtable || !m_original_render_safe || bytes[0xb8] != 0 ||
-            bytes[0xb0] > 1 || bytes[0xb7] > 1) {
+        if (table != expected_vtable || !m_original_render_safe || bytes[First + 1] != 0 ||
+            bytes[Additional] > 1 || bytes[First] > 1) {
             reason = "family is already consumed or not an original viewport family"; return false;
         }
         ViewArray views{}, all{};
@@ -199,8 +200,8 @@ public:
             reason = "native family copy did not retain independent storage and ownership"; return false;
         }
         // Additional family, not first; never pretend base placement storage is FViewFamilyInfo.
-        m_storage[0xb0] = 1;
-        m_storage[0xb7] = 0;
+        m_storage[Additional] = 1;
+        m_storage[First] = 0;
         reason = nullptr;
         return true;
     }
@@ -216,6 +217,7 @@ public:
     }
 private:
     static_assert(InterfacesOffset >= 0x168 && FamilySize >= InterfacesOffset + sizeof(Interfaces));
+    static_assert(Additional < First && First + 1 < InterfacesOffset);
     alignas(16) std::array<uint8_t, FamilySize> m_storage{};
     Interfaces m_borrowed{};
     std::array<uintptr_t, 2> m_source_arrays{};

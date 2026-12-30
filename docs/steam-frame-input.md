@@ -1,11 +1,21 @@
 # Steam Frame controller input
 
-This is an input-only extension for OpenVR and OpenXR. Rendering, existing
+This is an input-only extension for OpenVR and OpenXR. Rendering, default
 gamepad mappings, poses, haptics and other controller bindings are unchanged.
 Native support follows the controllers, not the headset. OpenXR requests
 `XR_VALVE_frame_controller_interaction` only when advertised. Its native profile
 is `/interaction_profiles/valve/frame_controller_valve`; OpenVR uses
 `frame_controller`.
+
+## Optional grip-to-bumper mapping
+
+In **VR > Input > Controller**, enable **Steam Frame Grips as Bumpers** to
+also send the left/right grip clicks as XInput LB/RB. The physical bumpers
+still work, and either control can hold its shoulder button down. This does
+not change the raw grip action exposed to Lua or use grip touch/pressure. It
+follows **Left-handed Controller Inputs** and does not require DPad Shifting.
+It is off by default and saved per game as `VR_SteamFrameGripsAsBumpers`.
+Only the controller identified as Frame by the runtime gains the added mapping.
 
 ## Lua API (backend SDK 2.41)
 

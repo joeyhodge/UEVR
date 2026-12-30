@@ -29,7 +29,8 @@ void test_swgr_bink_seek() {
     };
     mutations(f.seek, b::seek_mask); mutations(f.tick, b::tick_mask); mutations(f.process, b::process_mask);
     mutations(info, b::info_mask); mutations(go, b::goto_mask);
-    for (const auto* variant : {&b::process_code_382801, &b::process_code_386500}) {
+    for (const auto* variant : b::process_code_variants) {
+        if (variant == &b::process_code) { continue; }
         m = good; m.put(f.process, *variant);
         expect(contract(), "observed SWGR SDK arrays retain the complete decode/continuation contract");
         const auto updated = m;
@@ -40,8 +41,8 @@ void test_swgr_bink_seek() {
         }
     }
     constexpr std::array<size_t, 5> operands{0x9e, 0xb5, 0xd6, 0x311, 0x7b3};
-    for (const auto* from : {&b::process_code, &b::process_code_382801, &b::process_code_386500}) {
-        for (const auto* to : {&b::process_code, &b::process_code_382801, &b::process_code_386500}) {
+    for (const auto* from : b::process_code_variants) {
+        for (const auto* to : b::process_code_variants) {
             if (from == to) { continue; }
             for (unsigned subset = 1; subset < (1u << operands.size()) - 1; ++subset) {
                 m = good; m.put(f.process, *from);

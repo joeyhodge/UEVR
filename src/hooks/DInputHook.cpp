@@ -62,12 +62,12 @@ DInputHook::DInputHook() {
             const auto executable = length > 0 && length < path.size()
                 ? std::wstring_view{path.data(), length} : std::wstring_view{};
 
-            // SHf's input trampolines share a page. Match XInput's installation
+            // Input trampolines can share a page. Match XInput's installation
             // lock so overlapping protection restores cannot leave that page NX.
-            auto installation_lock = uevr::input_hooks::acquire_shf_installation_lock(
+            auto installation_lock = uevr::input_hooks::acquire_input_installation_lock(
                 executable, g_framework->get_hook_monitor_mutex());
             if (installation_lock.owns_lock()) {
-                SPDLOG_INFO("[SHf][InputHook] Serializing DirectInput installation with XInput");
+                SPDLOG_INFO("[InputHook] Serializing DirectInput installation with XInput");
             }
             m_create_hook = safetyhook::create_inline(create_addr, (uintptr_t)create_hooked);
         }

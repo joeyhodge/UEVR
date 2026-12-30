@@ -119,8 +119,8 @@ inline bool pointer(uintptr_t address) {
         address <= std::numeric_limits<uintptr_t>::max() - 0x3000;
 }
 
-constexpr bool enabled(bool validated, bool dx12, bool openxr, bool hmd_active, bool native) {
-    return validated && dx12 && openxr && hmd_active && native;
+constexpr bool enabled(bool validated, bool dx12, bool supported_runtime, bool hmd_active, bool native) {
+    return validated && dx12 && supported_runtime && hmd_active && native;
 }
 
 // The game's constructor establishes the exposure link to the primary eye.

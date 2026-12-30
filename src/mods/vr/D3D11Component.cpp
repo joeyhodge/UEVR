@@ -22,6 +22,7 @@ namespace pixel_shader1 {
 #include <utility/ScopeGuard.hpp>
 #include <utility/Logging.hpp>
 #include <utility/PacingRecorder.hpp>
+#include <utility/TracyProfiling.hpp>
 #include <utility/Module.hpp>
 #include <sdk/UE59Compatibility.hpp>
 
@@ -824,7 +825,8 @@ bool D3D11Component::compose_quad_atlas(ID3D11Texture2D* destination) {
 bool D3D11Component::ue59_native_fix_mode_supported(VR* vr) {
     if (!sdk::ue59::reviewed_runtime() || vr == nullptr || !vr->is_native_stereo_fix_enabled()) { return false; }
     const auto runtime = vr->get_runtime();
-    return uevr::ue59_native::dx11::mode_supported(runtime != nullptr && runtime->is_openxr(),
+    return uevr::ue59_native::dx11::mode_supported(runtime != nullptr &&
+        (runtime->is_openxr() || (runtime->is_openvr() && runtime->ready() && vr->is_using_native_stereo())),
         !vr->is_using_2d_screen() && !vr->is_stereo_emulation_enabled() &&
         !vr->is_extreme_compatibility_mode_enabled() && !vr->is_splitscreen_compatibility_enabled() &&
         !vr->is_sceneview_compatibility_enabled());
@@ -835,6 +837,53 @@ std::shared_ptr<const uevr::ue59_native::dx11::Binding> D3D11Component::prepare_
     const D3D11_TEXTURE2D_DESC& packed_desc)
 {
     namespace dx11 = uevr::ue59_native::dx11;
+    if (vr->get_runtime()->is_openvr()) {
+        const auto previous = get_ue59_native_fix_binding();
+        const auto unavailable = [&]() -> std::shared_ptr<const dx11::Binding> {
+            if (previous) { m_ue59_native_fix_binding.store(nullptr, std::memory_order_release); }
+            return nullptr;
+        };
+        const auto* runtime = vr->get_runtime();
+        const auto rtm = vr->m_fake_stereo_hook->get_render_target_manager();
+        const auto capture = rtm->get_scene_capture_target_snapshot();
+        const auto viewport = rtm->get_view_family_render_target();
+        if (!runtime->ready() || !capture || !capture->native_resource || !capture->rhi_texture ||
+            !capture->generation || capture->generation != rtm->get_scene_capture_generation() ||
+            !viewport || !scene_rhi || scene_rhi != reinterpret_cast<uintptr_t>(rtm->get_render_target()) ||
+            !device || !packed || !m_left_eye_tex || !m_right_eye_tex) { return unavailable(); }
+        dx11::Binding::Identity identity{capture->generation, reinterpret_cast<uintptr_t>(viewport), scene_rhi,
+            reinterpret_cast<uintptr_t>(packed), reinterpret_cast<uintptr_t>(capture->native_resource.Get()),
+            reinterpret_cast<uintptr_t>(device), 0, runtime->diagnostic_id,
+            reinterpret_cast<uintptr_t>(m_left_eye_tex.Get()), reinterpret_cast<uintptr_t>(m_right_eye_tex.Get())};
+        if (previous && previous->identity == identity) { return previous; }
+        ComPtr<ID3D11Texture2D> right;
+        D3D11_TEXTURE2D_DESC capture_desc{}, left_desc{}, right_desc{};
+        if (FAILED(capture->native_resource.As(&right)) || !right) { return unavailable(); }
+        right->GetDesc(&capture_desc);
+        m_left_eye_tex->GetDesc(&left_desc);
+        m_right_eye_tex->GetDesc(&right_desc);
+        if (right.Get() == packed || m_left_eye_tex.Get() == m_right_eye_tex.Get() ||
+            m_left_eye_tex.Get() == packed || m_right_eye_tex.Get() == packed ||
+            m_left_eye_tex.Get() == right.Get() || m_right_eye_tex.Get() == right.Get() ||
+            !dx11::source_pair_matches(packed_desc, capture_desc, capture->width, capture->height) ||
+            !dx11::eye_destination_matches(packed_desc, left_desc) || !dx11::eye_destination_matches(packed_desc, right_desc) ||
+            packed_desc.Width != m_backbuffer_size[0] || packed_desc.Height != m_backbuffer_size[1] ||
+            !dx11::belongs_to_device(packed, device) || !dx11::belongs_to_device(right.Get(), device) ||
+            !dx11::belongs_to_device(m_left_eye_tex.Get(), device) || !dx11::belongs_to_device(m_right_eye_tex.Get(), device)) {
+            return unavailable();
+        }
+        if (capture != rtm->get_scene_capture_target_snapshot() ||
+            capture->generation != rtm->get_scene_capture_generation() || viewport != rtm->get_view_family_render_target() ||
+            scene_rhi != reinterpret_cast<uintptr_t>(rtm->get_render_target()) || vr->get_runtime() != runtime) {
+            return unavailable();
+        }
+        auto binding = std::make_shared<const dx11::Binding>(dx11::Binding{identity,
+            ComPtr<ID3D11Texture2D>{packed}, std::move(right), m_left_eye_tex, m_right_eye_tex});
+        m_ue59_native_fix_binding.store(binding, std::memory_order_release);
+        SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.9][NativeStereoFix][D3D11][OpenVR] Validated separate compositor eyes; generation={} eye={}x{}",
+            capture->generation, capture->width, capture->height);
+        return binding;
+    }
     constexpr auto index = (uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE;
     std::scoped_lock lock{m_openxr.mtx};
     const auto previous = get_ue59_native_fix_binding();
@@ -901,6 +950,15 @@ std::shared_ptr<const uevr::ue59_native::dx11::Binding> D3D11Component::prepare_
 }
 
 vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
+    ZoneScopedN("D3D11/Frame");
+    const bool wants_openvr_movie = vr->wants_dispatch_openvr_movie();
+    bool openvr_movie_submitted{};
+    const utility::ScopeGuard retire_openvr_movie{[&] {
+        if (const auto* runtime = vr->get_runtime(); runtime && runtime->is_openvr() && !openvr_movie_submitted) {
+            vr->get_overlay_component().clear_openvr_movie();
+        }
+        if (wants_openvr_movie) { uevr::dispatch_movie::note_submission(true, openvr_movie_submitted); }
+    }};
     utility::pacing::ScopedEvent pacing_frame{utility::pacing::Stage::d3d11_frame,
         vr->get_frame_count() >= 0 ? utility::pacing::Domain::uevr_render : utility::pacing::Domain::unknown,
         static_cast<uint32_t>(vr->get_frame_count())};
@@ -1094,12 +1152,15 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
     const bool ue59_dx11_packet = native_stereo_packet && native_stereo_packet->ue59_dx11_binding;
     const bool ue59_dx11_split = ue59_dx11_runtime && ffsr &&
         (ue59_dx11_packet || ffsr->ue59_dx11_split_pending(vr->m_render_frame_count));
+    bool ue59_openvr_pair_submitted = false;
     if (ue59_dx11_split && !ue59_dx11_mode) {
         // A mode toggle can overtake a split render. Wait for a normal packed
         // draw before handing the texture to the new presentation mode.
         if (runtime->is_openxr() && runtime->ready()) {
             vr->m_openxr->close_synced_frame_without_layers("UE5.9 DX11 Native Fix mode transition");
             vr->m_openxr->needs_pose_update = true;
+        } else if (runtime->is_openvr()) {
+            runtime->frame_synced = false;
         }
         vr->m_submitted = false;
         return vr::VRCompositorError_None;
@@ -1288,20 +1349,26 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         daysgone_menu_is_in_scene &&
         vr != nullptr &&
         vr->is_daysgone_bend_ui_placement_fix_enabled();
+    const bool daysgone_openvr_ahud = daysgone_menu_is_in_scene && vr &&
+        vr->is_openvr_native_layer_mode() && vr->is_gui_enabled();
+    m_daysgone_openvr_ahud_image_source = 0;
+
     const bool daysgone_ahud_active =
         daysgone_menu_is_in_scene &&
         vr != nullptr &&
         runtime != nullptr &&
-        runtime->is_openxr() &&
+        (runtime->is_openxr() || daysgone_openvr_ahud) &&
         vr->is_hmd_active() &&
         vr->is_ahud_compatibility_enabled();
+    m_daysgone_openvr_ahud_mode = daysgone_openvr_ahud && daysgone_ahud_active;
     const bool daysgone_slate_target_requested =
         ffsr != nullptr &&
         (daysgone_ahud_active ||
          (daysgone_bend_fix_active && ffsr->should_use_daysgone_slate_ui_overlay()));
 
     if (daysgone_slate_target_requested) {
-        daysgone_native_ui_target = reinterpret_cast<ID3D11Texture2D*>(ffsr->get_daysgone_slate_native_ui_target());
+        daysgone_native_ui_target = reinterpret_cast<ID3D11Texture2D*>(daysgone_openvr_ahud && daysgone_ahud_active
+            ? ffsr->get_daysgone_openvr_ahud_source() : ffsr->get_daysgone_slate_native_ui_target());
         if (daysgone_native_ui_target != nullptr &&
             is_d3d11_or_dxgi_com_object(reinterpret_cast<IUnknown*>(daysgone_native_ui_target)))
         {
@@ -1328,7 +1395,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         }
 
         if (daysgone_ahud_active) {
-            SPDLOG_INFO("[DaysGone][AHUD] Armed fixed-stage UI after OpenXR/HMD became ready");
+            SPDLOG_INFO("[DaysGone][AHUD] Armed fixed-stage UI after the runtime/HMD became ready");
         }
     }
     m_daysgone_ahud_was_active = daysgone_ahud_active;
@@ -1507,7 +1574,23 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
     // Duplicate frames can sometimes cause the UI to get stuck on the screen.
     // and can lock up the compositor.
     if (runtime->is_openvr() && get_ui_tex().Get() != nullptr) {
-        if (is_right_eye_frame) {
+        if (daysgone_openvr_ahud && daysgone_ahud_active) {
+            D3D11_TEXTURE2D_DESC destination{};
+            m_ui_tex->GetDesc(&destination);
+            const auto source = reinterpret_cast<uintptr_t>(daysgone_native_ui_target);
+            if (is_right_eye_frame && using_daysgone_ahud_ui_target &&
+                source == ffsr->get_daysgone_openvr_ahud_source() &&
+                destination.Width == daysgone_native_ui_desc.Width &&
+                destination.Height == daysgone_native_ui_desc.Height &&
+                render_daysgone_ui_key_to_rt(m_ui_tex.Get(), m_engine_ui_ref,
+                    ffsr->get_daysgone_slate_ui_key_threshold(), ffsr->get_daysgone_slate_ui_key_softness(),
+                    ffsr->get_daysgone_slate_ui_key_opacity(), ui_invert_alpha,
+                    0, 0, 1, false, 0, 0, 0, 0, 0, 0, 1, 0, 0)) {
+                m_daysgone_openvr_ahud_image_source = source;
+            } else {
+                ffsr->invalidate_daysgone_ahud_submission();
+            }
+        } else if (is_right_eye_frame) {
             if (is_2d_screen) {
                 copy_tex(m_2d_screen_tex[0], get_ui_tex().Get());
             } else if (m_engine_ui_ref.has_texture()) {
@@ -1679,7 +1762,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const auto left_bounds = vr::VRTextureBounds_t{runtime->view_bounds[0][0], runtime->view_bounds[0][2],
                                                            runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-            const auto e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            const auto e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
             if (e != vr::VRCompositorError_None) {
@@ -1926,8 +2009,69 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         if (runtime->is_openvr()) {
             auto openvr = vr->get_runtime<runtimes::OpenVR>();
             const auto submit_pose = openvr->get_pose_for_submit();
+            bool movie_accepted = false;
+            if (wants_openvr_movie && m_left_eye_rtv && m_right_eye_rtv) {
+                using namespace uevr::dispatch_movie;
+                const auto movie = read();
+                auto& overlay = vr->get_overlay_component();
+                if (movie && movie->texture && current(*movie) && extent(movie->width, movie->height)) {
+                    D3D11_TEXTURE2D_DESC dest{};
+                    ComPtr<ID3D11Device> owner;
+                    if (m_openvr_dispatch_movie_tex) {
+                        m_openvr_dispatch_movie_tex->GetDesc(&dest);
+                        m_openvr_dispatch_movie_tex->GetDevice(&owner);
+                    }
+                    const bool same = owner.Get() == device && dest.Width == movie->width && dest.Height == movie->height;
+                    if (!same && overlay.clear_openvr_movie()) {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        desc.Width = movie->width;
+                        desc.Height = movie->height;
+                        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        desc.Usage = D3D11_USAGE_DEFAULT;
+                        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        ComPtr<ID3D11Texture2D> new_texture;
+                        if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &new_texture))) {
+                            m_openvr_dispatch_movie_tex = std::move(new_texture);
+                            dest = desc;
+                            owner = device;
+                        }
+                    }
+                    if (m_openvr_dispatch_movie_tex && owner.Get() == device && dest.Width == movie->width &&
+                        dest.Height == movie->height && current(*movie) &&
+                        copy_movie(context.Get(), m_openvr_dispatch_movie_tex.Get(), movie->texture.Get()) && current(*movie)) {
+                        const vr::Texture_t texture{m_openvr_dispatch_movie_tex.Get(), vr::TextureType_DirectX, vr::ColorSpace_Auto};
+                        movie_accepted = overlay.present_openvr_movie(texture, movie->width, movie->height, true);
+                    }
+                }
+                if (!movie_accepted) { overlay.clear_openvr_movie(); }
+            }
 
             vr::EVRCompositorError e = vr::VRCompositorError_None;
+            bool ue59_openvr_pair = false;
+            if (ue59_dx11_split && !movie_accepted) {
+                const auto rtm = ffsr->get_render_target_manager();
+                const auto capture = rtm->get_scene_capture_target_snapshot();
+                ue59_openvr_pair = !is_afr && ue59_dx11_mode && ue59_dx11_packet && ue59_dx11_binding &&
+                    ue59_dx11_binding == native_stereo_packet->ue59_dx11_binding &&
+                    ue59_dx11_binding == get_ue59_native_fix_binding() &&
+                    ue59_dx11_binding->matches_runtime(true, runtime->diagnostic_id) &&
+                    capture && capture == native_stereo_packet->capture &&
+                    ue59_dx11_binding->matches_capture(rtm->get_scene_capture_generation(),
+                        reinterpret_cast<uintptr_t>(rtm->get_view_family_render_target()),
+                        reinterpret_cast<uintptr_t>(rtm->get_render_target()),
+                        reinterpret_cast<uintptr_t>(capture->native_resource.Get())) &&
+                    ue59_dx11_binding->packed.Get() == backbuffer.Get() &&
+                    uevr::ue59_native::dx11::copy_pair_to_eyes(context.Get(), *ue59_dx11_binding,
+                        m_left_eye_tex.Get(), m_right_eye_tex.Get());
+                if (!ue59_openvr_pair) {
+                    runtime->frame_synced = false;
+                    vr->m_submitted = false;
+                    SPDLOG_INFO_EVERY_N_SEC(2, "[UE5.9][NativeStereoFix][D3D11][OpenVR] Withheld incomplete split eye pair");
+                    return vr::VRCompositorError_None;
+                }
+                record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::copy_recorded);
+            }
 
             if (!is_afr) {
                 D3D11_BOX src_box{};
@@ -1943,9 +2087,14 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                     src_box.right = m_backbuffer_size[0] / 2;
                 }
 
-                context->CopySubresourceRegion(m_left_eye_tex.Get(), 0, 0, 0, 0, backbuffer.Get(), 0, &src_box);
+                if (movie_accepted) {
+                    constexpr float black[]{0, 0, 0, 1};
+                    context->ClearRenderTargetView(m_left_eye_rtv.Get(), black);
+                } else if (!ue59_openvr_pair) {
+                    context->CopySubresourceRegion(m_left_eye_tex.Get(), 0, 0, 0, 0, backbuffer.Get(), 0, &src_box);
+                }
 
-                if (m_is_shader_setup) {
+                if (m_is_shader_setup && !movie_accepted) {
                     ID3D11RenderTargetView* views[] = { m_left_eye_rtv.Get() };
                     context->OMSetRenderTargets(1, views, nullptr);
                     //context->ClearRenderTargetView(m_right_eye_rtv.Get(), clear_color);
@@ -1959,7 +2108,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 const auto left_bounds = vr::VRTextureBounds_t{runtime->view_bounds[0][0], runtime->view_bounds[0][2],
                                                                runtime->view_bounds[0][1], runtime->view_bounds[0][3]};
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 0);
-                e = vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+                e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Left, &left_eye, &left_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
                 record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 0);
 
                 if (e != vr::VRCompositorError_None) {
@@ -1970,7 +2119,12 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             // Copy the back buffer to the right eye texture.
-            if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
+            if (movie_accepted) {
+                constexpr float black[]{0, 0, 0, 1};
+                context->ClearRenderTargetView(m_right_eye_rtv.Get(), black);
+            } else if (ue59_openvr_pair) {
+                // The two validated eye copies were recorded before either Submit.
+            } else if (native_stereo_packet == nullptr || !m_scene_capture_tex_ref.has_texture()) {
                 D3D11_BOX src_box{};
                 if (!vr->is_extreme_compatibility_mode_enabled()) {
                     if (!is_afr) {
@@ -2019,7 +2173,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
                 }
             }
 
-            if (m_is_shader_setup) {
+            if (m_is_shader_setup && !movie_accepted) {
                 ID3D11RenderTargetView* views[] = { m_right_eye_rtv.Get() };
                 context->OMSetRenderTargets(1, views, nullptr);
                 invoke_shader(vr->m_frame_count, 1, m_backbuffer_size[0] / 2, m_backbuffer_size[1]);
@@ -2033,7 +2187,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             const auto right_bounds = vr::VRTextureBounds_t{runtime->view_bounds[1][0], runtime->view_bounds[1][2],
                                                             runtime->view_bounds[1][1], runtime->view_bounds[1][3]};
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_attempt, 0, 1);
-            e = vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose);
+            e = UEVR_TRACY_CALL("D3D11/OpenVR Submit", vr::VRCompositor()->Submit(vr::Eye_Right, &right_eye, &right_bounds, vr::EVRSubmitFlags::Submit_TextureWithPose));
             record_native_submit(frame_diag::Runtime::openvr, frame_diag::Stage::submit_result, static_cast<int32_t>(e), 1);
             runtime->frame_synced = false;
 
@@ -2046,6 +2200,11 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
             }
 
             vr->m_submitted = true;
+            if (ue59_openvr_pair && get_ue59_native_fix_binding() == ue59_dx11_binding) {
+                ffsr->note_native_stereo_frame_packet_consumed(native_stereo_packet->serial, ue59_dx11_binding.get());
+                ue59_openvr_pair_submitted = true;
+            }
+            openvr_movie_submitted = movie_accepted;
         }
 
         /*if (runtime->ready() && vr->m_desktop_fix->value()) {
@@ -2089,70 +2248,73 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
         dest_rect.bottom = m_real_backbuffer_size[1];
 
         // Game tex
-        if (m_engine_tex_ref.has_srv()) {
-            RECT source_rect{};
-
-            const auto aspect_ratio = (float)m_real_backbuffer_size[0] / (float)m_real_backbuffer_size[1];
-            const auto full_source_width = (float)m_backbuffer_size[0];
-            const auto full_source_height = (float)m_backbuffer_size[1];
-
-            const auto eye_width = ((float)m_backbuffer_size[0] / 2.0f);
-            const auto eye_height = full_source_height;
-            const auto eye_aspect_ratio = eye_width / eye_height;
-            const auto full_source_aspect_ratio = full_source_width / full_source_height;
-            auto aspect_matches = [](float a, float b) {
-                const auto diff = a > b ? a - b : b - a;
-                return diff <= (b * 0.12f);
+        if (backbuffer != nullptr && m_engine_tex_ref.tex.Get() == backbuffer.Get() && m_engine_tex_ref.has_srv() &&
+            m_real_backbuffer_size[0] != 0 && m_real_backbuffer_size[1] != 0) {
+            namespace spectator = uevr::desktop_spectator;
+            D3D11_TEXTURE2D_DESC game_desc{};
+            backbuffer->GetDesc(&game_desc);
+            const auto requested = vr->get_desktop_spectator_eye();
+            const auto native_fix = vr->is_native_stereo_fix_enabled();
+            const auto packed_native = vr->is_using_native_stereo() && !is_2d_screen && !is_actually_afr &&
+                !vr->is_extreme_compatibility_mode_enabled() && game_desc.ArraySize == 1 &&
+                game_desc.SampleDesc.Count == 1 && spectator::matches_packed_extent(
+                    game_desc.Width, game_desc.Height, vr->get_hmd_width(), vr->get_hmd_height());
+            const auto aspect = static_cast<float>(m_real_backbuffer_size[0]) / m_real_backbuffer_size[1];
+            const auto full_aspect = game_desc.Height != 0 ? static_cast<float>(game_desc.Width) / game_desc.Height : 0.0f;
+            const auto aspect_matches = [aspect](float source_aspect) {
+                return std::abs(source_aspect - aspect) <= aspect * 0.12f;
             };
-
             const bool source_looks_mono =
-                !vr->is_using_afr() &&
-                !vr->is_native_stereo_fix_enabled() &&
-                full_source_width > 0.0f &&
-                full_source_height > 0.0f &&
-                aspect_matches(full_source_aspect_ratio, aspect_ratio) &&
-                !aspect_matches(eye_aspect_ratio, aspect_ratio);
-
-            const auto source_width_for_aspect = source_looks_mono ? full_source_width : eye_width;
-            const auto source_height_for_aspect = full_source_height;
-            const auto source_aspect_ratio = source_looks_mono ? full_source_aspect_ratio : eye_aspect_ratio;
-
-            const auto original_centerw = source_width_for_aspect / 2.0f;
-            const auto original_centerh = source_height_for_aspect / 2.0f;
+                !is_actually_afr && !native_fix && aspect_matches(full_aspect) && !aspect_matches(full_aspect * 0.5f);
+            bool current_right_capture = false;
+            bool submitted_right = false;
+            if (requested == spectator::Eye::right && packed_native && native_fix &&
+                ue59_openvr_pair_submitted && m_right_eye_srv && m_right_eye_tex) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+                m_right_eye_srv->GetDesc(&srv_desc);
+                submitted_right = srv_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
+                current_right_capture = submitted_right;
+            }
+            if (requested == spectator::Eye::right && packed_native && native_fix &&
+                scene_capture_packet_ready && native_stereo_packet != nullptr &&
+                m_scene_capture_tex_ref.has_texture() && m_scene_capture_tex_ref.has_srv() &&
+                m_scene_capture_tex_ref.tex.Get() != real_backbuffer.Get() &&
+                m_scene_capture_tex_ref.tex.Get() != m_engine_tex_ref.tex.Get()) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+                m_scene_capture_tex_ref.srv->GetDesc(&srv_desc);
+                // Match the packed desktop source's byte-preserving UNORM view.
+                current_right_capture = srv_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D;
+            }
+            const auto source = spectator::select({
+                .requested = requested,
+                .single_view = source_looks_mono,
+                .auto_left = is_actually_afr,
+                .packed_native = packed_native,
+                .native_fix = native_fix,
+                .current_right_capture = current_right_capture,
+            });
 
             if (source_looks_mono) {
                 SPDLOG_INFO_ONCE("[VR] D3D11 spectator using full scene source rect [{}x{}] because it does not look double-wide", m_backbuffer_size[0], m_backbuffer_size[1]);
-                source_rect.left = 0;
-                source_rect.top = 0;
-                source_rect.right = (LONG)full_source_width;
-                source_rect.bottom = (LONG)full_source_height;
-            } else if (vr->is_using_afr() || vr->is_native_stereo_fix_enabled()) {
-                // left side of double wide tex only on AFR/synced
-                source_rect.left = 0;
-                source_rect.top = 0;
-                source_rect.right = (LONG)eye_width;
-                source_rect.bottom = (LONG)eye_height;
-            } else {
-                source_rect.left = (LONG)eye_width;
-                source_rect.top = 0;
-                source_rect.right = (LONG)(eye_width * 2);
-                source_rect.bottom = (LONG)eye_height;
             }
 
-            // Correct left/top/right/bottom to match the aspect ratio of the game
-            if (source_aspect_ratio > aspect_ratio) {
-                const auto new_width = source_height_for_aspect * aspect_ratio;
-                const auto new_centerw = new_width / 2.0f;
-                source_rect.left += (LONG)(original_centerw - new_centerw);
-                source_rect.right = source_rect.left + (LONG)new_width;
-            } else {
-                const auto new_height = source_width_for_aspect / aspect_ratio;
-                const auto new_centerh = new_height / 2.0f;
-                source_rect.top = (LONG)(original_centerh - new_centerh);
-                source_rect.bottom = (LONG)(original_centerh + new_centerh);
+            const auto separate_right = source == spectator::Source::native_fix_right;
+            const auto eye = spectator::source_rect(
+                separate_right ? (submitted_right ? vr->get_hmd_width() : m_scene_capture_width) : game_desc.Width,
+                separate_right ? (submitted_right ? vr->get_hmd_height() : m_scene_capture_height) : game_desc.Height, source);
+            if (const auto cropped = eye ? spectator::center_crop(*eye, m_real_backbuffer_size[0], m_real_backbuffer_size[1]) : std::nullopt) {
+                const RECT source_rect{(LONG)cropped->left, (LONG)cropped->top, (LONG)cropped->right, (LONG)cropped->bottom};
+                if (separate_right && submitted_right) {
+                    m_backbuffer_batch->Draw(m_right_eye_srv.Get(), dest_rect, &source_rect, DirectX::Colors::White);
+                } else {
+                    m_backbuffer_batch->Draw(separate_right ? m_scene_capture_tex_ref : m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
+                }
+                if (separate_right) {
+                    SPDLOG_INFO_ONCE("[D3D11][spectator] Mirroring the validated Native Fix right-eye capture");
+                }
             }
-
-            m_backbuffer_batch->Draw(m_engine_tex_ref, dest_rect, &source_rect, DirectX::Colors::White);
         }
 
         // UI tex
@@ -2198,6 +2360,7 @@ vr::EVRCompositorError D3D11Component::on_frame(VR* vr) {
 }
 
 void D3D11Component::on_post_present(VR* vr) {
+    ZoneScopedN("D3D11/Post present");
     // Never erase the desktop while no validated scene source has reached the
     // compositor. Setup retries on the next frame without turning a recoverable
     // target-discovery delay into a black game window.
@@ -2248,6 +2411,8 @@ void D3D11Component::on_reset(VR* vr) {
     m_ue59_native_fix_binding.store(nullptr, std::memory_order_release);
     m_force_reset = true;
     m_daysgone_ahud_was_active = false;
+    m_daysgone_openvr_ahud_image_source = 0;
+    m_daysgone_openvr_ahud_mode = false;
 
     if (vr != nullptr) {
         if (vr->m_fake_stereo_hook != nullptr) {
@@ -2339,6 +2504,7 @@ bool D3D11Component::clear_tex(ID3D11Resource* tex, float* color, std::optional<
 }
 
 void D3D11Component::copy_tex(ID3D11Resource* src, ID3D11Resource* dst) {
+    ZoneScopedN("D3D11/Texture copy");
     auto& hook = g_framework->get_d3d11_hook();
     auto device = hook->get_device();
 
@@ -2349,6 +2515,7 @@ void D3D11Component::copy_tex(ID3D11Resource* src, ID3D11Resource* dst) {
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv, float w, float h) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     auto& hook = g_framework->get_d3d11_hook();
     auto device = hook->get_device();
 
@@ -2386,6 +2553,7 @@ void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, Textur
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     // get src and dest descs
     D3D11_TEXTURE2D_DESC src_desc{};
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -2436,6 +2604,7 @@ void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, Textur
 }
 
 void D3D11Component::render_srv_to_rtv(DirectX::DX11::SpriteBatch* batch, TextureContext& srv, TextureContext& rtv, const RECT& src_rect) {
+    ZoneScopedN("D3D11/SpriteBatch composition");
     // get src and dest descs
     D3D11_TEXTURE2D_DESC src_desc{};
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -2687,7 +2856,7 @@ bool D3D11Component::ensure_daysgone_ui_key_resources() {
     return true;
 }
 
-void D3D11Component::render_daysgone_ui_key_to_rt(
+bool D3D11Component::render_daysgone_ui_key_to_rt(
     ID3D11Texture2D* render_target,
     TextureContext& srv,
     float threshold,
@@ -2708,12 +2877,12 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
     float footer_src_y,
     float footer_src_h)
 {
-    if (render_target == nullptr || !srv.has_srv()) {
-        return;
+    if (render_target == nullptr || !srv.has_srv() || render_target == srv.tex.Get() || !m_game_batch) {
+        return false;
     }
 
     if (!ensure_daysgone_ui_key_resources()) {
-        return;
+        return false;
     }
 
     auto& hook = g_framework->get_d3d11_hook();
@@ -2726,7 +2895,7 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
 
     TextureContext rtv{render_target};
     if (!rtv.has_rtv()) {
-        return;
+        return false;
     }
 
     D3D11_TEXTURE2D_DESC dest_desc{};
@@ -2846,6 +3015,7 @@ void D3D11Component::render_daysgone_ui_key_to_rt(
         m_game_batch->Draw(srv, dest_rect, tint);
     }
     m_game_batch->End();
+    return true;
 }
 
 bool D3D11Component::setup() {
@@ -3552,10 +3722,10 @@ std::optional<std::string> D3D11Component::OpenXR::create_swapchains() {
                 XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
                 uint32_t index{};
-                xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index);
-                xrWaitSwapchainImage(swapchain.handle, &wait_info);
+                UEVR_TRACY_CALL("D3D11/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &index));
+                UEVR_TRACY_CALL("D3D11/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
                 this->parent->clear_tex(ctx.textures[index].texture);
-                xrReleaseSwapchainImage(swapchain.handle, &release_info);
+                UEVR_TRACY_CALL("D3D11/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
             }
         }
 
@@ -3753,6 +3923,7 @@ bool D3D11Component::OpenXR::ensure_dispatch_movie(uint32_t width, uint32_t heig
 }
 
 bool D3D11Component::OpenXR::copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame) {
+    ZoneScopedN("D3D11/OpenXR movie copy");
     std::scoped_lock lock{mtx};
     auto& runtime=*VR::get()->m_openxr;
     constexpr auto index=static_cast<uint32_t>(runtimes::OpenXR::SwapchainIndex::DISPATCH_MOVIE);
@@ -3853,6 +4024,7 @@ void D3D11Component::OpenXR::destroy_swapchains() {
 }
 
 bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resource, D3D11_BOX* src_box, std::function<void(ID3D11Texture2D*)> pre_commands) {
+    ZoneScopedN("D3D11/OpenXR swapchain copy");
     std::scoped_lock _{this->mtx};
 
     auto vr = VR::get();
@@ -3893,7 +4065,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
 
     uint32_t texture_index{};
     LOG_VERBOSE("Acquiring swapchain image for {}", swapchain_idx);
-    auto result = xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index);
+    auto result = UEVR_TRACY_CALL("D3D11/xrAcquireSwapchainImage", xrAcquireSwapchainImage(swapchain.handle, &acquire_info, &texture_index));
 
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrAcquireSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -3905,7 +4077,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
         wait_info.timeout = XR_INFINITE_DURATION;
 
         LOG_VERBOSE("Waiting on swapchain image for {}", swapchain_idx);
-        result = xrWaitSwapchainImage(swapchain.handle, &wait_info);
+        result = UEVR_TRACY_CALL("D3D11/xrWaitSwapchainImage", xrWaitSwapchainImage(swapchain.handle, &wait_info));
 
         if (result != XR_SUCCESS) {
             spdlog::error("[VR] xrWaitSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));
@@ -3929,7 +4101,7 @@ bool D3D11Component::OpenXR::copy(uint32_t swapchain_idx, ID3D11Texture2D* resou
             XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
             LOG_VERBOSE("Releasing swapchain image for {}", swapchain_idx);
-            auto result = xrReleaseSwapchainImage(swapchain.handle, &release_info);
+            auto result = UEVR_TRACY_CALL("D3D11/xrReleaseSwapchainImage", xrReleaseSwapchainImage(swapchain.handle, &release_info));
 
             if (result != XR_SUCCESS) {
                 spdlog::error("[VR] xrReleaseSwapchainImage failed: {}", vr->m_openxr->get_result_string(result));

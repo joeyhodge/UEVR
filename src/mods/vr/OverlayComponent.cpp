@@ -5,6 +5,8 @@
 
 #include <glm/gtx/intersect.hpp>
 #include <imgui_internal.h>
+#include <sdk/GalacticRacerRuntime.hpp>
+#include <utility/Logging.hpp>
 
 #include "Framework.hpp"
 #include "../VR.hpp"
@@ -17,10 +19,18 @@ namespace vrmod {
 void OverlayComponent::on_reset() {
     m_overlay_data = {};
     m_openxr.reset_daysgone_ahud_pose();
+    m_daysgone_openvr_pose = {};
 }
 
 std::optional<std::string> OverlayComponent::on_initialize_openvr() {
+    m_guarded_openvr_slate_bound = false;
     m_overlay_data = {};
+    m_openvr_movie_handle = vr::k_ulOverlayHandleInvalid;
+    m_openvr_movie_bound = false;
+    m_openvr_movie_visible = false;
+    m_openvr_panel_replaces_slate = false;
+    m_daysgone_openvr_ahud_bound = false;
+    m_daysgone_openvr_pose = {};
 
     auto create_overlay = [this](const std::string& name, float size, vr::VROverlayHandle_t& out) -> std::optional<std::string> {
         // create vr overlay
@@ -67,6 +77,9 @@ std::optional<std::string> OverlayComponent::on_initialize_openvr() {
     }
 
     if (!create_overlay("Slate", 2.0f, m_slate_overlay_handle)) {
+        m_swgr_openvr_slate_mode = false;
+        m_swgr_openvr_slate_bound = false;
+        m_swgr_openvr_slate_generation = 0;
         auto overlay_error = vr::VROverlay()->SetOverlayInputMethod(m_slate_overlay_handle, vr::VROverlayInputMethod_None);
 
         if (overlay_error != vr::VROverlayError_None) {
@@ -321,6 +334,71 @@ void OverlayComponent::update_input_openvr() {
     }
 }
 
+bool OverlayComponent::clear_swgr_openvr_slate() {
+    if (!m_swgr_openvr_slate_bound) { return true; }
+    auto* overlay = vr::VROverlay();
+    if (!overlay || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid) { return false; }
+    const auto error = overlay->ClearOverlayTexture(m_slate_overlay_handle);
+    if (error != vr::VROverlayError_None) {
+        SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] ClearOverlayTexture rejected: {}",
+            overlay->GetOverlayErrorNameFromEnum(error));
+        return false;
+    }
+    m_swgr_openvr_slate_bound = false;
+    return true;
+}
+
+bool OverlayComponent::clear_guarded_openvr_slate() {
+    if (!m_guarded_openvr_slate_bound) { return true; }
+    auto* overlay = vr::VROverlay();
+    if (!overlay || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid ||
+        overlay->ClearOverlayTexture(m_slate_overlay_handle) != vr::VROverlayError_None) { return false; }
+    m_guarded_openvr_slate_bound = false;
+    return true;
+}
+
+bool OverlayComponent::clear_openvr_movie() {
+    if (!m_openvr_movie_bound && !m_openvr_movie_visible) { return true; }
+    auto* overlay = vr::VROverlay();
+    if (!overlay || m_openvr_movie_handle == vr::k_ulOverlayHandleInvalid) { return false; }
+    if (overlay->HideOverlay(m_openvr_movie_handle) == vr::VROverlayError_None) {
+        m_openvr_movie_visible = false;
+    }
+    if (overlay->ClearOverlayTexture(m_openvr_movie_handle) != vr::VROverlayError_None) { return false; }
+    m_openvr_movie_bound = false;
+    m_openvr_panel_replaces_slate = false;
+    return !m_openvr_movie_visible;
+}
+
+bool OverlayComponent::present_openvr_movie(const vr::Texture_t& texture, uint32_t width, uint32_t height, bool dispatch, bool menu) {
+    auto* overlay = vr::VROverlay();
+    const auto vr = VR::get();
+    if (!overlay || !vr || !vr->is_openvr_native_layer_mode() || !vr->is_hmd_active() || !texture.handle) {
+        return false;
+    }
+    if (m_openvr_movie_handle == vr::k_ulOverlayHandleInvalid) {
+        auto handle = vr::k_ulOverlayHandleInvalid;
+        if (overlay->CreateOverlay("UEVR.Cinematic", "UEVR Cinematic", &handle) != vr::VROverlayError_None) { return false; }
+        if (overlay->SetOverlayFlag(handle, vr::VROverlayFlags_IgnoreTextureAlpha, !menu) != vr::VROverlayError_None ||
+            overlay->SetOverlayInputMethod(handle, vr::VROverlayInputMethod_None) != vr::VROverlayError_None) {
+            overlay->DestroyOverlay(handle);
+            return false;
+        }
+        m_openvr_movie_handle = handle;
+    }
+    if (!place_openvr_panel(m_openvr_movie_handle, width, height, !dispatch && m_ui_follows_view->value(),
+            nullptr, dispatch ? 0.01f : 0.0f)) { return false; }
+    m_openvr_movie_bound = true;
+    if (const auto error = overlay->SetOverlayTexture(m_openvr_movie_handle, &texture); error != vr::VROverlayError_None) {
+        SPDLOG_WARNING_EVERY_N_SEC(3, "[OpenVR][Movie] SetOverlayTexture rejected: {}", overlay->GetOverlayErrorNameFromEnum(error));
+        return false;
+    }
+    if (!m_openvr_movie_visible && overlay->ShowOverlay(m_openvr_movie_handle) != vr::VROverlayError_None) { return false; }
+    m_openvr_movie_visible = true;
+    m_openvr_panel_replaces_slate = !dispatch;
+    return true;
+}
+
 void OverlayComponent::update_slate_openvr() {
     auto vr = VR::get();
 
@@ -328,12 +406,72 @@ void OverlayComponent::update_slate_openvr() {
         return;
     }
 
-    if (!vr->is_gui_enabled()) {
+    if (m_openvr_panel_replaces_slate) {
         vr::VROverlay()->ClearOverlayTexture(m_slate_overlay_handle);
         return;
     }
 
+    if (g_framework->is_dx11() && vr->m_d3d11.uses_daysgone_openvr_ahud()) {
+        auto* overlay = vr::VROverlay();
+        auto* ffsr = vr->m_fake_stereo_hook.get();
+        auto* ui = vr->m_d3d11.get_ui_tex().Get();
+        const auto source = vr->m_d3d11.get_daysgone_openvr_ahud_image_source();
+        if (overlay && ffsr && ui && source && vr->is_openvr_native_layer_mode() && vr->is_gui_enabled() &&
+            source == ffsr->get_daysgone_openvr_ahud_source()) {
+            D3D11_TEXTURE2D_DESC desc{};
+            ui->GetDesc(&desc);
+            if (!m_daysgone_openvr_pose.valid) {
+                m_daysgone_openvr_pose.rotation_offset = vr->get_rotation_offset();
+                m_daysgone_openvr_pose.pre_flattened_rotation = vr->get_pre_flattened_rotation();
+                m_daysgone_openvr_pose.standing_origin = vr->get_standing_origin();
+                m_daysgone_openvr_pose.valid = true;
+            }
+            if (place_openvr_panel(m_slate_overlay_handle, desc.Width, desc.Height, false, &m_daysgone_openvr_pose)) {
+                const vr::Texture_t texture{ui, vr::TextureType_DirectX, vr::ColorSpace_Auto};
+                m_daysgone_openvr_ahud_bound = true;
+                if (overlay->SetOverlayTexture(m_slate_overlay_handle, &texture) == vr::VROverlayError_None) {
+                    ffsr->note_daysgone_ahud_overlay_submitted(source);
+                    SPDLOG_INFO_ONCE("[DaysGone][OpenVR][AHUD] Submitted verified fixed-stage UI");
+                    return;
+                }
+            }
+        }
+        if (ffsr) { ffsr->invalidate_daysgone_ahud_submission(); }
+        if (overlay) { overlay->ClearOverlayTexture(m_slate_overlay_handle); }
+        return;
+    }
+    if (m_daysgone_openvr_ahud_bound) {
+        auto* overlay = vr::VROverlay();
+        if (!overlay || overlay->ClearOverlayTexture(m_slate_overlay_handle) != vr::VROverlayError_None) { return; }
+        m_daysgone_openvr_ahud_bound = false;
+    }
+    if (m_daysgone_openvr_pose.valid) { m_daysgone_openvr_pose = {}; }
+
+    const auto swgr_mode = D3D12Component::uses_swgr_openvr_slate(vr.get());
+    if (!swgr_mode && m_swgr_openvr_slate_mode && !clear_swgr_openvr_slate()) { return; }
+    m_swgr_openvr_slate_mode = swgr_mode;
+
+    if (!vr->is_gui_enabled()) {
+        if (swgr_mode || m_swgr_openvr_slate_bound) { clear_swgr_openvr_slate(); }
+        else { vr::VROverlay()->ClearOverlayTexture(m_slate_overlay_handle); }
+        return;
+    }
+
+    const auto swgr = swgr_mode ? vr->m_d3d12.get_swgr_openvr_slate(vr.get()) : std::nullopt;
+    if (swgr_mode && !swgr) {
+        clear_swgr_openvr_slate();
+        return;
+    }
+    if (swgr_mode && (!vr::VROverlay() || m_slate_overlay_handle == vr::k_ulOverlayHandleInvalid)) {
+        SPDLOG_WARNING_EVERY_N_SEC(5, "[SWGR][OpenVR][SlateUI] Runtime did not provide a Slate overlay handle");
+        return;
+    }
+
     const auto is_d3d11 = g_framework->get_renderer_type() == Framework::RendererType::D3D11;
+    if (!is_d3d11 && !swgr_mode && vr->m_d3d12.openvr_ui_suppressed()) {
+        clear_guarded_openvr_slate();
+        return;
+    }
 
     // TODO: do the sizing / scaling calculations below need to take into account non-standard VRTextureBounds_t
     // when we force a symmetrical eye projection matrix?
@@ -376,9 +514,42 @@ void OverlayComponent::update_slate_openvr() {
     const auto steamvr_matrix = Matrix3x4f{glm::rowMajor4(glm_matrix)};
     vr::VROverlay()->SetOverlayTransformAbsolute(m_slate_overlay_handle, vr::TrackingUniverseStanding, (vr::HmdMatrix34_t*)&steamvr_matrix);
 
+    if (swgr) {
+        auto* overlay = vr::VROverlay();
+        const auto width = uevr::swgr::openvr_ui::overlay_width(swgr->size, m_slate_size->value());
+        if (!width) { clear_swgr_openvr_slate(); return; }
+        const auto size_error = overlay->SetOverlayWidthInMeters(m_slate_overlay_handle, *width);
+        if (size_error != vr::VROverlayError_None) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] SetOverlayWidthInMeters rejected: {}",
+                overlay->GetOverlayErrorNameFromEnum(size_error));
+            clear_swgr_openvr_slate();
+            return;
+        }
+        vr::D3D12TextureData_t data{swgr->texture, swgr->queue, 0};
+        const vr::Texture_t texture{&data, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
+        m_swgr_openvr_slate_bound = true;
+        const auto error = overlay->SetOverlayTexture(m_slate_overlay_handle, &texture);
+        if (error != vr::VROverlayError_None) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[SWGR][OpenVR][SlateUI] SetOverlayTexture rejected [{}x{} generation={}]: {}",
+                swgr->size.width, swgr->size.height, swgr->generation, overlay->GetOverlayErrorNameFromEnum(error));
+            clear_swgr_openvr_slate();
+        } else if (m_swgr_openvr_slate_generation != swgr->generation) {
+            m_swgr_openvr_slate_generation = swgr->generation;
+            SPDLOG_INFO("[SWGR][OpenVR][SlateUI] Submitted overlay [{}x{} generation={}]",
+                swgr->size.width, swgr->size.height, swgr->generation);
+        }
+        return;
+    }
+
     const auto is_d3d12 = g_framework->get_renderer_type() == Framework::RendererType::D3D12;
     const auto size = is_d3d12 ? g_framework->get_d3d12_rt_size() : g_framework->get_d3d11_rt_size();
-    const auto aspect = size.x / size.y;
+    auto aspect = size.x / size.y;
+    if (is_d3d12 && vr->m_d3d12.openvr_ui_uses_verified_extent()) {
+        if (const auto& texture = vr->m_d3d12.get_openvr_ui_tex().texture; texture) {
+            const auto desc = texture->GetDesc();
+            if (desc.Width && desc.Height) { aspect = static_cast<float>(desc.Width) / desc.Height; }
+        }
+    }
     const auto width_meters = m_slate_size->value() * aspect;
     vr::VROverlay()->SetOverlayWidthInMeters(m_slate_overlay_handle, width_meters);
 
@@ -394,14 +565,30 @@ void OverlayComponent::update_slate_openvr() {
             return;
         }
 
+        auto* queue = g_framework->get_d3d12_hook()->get_command_queue();
+        if (vr->m_d3d12.openvr_ui_uses_verified_extent() &&
+            (!queue || vr->m_d3d12.openvr_ui_verified_queue() != queue)) {
+            clear_guarded_openvr_slate();
+            return;
+        }
         vr::D3D12TextureData_t overlay_tex {
             vr->m_d3d12.get_openvr_ui_tex().texture.Get(),
-            g_framework->get_d3d12_hook()->get_command_queue(),
+            queue,
             0
         };
 
         vr::Texture_t ui_tex{(void*)&overlay_tex, vr::TextureType_DirectX12, vr::ColorSpace_Auto};
-        vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);   
+        m_guarded_openvr_slate_bound = true;
+        const auto error = vr::VROverlay()->SetOverlayTexture(m_slate_overlay_handle, &ui_tex);
+        if (error != vr::VROverlayError_None && vr->m_d3d12.openvr_ui_uses_verified_extent()) {
+            SPDLOG_WARNING_EVERY_N_SEC(2, "[OpenVR][SlateUI] Overlay rejected verified image: {}", static_cast<int>(error));
+            clear_guarded_openvr_slate();
+            return;
+        }
+        if (error == vr::VROverlayError_None && sdk::galactic_racer::current_game()) {
+            // Remember the legacy image so a transition into Native can hide it until the copy is ready.
+            m_swgr_openvr_slate_bound = true;
+        }
     }
 }
 
@@ -846,6 +1033,49 @@ const char* get_ui_layer_pose_refusal_reason(const UILayerPoseBasis* pose_basis,
 
     return "none";
 }
+}
+
+bool OverlayComponent::place_openvr_panel(vr::VROverlayHandle_t handle, uint32_t width, uint32_t height, bool follow_view,
+    const UILayerPoseBasis* basis, float depth_bias) {
+    auto* overlay = vr::VROverlay();
+    const auto vr = VR::get();
+    const auto height_meters = m_slate_size->value();
+    if (!overlay || !vr || handle == vr::k_ulOverlayHandleInvalid || width == 0 || width > 16384 ||
+        height == 0 || height > 16384 || !std::isfinite(height_meters) ||
+        height_meters <= 0 || height_meters > 10.0f) { return false; }
+    const auto width_meters = height_meters * (static_cast<float>(width) / height);
+    if (width_meters > 40.0f) { return false; }
+    auto matrix = Matrix4x4f{make_slate_stage_rotation(vr.get(),
+        basis ? basis->rotation_offset : vr->get_rotation_offset(),
+        basis ? basis->pre_flattened_rotation : vr->get_pre_flattened_rotation())};
+    if (follow_view) {
+        vr::TrackedDevicePose_t pose{};
+        auto* system = vr::VRSystem();
+        if (!system) { return false; }
+        system->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, &pose, 1);
+        if (!pose.bPoseIsValid) { return false; }
+        Matrix3x4f transform{};
+        std::memcpy(&transform, &pose.mDeviceToAbsoluteTracking, sizeof(pose.mDeviceToAbsoluteTracking));
+        const auto tracking = glm::rowMajor4(Matrix4x4f{transform});
+        matrix = glm::extractMatrixRotation(tracking);
+        matrix[3] += tracking[3];
+    } else {
+        matrix[3] += basis ? basis->standing_origin : vr->get_standing_origin();
+    }
+    matrix[3] -= matrix[2] * (m_slate_distance->value() + depth_bias);
+    matrix[3] += matrix[0] * m_slate_x_offset->value() + matrix[1] * m_slate_y_offset->value();
+    matrix[3].w = 1.0f;
+    const auto rows = Matrix3x4f{glm::rowMajor4(matrix)};
+    vr::HmdMatrix34_t transform{};
+    static_assert(sizeof(rows) == sizeof(transform));
+    std::memcpy(&transform, &rows, sizeof(transform));
+    for (const auto& row : transform.m) {
+        for (const auto value : row) { if (!std::isfinite(value)) { return false; } }
+    }
+    const vr::VRTextureBounds_t bounds{0.0f, 0.0f, 1.0f, 1.0f};
+    return overlay->SetOverlayTextureBounds(handle, &bounds) == vr::VROverlayError_None &&
+        overlay->SetOverlayWidthInMeters(handle, width_meters) == vr::VROverlayError_None &&
+        overlay->SetOverlayTransformAbsolute(handle, vr::TrackingUniverseStanding, &transform) == vr::VROverlayError_None;
 }
 
 std::optional<std::reference_wrapper<XrCompositionLayerQuad>> OverlayComponent::OpenXR::generate_dispatch_movie_layer() {
