@@ -32577,18 +32577,21 @@ static void log_first_stereo_view_index(std::atomic<uint32_t>& seen, const char*
         module ? caller - (uintptr_t)*module : 0);
 }
 
+// The index of the last AdjustViewRect call (see ExtraViewFilter).
+static thread_local int32_t t_last_view_rect_index = -1;
+
 // The view index (0..3) of a stereo hook call, or -1 when Quad View is not
 // running or the call is not one of the four views. UE5 hands the hooks the
 // view index (INDEX_NONE = -1 for a mono pass); UE4 hands them the stereo
 // pass, so the position of the call within the viewport draw is used instead.
 // Without a viewport draw hook the engine frame number is the epoch.
-static int32_t resolve_quad_view_index(int32_t raw, uevr::quadview::CallOrder& order) {
+static int32_t resolve_quad_view_index(int32_t raw, uevr::quadview::CallOrder& order, bool extra_view = false) {
     if (!FFakeStereoRenderingHook::is_quad_view_active()) {
         return -1;
     }
 
     if (g_hook->has_double_precision()) {
-        return raw >= 0 ? raw : -1;
+        return raw >= 0 && !extra_view ? raw : -1;
     }
 
     const uint64_t epoch = g_hook->has_game_viewport_client_draw_hook()
@@ -32624,7 +32627,7 @@ static bool quad_view_declares_four_views() {
         !vr->is_splitscreen_compatibility_enabled();
 }
 
-bool FFakeStereoRenderingHook::is_quad_view_active() {
+bool FFakeStereoRenderingHook::is_quad_view_wanted() {
     if (!quad_view_declares_four_views()) {
         return false;
     }
@@ -32638,9 +32641,15 @@ bool FFakeStereoRenderingHook::is_quad_view_active() {
         return false;
     }
 
-    // UE4 is allowed to declare its four view states early, but the four views
-    // only start once the game's own queries have been off for a while.
-    return g_hook->has_double_precision() || VR::get()->is_quad_view_ue4_ready();
+    return true;
+}
+
+bool FFakeStereoRenderingHook::is_quad_view_active() {
+    // The view states are declared early, but the four views only start once
+    // instanced stereo is off and, on UE4, the game's own queries have been
+    // off for a while.
+    return is_quad_view_wanted() && VR::get()->is_quad_view_instancing_off() &&
+        (g_hook->has_double_precision() || VR::get()->is_quad_view_ue4_ready());
 }
 
 void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
@@ -32663,6 +32672,7 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     const bool medium_one_based_eye_pass = medium_is_current_game();
     // Quad View: the view index 0..3, or -1 (off, or a mono pass).
     static thread_local uevr::quadview::CallOrder quad_rect_order{};
+    t_last_view_rect_index = index;
     const int32_t quad_index = resolve_quad_view_index(index, quad_rect_order);
     const bool quad_view = quad_index >= 0;
     static std::atomic<uint32_t> seen_indices{};
@@ -32778,7 +32788,10 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
     // Quad View: views 0..3 are wide L, wide R, sharp L, sharp R (or the sharp
     // pair first, see slot_for_view); -1 when off or for a mono pass.
     static thread_local uevr::quadview::CallOrder quad_offset_order{};
-    const int32_t quad_index = resolve_quad_view_index(view_index, quad_offset_order);
+    static thread_local uevr::quadview::ExtraViewFilter quad_offset_filter{};
+    const bool extra_view = !g_hook->m_inside_manual_view_offset &&
+        quad_offset_filter.is_extra(view_index, t_last_view_rect_index, (uintptr_t)_ReturnAddress());
+    const int32_t quad_index = resolve_quad_view_index(view_index, quad_offset_order, extra_view);
     const bool quad_view = quad_index >= 0;
     const auto quad_slot = uevr::quadview::slot_for_view(quad_index, false, VR::get()->is_quad_view_sharp_first());
     // The first view of each eye in render order samples the pose and runs
@@ -33377,7 +33390,9 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 
     const bool medium_one_based_projection_pass = medium_is_current_game();
     static thread_local uevr::quadview::CallOrder quad_projection_order{};
-    const int32_t quad_index = resolve_quad_view_index(view_index, quad_projection_order);
+    static thread_local uevr::quadview::ExtraViewFilter quad_projection_filter{};
+    const bool extra_view = quad_projection_filter.is_extra(view_index, t_last_view_rect_index, (uintptr_t)_ReturnAddress());
+    const int32_t quad_index = resolve_quad_view_index(view_index, quad_projection_order, extra_view);
     const bool quad_view = quad_index >= 0; // -1: Quad View off, or a mono pass
     static std::atomic<uint32_t> seen_indices{};
     log_first_stereo_view_index(seen_indices, "CalculateStereoProjectionMatrix", view_index, (uintptr_t)_ReturnAddress());

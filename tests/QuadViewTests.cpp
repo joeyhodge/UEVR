@@ -342,6 +342,49 @@ static void shape_tests() {
         "a wide sprite ignores the sharp-area shape, outline and blend");
 }
 
+static void instanced_stereo_tests() {
+    using Gate = q::InstancedStereoGate;
+    using State = Gate::State;
+
+    Gate off{};
+    expect(!off.step(true, 0.0f) && off.state == State::Ready, "a game without instanced stereo starts at once");
+    Gate none{};
+    expect(!none.step(true, std::nullopt) && none.state == State::Ready, "so does a game without the setting");
+
+    Gate on{};
+    expect(on.step(true, 1.0f) && on.state == State::Waiting, "with it on, it is turned off first");
+    uint32_t frames = 0;
+    while (on.state != State::Ready && frames < 100) {
+        expect(on.step(true, 0.0f), "it is held off while waiting");
+        ++frames;
+    }
+    expect(frames > Gate::SETTLE_FRAMES && frames < 10, "the views start a few frames after it went off");
+    expect(on.step(true, 0.0f) && on.state == State::Ready, "it stays held off while they run");
+    expect(on.step(true, 1.0f) && on.state == State::Waiting, "the views stop if something turns it back on");
+    expect(on.step(true, 0.0f) && on.state == State::Waiting, "and wait again");
+    expect(!on.step(false, std::nullopt) && on.state == State::Off, "leaving Quad View releases it");
+
+    Gate stuck{};
+    for (uint32_t i = 0; i <= Gate::GIVE_UP_FRAMES; ++i) {
+        stuck.step(true, 1.0f);
+        expect(stuck.state != State::Ready, "the views never start with it on");
+    }
+    expect(stuck.state == State::Refused && !stuck.step(true, 1.0f), "a setting that does not budge is given up on");
+}
+
+static void extra_view_tests() {
+    constexpr uintptr_t engine = 0x1000, game = 0x2000;
+    q::ExtraViewFilter f{};
+    expect(!f.is_extra(0, 0, engine) && !f.is_extra(1, 1, engine), "the engine's eyes are views");
+    expect(f.is_extra(2, 1, game), "an index of 2 from elsewhere, without a rectangle, is not");
+    expect(!f.is_extra(2, 2, engine) && !f.is_extra(3, 3, engine), "the engine's third and fourth views are");
+    expect(f.is_extra(2, 3, game), "the extra view is still told apart while four views run");
+    expect(!f.is_extra(2, 0, engine), "the engine's code is always trusted");
+    expect(!f.is_extra(-1, 3, game), "a mono pass is not an extra view");
+    q::ExtraViewFilter unknown{};
+    expect(!unknown.is_extra(2, 0, game), "nothing is dropped before the engine's code is known");
+}
+
 static void outline_tests() {
     const auto same = [](const q::Rect& a, const q::Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
     const q::Rect view{100, 200, 1000, 500};
@@ -401,6 +444,8 @@ int main() {
         order_tests();
         call_order_tests();
         culling_tests();
+        instanced_stereo_tests();
+        extra_view_tests();
         outline_tests();
         layer_tests();
     } catch (const std::exception& e) {

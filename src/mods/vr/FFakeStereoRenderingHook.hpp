@@ -849,6 +849,9 @@ public:
     // of the compatibility modes that own the view list.
     static bool is_quad_view_active();
 
+    // The same, before the gates that wait for engine settings to settle.
+    static bool is_quad_view_wanted();
+
     // Wide-view LOD: 0 = learning the init-options layout, 1 = active,
     // 2 = unavailable in this game (layout not recognised), 3 = constructor not hooked,
     // 4 = off (the LOD scale is 1.0, nothing is scanned or written).

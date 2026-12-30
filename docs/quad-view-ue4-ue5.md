@@ -463,6 +463,25 @@ there would patch the wrong code.
 UE5.0.3 also passes a negative view index into `GetViewPassForIndex`; the hook
 returns `eSSP_FULL` for it, which is what later UE5 versions do themselves.
 
+### 27. A game that ships with instanced stereo
+
+**Symptom.** Assetto Corsa Rally (UE5.6.1, D3D12) crashed in its own renderer
+right after the first four-view frame.
+
+**Cause.** The game has `vr.InstancedStereo` on. Unreal then draws a primary
+view together with the one after it, as a left/right pair. In the same game,
+modes that give the engine a single view crashed because that second view was
+missing. That instanced stereo also causes the four-view crash is likely, not
+proven.
+
+**Fix.** `InstancedStereoGate` sets the variable to 0, checks that it reads 0,
+and starts the four views a few frames later. The `FSceneView` constructor
+reads it again for every view. The game gets its value back when Quad View is
+turned off. Not tested in a headset yet.
+
+The same game also asks for a view with an index of 2 of its own.
+`ExtraViewFilter` keeps it apart from Quad View's left sharp view.
+
 ## What is still unsupported
 
 - **UE4 + D3D11 with four views.** It still crashes in `D3D11Query`; use
