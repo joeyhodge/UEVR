@@ -41,6 +41,7 @@
 #include "D3D12Component.hpp"
 #include "UECompatibility.hpp"
 #include "d3d12/UE60SlateAlpha.hpp"
+#include "UE60TargetRecovery.hpp"
 #include "NativeOpenXRArrayD3D12.hpp"
 #include "NativeOpenXRSubmitGuard.hpp"
 #include "GalacticRacerRenderTargets.hpp"
@@ -3150,9 +3151,21 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
     const bool ue60 = sdk::get_engine_version().is_validated_ue6();
     const auto ue60_retired = [&] {
-        // Slate may also be referenced by a separate spectator or screen list.
-        // Poll only at generation boundaries; never recycle an in-flight heap.
-        return shf_scene_consumers_retired(true) && m_ue58_spectator_tex.commands.references_retired() &&
+        // Scene and UI descriptors can be read by lists other than their own.
+        // Poll only at generation boundaries, before recording new consumers.
+        if (m_ue58_converted_ui_consumer_fence_value) {
+            if (!m_ue58_converted_ui_consumer_fence) { return false; }
+            const auto completed = m_ue58_converted_ui_consumer_fence->GetCompletedValue();
+            if (completed == UINT64_MAX || completed < m_ue58_converted_ui_consumer_fence_value) { return false; }
+        }
+        for (auto& slot : m_ue58_ui_source_slots) {
+            if (!slot.texture.commands.references_retired()) { return false; }
+        }
+        for (auto& texture : m_ue58_converted_ui_tex) {
+            if (!texture.commands.references_retired()) { return false; }
+        }
+        return shf_scene_consumers_retired(true) && m_backbuffer_copy.commands.references_retired() &&
+            m_scene_capture_tex.commands.references_retired() && m_ue58_spectator_tex.commands.references_retired() &&
             std::all_of(m_backbuffer_textures.begin(), m_backbuffer_textures.end(), [](const auto& t) {
                 return !t || t->commands.references_retired();
             });
@@ -3162,7 +3175,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             vr->m_openxr->end_mono_transition_frame();
             return vr::VRCompositorError_None;
         }
-        if (ue60 && vr->get_runtime()->is_openxr() && m_game_ui_tex.texture && !ue60_retired()) {
+        if (ue60 && vr->get_runtime()->is_openxr() &&
+            (m_game_tex.texture || m_backbuffer_copy.texture || m_game_ui_tex.texture) && !ue60_retired()) {
             vr->m_openxr->close_synced_frame_without_layers("ue6_resize_retirement");
             return vr::VRCompositorError_None;
         }
@@ -3646,18 +3660,35 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     ComPtr<ID3D12Resource> pre57_ui_native;
     const bool pre57_ui_handled = ffsr->get_render_target_manager()->try_get_pre57_slate_ui_native(ui_target, pre57_ui_native);
     ComPtr<ID3D12Resource> ue60_ui;
+    const bool ue60_openxr = ue60 && runtime->is_openxr();
+    auto missing_slate = uevr::ue60::MissingSlate::Legacy;
     if (ue60) {
-        if (ui_target && ui_target != ffsr->get_render_target_manager()->get_render_target()) {
-            if (!ffsr->get_render_target_manager()->try_get_ue60_slate_ui_native(ui_target, ue60_ui)) {
-                ue60_ui = static_cast<ID3D12Resource*>(ui_target->get_native_resource());
-            }
-            if (ue60_ui.Get() == backbuffer.Get() || ue60_ui.Get() == real_backbuffer.Get() ||
-                ue60_ui.Get() == m_scene_capture_tex.texture.Get()) { ue60_ui.Reset(); }
+        auto* const rtm = ffsr->get_render_target_manager();
+        uint64_t generation{};
+        const bool owned = rtm->try_get_ue60_slate_ui_native(ui_target, ue60_ui, generation);
+        if (!owned && ui_target && ui_target != rtm->get_render_target()) {
+            ue60_ui = static_cast<ID3D12Resource*>(ui_target->get_native_resource());
         }
-        if (runtime->is_openxr() && m_game_ui_tex.texture &&
-            m_game_ui_tex.texture.Get() != ue60_ui.Get() && !ue60_retired()) {
-            vr->m_openxr->close_synced_frame_without_layers("ue6_slate_retirement");
-            return vr::VRCompositorError_None;
+        if (ue60_ui.Get() == backbuffer.Get() || ue60_ui.Get() == real_backbuffer.Get() ||
+            ue60_ui.Get() == m_scene_capture_tex.texture.Get()) { ue60_ui.Reset(); }
+
+        if (ue60_openxr) {
+            namespace recovery = uevr::ue60;
+            if (!ue60_ui) { missing_slate = recovery::missing_slate(owned, generation); }
+            const bool recover = missing_slate == recovery::MissingSlate::RecoverPublished;
+            const bool rebind = backbuffer.Get() != real_backbuffer.Get() && !use_stable_external_backbuffer_copy &&
+                (m_backbuffer_copy.texture || recovery::replacing_borrowed_scene(
+                    m_game_tex.texture.Get(), backbuffer.Get(), texture_context_has_views(m_game_tex)));
+            const bool replace_ui = recover || (m_game_ui_tex.texture && m_game_ui_tex.texture.Get() != ue60_ui.Get());
+            const auto pending = recovery::pending_target(rebind, replace_ui, ue60_retired);
+            if (pending != recovery::PendingTarget::None) {
+                vr->m_openxr->close_synced_frame_without_layers(pending == recovery::PendingTarget::Scene
+                    ? "ue6_scene_retirement" : "ue6_slate_retirement");
+                return vr::VRCompositorError_None;
+            }
+            if (recover && rtm->request_ue60_ui_recovery(generation)) {
+                SPDLOG_INFO_EVERY_N_SEC(2, "[UE6][Glory][SlateUI] Requested dedicated-only recovery for generation {}", generation);
+            }
         }
     }
     const auto native_ui_resource = [&]() -> ID3D12Resource* {
@@ -3850,6 +3881,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     }();
 
     if (real_backbuffer_copy_needs_setup) {
+        if (ue60_openxr && (m_game_tex.texture || m_backbuffer_copy.texture) && !ue60_retired()) {
+            vr->m_openxr->close_synced_frame_without_layers("ue6_scene_retirement");
+            return vr::VRCompositorError_None;
+        }
         spdlog::info("[VR] Setting up game texture as copy of backbuffer");
 
         if (dune_use_final_present_backbuffer && m_game_tex.texture.Get() != nullptr) {
@@ -3880,24 +3915,38 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
         if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&backbuffer_copy2)))) {
             spdlog::error("[VR] Failed to create backbuffer copy.");
+            if (ue60_openxr) { close_openxr_setup_failure_frame(); }
             return vr::VRCompositorError_None;
         }
 
         if (!m_backbuffer_copy.setup(device, backbuffer_copy2.Get(), std::nullopt, std::nullopt, L"Backbuffer Copy")) {
             spdlog::error("[VR] Failed to fully setup backbuffer copy.");
             m_backbuffer_copy.reset();
+            if (ue60_openxr) {
+                close_openxr_setup_failure_frame();
+                return vr::VRCompositorError_None;
+            }
         }
 
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; // UE backbuffer is not VR compatible, so we need to copy it to a new texture with this one.
 
         if (FAILED(device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&backbuffer_copy)))) {
             spdlog::error("[VR] Failed to create backbuffer copy.");
+            if (ue60_openxr) {
+                m_backbuffer_copy.reset();
+                close_openxr_setup_failure_frame();
+            }
             return vr::VRCompositorError_None;
         }
 
         if (!m_game_tex.setup(device, backbuffer_copy.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, L"Game Texture")) {
             spdlog::error("[VR] Failed to fully setup game texture.");
             m_game_tex.reset();
+            if (ue60_openxr) {
+                m_backbuffer_copy.reset();
+                close_openxr_setup_failure_frame();
+                return vr::VRCompositorError_None;
+            }
         } else {
             for (auto& commands : m_game_tex_commands) {
                 commands.setup(L"Game Texture Commands");
@@ -4327,9 +4376,16 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     (uint32_t)borrowed_desc.Flags);
             }
 
+            // A later fallback to a same-size real backbuffer must allocate its
+            // own destination, never clear or render into the borrowed scene.
+            if (ue60_openxr && m_backbuffer_copy.texture) { m_backbuffer_copy.reset(); }
             if (!m_game_tex.setup(device, backbuffer.Get(), borrowed_rtv_format, borrowed_srv_format, L"Game Texture")) {
                 spdlog::error("[VR] Failed to fully setup game texture.");
                 m_game_tex.reset();
+                if (ue60_openxr) {
+                    close_openxr_setup_failure_frame();
+                    return vr::VRCompositorError_None;
+                }
             }
         }
     }
@@ -4977,7 +5033,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         ffsr->set_should_recreate_textures(true);
                     }
                 }
-            } else if (native == nullptr) {
+            } else if (native == nullptr && missing_slate == uevr::ue60::MissingSlate::Legacy) {
                 spdlog::error("[VR] Recreating UI texture because native resource is null");
                 ffsr->set_should_recreate_textures(true);
             }
@@ -5941,11 +5997,13 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 &box, scene_source_state, ENGINE_SRC_COLOR);
             if (keep_legacy_spectator_mode) {
                 draw_spectator_view(spectator_commands.cmd_list.Get(), is_right_eye_frame,
-                    &m_ue58_spectator_tex, ENGINE_SRC_COLOR, true, true);
+                    &m_ue58_spectator_tex, ENGINE_SRC_COLOR, true, true,
+                    ue60_openxr ? &unavailable_ui : nullptr);
                 spectator_mirror_drawn = true;
             } else {
                 spectator_mirror_drawn = draw_spectator_view(spectator_commands, is_right_eye_frame,
-                    m_ue58_spectator_tex, spectator::Source::whole);
+                    m_ue58_spectator_tex, spectator::Source::whole,
+                    ue60_openxr ? &unavailable_ui : nullptr);
             }
             spectator_commands.execute();
 
@@ -7997,6 +8055,15 @@ void D3D12Component::on_reset(VR* vr, bool mono_retired) {
         commands.reset();
     }
 
+    // ResizeBuffers can enter on_reset directly. Drain the two desktop
+    // readers before dropping their backbuffer, UI and scene descriptors.
+    const bool reset_mirror_first = (m_ue58_spectator_tex.texture || m_game_ui_tex.texture) &&
+        runtime->is_openxr() && sdk::get_engine_version().is_validated_ue6();
+    if (reset_mirror_first) {
+        m_ue58_spectator_tex.reset();
+        m_game_ui_tex.reset();
+    }
+
     for (auto& backbuffer : m_backbuffer_textures) {
         backbuffer.reset();
     }
@@ -8014,12 +8081,12 @@ void D3D12Component::on_reset(VR* vr, bool mono_retired) {
     m_openvr_slate_retire_fence.Reset();
     m_openvr_ui_suppressed.store(true, std::memory_order_release);
     m_openvr_ui_verified_extent.store(false, std::memory_order_release);
-    m_game_ui_tex.reset();
+    if (!reset_mirror_first) { m_game_ui_tex.reset(); }
     reset_ue58_converted_ui_textures();
     m_game_tex.reset();
     m_sw_zero_company_scene_source_tex.reset();
     m_sw_zero_company_scene_snapshot_tex.reset();
-    m_ue58_spectator_tex.reset();
+    if (!reset_mirror_first) { m_ue58_spectator_tex.reset(); }
     m_ue58_dedicated_ui_spectator_valid = false;
     m_scene_capture_tex.reset();
     release_retired_spectator_capture_reads();

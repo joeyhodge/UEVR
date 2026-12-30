@@ -43812,17 +43812,21 @@ struct VRRenderTargetManager_Base::UE58UITextureOwner {
 };
 
 bool VRRenderTargetManager_Base::try_get_ue60_slate_ui_native(
-    FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native) {
+    FRHITexture2D* texture, Microsoft::WRL::ComPtr<ID3D12Resource>& native, uint64_t& published_generation) {
+    published_generation = 0;
     if (!glory_ue60_image()) { return false; }
     // A cancelled generation is not permission to rediscover a native
     // resource through the old FRHITexture. Keep the root through acquisition.
     native.Reset();
     const auto ticket = ue58_ui_initialization.try_retain_published(dedicated_ui_width, dedicated_ui_height);
-    if (!ticket || !ticket->owner || !texture || texture != get_dedicated_ui_target()) { return true; }
+    // A busy gate, pending creation or stale caller is not evidence of a bad owner.
+    if (!ticket || !ticket->owner || texture != get_dedicated_ui_target()) { return true; }
     const auto& owner = *ticket->owner;
+    if (texture && owner.glory_identity.rhi_texture != reinterpret_cast<uintptr_t>(texture)) { return true; }
+    published_generation = ticket->generation;
+    if (!texture || texture == get_render_target()) { return true; }
     const auto& hook = g_framework->get_d3d12_hook();
     if (!hook || !owner.glory_native || owner.glory_device != hook->get_device() || !owner.rooted ||
-        owner.glory_identity.rhi_texture != reinterpret_cast<uintptr_t>(texture) ||
         !uevr::ue58_owned_ui::resource_matches(reinterpret_cast<uintptr_t>(owner.texture.get()),
             owner.glory_identity, ticket->width, ticket->height,
             [](uintptr_t address, auto& out) { return safe_read_value(address, out); }) ||
@@ -44705,7 +44709,7 @@ void VRRenderTargetManager_Base::request_dedicated_ui_target(uint32_t width, uin
                 dedicated_ui_target = nullptr;
                 dedicated_ui_width = width;
                 dedicated_ui_height = height;
-            });
+            }, /*consume_recovery=*/true);
         try_schedule_dedicated_ui_creation();
         return;
     }
