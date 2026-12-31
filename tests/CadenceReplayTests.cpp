@@ -491,16 +491,29 @@ int test_native_openxr_submit_guard() {
     }
     const auto guard_start = dx12.find("omit_native_fix_scene = stale_native_capture.may_withhold(");
     const auto guard_end = dx12.find("!omit_native_fix_scene && scene_depth_tex", guard_start);
+    const auto submit = dx12.find("vr->m_openxr->end_frame(", guard_end);
+    const auto submit_end = dx12.find(");", submit);
+    const auto retry = dx12.find("if (!glory_frame.bridge && !omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID)", guard_end);
+    // Inspect the first actual call, not a later retry. The Glory receipt must
+    // follow, not replace, the independent stale-packet omission argument.
+    auto call = submit < submit_end && submit_end < retry ? dx12.substr(submit, submit_end - submit) : std::string{};
+    std::erase_if(call, [](char c) { return c == ' ' || c == '\r' || c == '\n' || c == '\t'; });
+    const auto guarded_call = call.ends_with(
+        ",nullptr,dispatch_movie,omit_native_fix_scene"
+        ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr");
     expect(guard_start != std::string::npos && guard_end != std::string::npos &&
         dx12.find("if (!omit_native_fix_scene) {", guard_start) < guard_end &&
         dx12.find("m_last_native_fix_guarded_serial = stale_native_capture.serial;", guard_start) < guard_end &&
-        dx12.find("nullptr, dispatch_movie, omit_native_fix_scene)", guard_end) != std::string::npos &&
-        dx12.find("if (!omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID)", guard_end) != std::string::npos,
+        guarded_call && retry != std::string::npos,
         "packed color and depth copies are skipped together, and a guarded frame never retries with projection");
 
     const auto xr = source("src/mods/vr/runtimes/OpenXR.cpp");
     const auto end_frame = xr.find("XrResult OpenXR::end_frame(");
     const auto generate_projection = xr.find("if (!omit_native_fix_scene && packed_scene_matches()", end_frame);
+    expect(xr.find("if (bridge_requested && !keep_glory_pair) { omit_native_fix_scene = true; }", end_frame) < generate_projection &&
+        xr.find("this->end_frame_data.clear(keep_glory_pair);", end_frame) < generate_projection &&
+        xr.find("!keep_glory_pair && i < projection_layer_views.size()", generate_projection) != std::string::npos,
+        "a lost bridge omits rather than retags an old scene, and a valid bridge preserves its original views");
     const auto keep_ui = xr.find("layers.assign(quad_layers.begin(), quad_layers.end());", generate_projection);
     // The profiling build wraps this exact call in a scoped CPU timing zone.
     const auto xr_end_frame = std::min(
