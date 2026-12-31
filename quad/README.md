@@ -37,8 +37,12 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   `-ExecCmds="r.AntiAliasingMethod 1,r.EyeAdaptationQuality 0,r.DynamicRes.OperationMode 0,r.ScreenPercentage 100"`.
   The pilot checks these inputs; it does not set them, unload plugins, or edit game settings.
   On UE4.27.2 use `r.DefaultFeature.AntiAliasing` instead of `r.AntiAliasingMethod`.
-  The UE4 tests use FXAA (`1`), manual exposure, 100% screen percentage and dynamic
-  resolution off. Some Shipping builds ignore console overrides.
+  UE4.27.2 keeps 100% screen percentage and dynamic resolution off. In addition to
+  Off or FXAA, verified layouts can use built-in TAA (`2`) with
+  `r.TemporalAA.Upsampling=0`. No DLSS, FSR or other temporal upscaler.
+  Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
+  Only use manual exposure (`0`) if the Native image looks correct with it.
+  Some Shipping builds ignore console overrides.
   For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
   zero can wash out even the Native baseline. No temporal upscalers, dynamic gaze,
   instancing, shader conversion, constant-buffer rewriting or independent depth submission.
@@ -168,7 +172,7 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 4.8-4.19 | No proven four-state allocator. Earlier sampled releases have named stereo states. |
 | 4.20-4.25, 4.26.0-1 | Verify preallocation and pass-to-index rules before any additional view. |
 | 4.26.2, 4.27.0-1 | No verified pass mapping, history allocation and submission contract. |
-| 4.27.2 | Four reviewed monolithic Win64 Shipping layouts with synchronous D3D12 Present. Separate proof for clip-plane projects. No D3D11, linked lighting or shared exposure. |
+| 4.27.2 | Four reviewed monolithic Win64 Shipping layouts with synchronous D3D12 Present. Separate checks for clip planes, TAA and per-pair exposure. No D3D11 or linked lighting. |
 | 5.0 | Indexed views with initial allocation and growth. The sampled 5.0.3 viewport uses a self-resolve, not the 5.1+ explicit transition. Verify the final resource state and legacy command list submission separately. |
 | 5.1-5.5 | Verify indexed growth, draw and Present call sites per binary. Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
@@ -207,6 +211,11 @@ fully dormant: the active player fills the screen, the other rectangle is all
 zero, and both use the same verified CalcSceneView with zero-size early exits.
 Both iterations and the resulting single player's views must still match on
 every draw. Active split screen is unsupported.
+Automatic exposure uses one history per pair, not one shared by all four views.
+The verified renderer constructor checks the copied views and, when needed, redirects
+only the focus right exposure reader to the focus left history before queuing work.
+The four temporal histories remain distinct. Wide and focus brightness may still
+differ; test both in a scene with strong contrast.
 The two Present shapes differ in whether PresentChecked is inlined.
 Require single GPU, the matching direct resource and uniform RENDER_TARGET state
 at every handoff; restore that state for both the XR copy and desktop read.

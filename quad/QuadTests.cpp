@@ -35,7 +35,29 @@ constexpr auto good_start = Start{
     .verified_count_pass_history_path=true
 };
 
+void legacy_optics_contracts() {
+    using namespace shipping427;
+    REQUIRE(allow_aa(0,false,{}) && allow_aa(1,false,1));
+    REQUIRE(allow_aa(2,true,0));
+    REQUIRE(!allow_aa(2,false,0) && !allow_aa(2,true,{}) && !allow_aa(2,true,1));
+    REQUIRE(!allow_aa({},true,0) && !allow_aa(-1,true,0) && !allow_aa(3,true,0));
+    constexpr Resolve temporal{2,0}, downgraded{1,0}, upscale{2,1}, msaa{3,0};
+    REQUIRE(temporal.accepts(2) && downgraded.accepts(2) && !temporal.accepts(1));
+    REQUIRE(!upscale.accepts(2) && !msaa.accepts(2) && temporal != downgraded);
+    constexpr std::array<uintptr_t,4> states{10,20,30,40};
+    REQUIRE(exposure_plan(2, states, {10,10}) == Exposure::unchanged);
+    REQUIRE(exposure_plan(4, states, {10,10,30,10}) == Exposure::pair_focus);
+    REQUIRE(exposure_plan(4, states, {10,10,30,30}) == Exposure::unchanged);
+    REQUIRE(exposure_plan(3, states, {10,10,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,10,10,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,20,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,10,30,40}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, {10,20,30,10}, {10,10,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, {10,20,0,40}, {10,10,0,10}) == Exposure::reject);
+}
+
 void legacy_contracts() {
+    legacy_optics_contracts();
     constexpr LegacyPlayerRect full{1,0,0,0x3f800000u,0x3f800000u}, hidden{1};
     REQUIRE(full.full_and_dormant(1, hidden));
     REQUIRE(!full.full_and_dormant(2, hidden));

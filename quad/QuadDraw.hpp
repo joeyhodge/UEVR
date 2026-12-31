@@ -1,5 +1,6 @@
 #pragma once
 #include "QuadEngine.hpp"
+#include "Quad427Optics.hpp"
 #include "QuadSession.hpp"
 #include <algorithm>
 #include <cmath>
@@ -73,6 +74,9 @@ struct Draw {
     std::array<std::array<double, 6>,2> before{}, after{};
     std::array<Matrix,4> matrices{};
     std::array<uintptr_t,4> histories{};
+    int legacy_aa{};
+    shipping427::Resolve resolved{};
+    std::array<uintptr_t,4> legacy_owners{};
     LocalStates local_states{};
     ExposureInputs exposure{};
     std::array<uintptr_t,4> source_views{};

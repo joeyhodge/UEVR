@@ -225,6 +225,14 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             if (index != i || !memory.load(draw.local_states.data+0x28*i+8,local) || local != histories[i]) {
                 return false;
             }
+            if (fields.legacy_optics) {
+                shipping427::Resolve resolved{};
+                if (!memory.load(view + shipping427::aa_offset, resolved) || !resolved.accepts(draw.legacy_aa) ||
+                    (i && resolved != draw.resolved)) { return false; }
+                draw.resolved = resolved;
+                if (draw.session->shared_exposure &&
+                    !memory.load(view + shipping427::exposure_owner, draw.legacy_owners[i])) { return false; }
+            }
         } else if (!memory.load(view + fields.eye_offset, index) || index != i ||
                    pass != (draw.building() || i == 0 ? fields.primary_pass : fields.secondary_pass)) { return false; }
         for (int j=0; j<i; ++j) { if (histories[j] == histories[i]) { return false; } }
@@ -260,6 +268,9 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             draw.readback[i] = {histories[i], draw.physical_eye(origin), uint64_t(index+1),
                 {uint32_t(actual[0]), uint32_t(actual[1]), uint32_t(actual[2]-actual[0]), uint32_t(actual[3]-actual[1])}};
         }
+    }
+    if (fields.legacy_passes() && draw.session->shared_exposure) {
+        return shipping427::exposure_plan(count, histories, draw.legacy_owners) != shipping427::Exposure::reject;
     }
     return true;
 }
@@ -23072,9 +23083,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 return "Native: waiting for the exact view, pass, target and frame hooks";
             }
             bool shared{};
-            if (const auto* reason = quad::settings_blocker(*adapter, shared)) { return reason; }
+            if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.legacy_aa)) { return reason; }
             if (shared != session->shared_exposure) { return "Native: exposure mode changed; restart the pilot"; }
-            if (shared && (!adapter->local_view_return_rva || !adapter->exposure_offset ||
+            if (shared && !adapter->legacy_passes() && (!adapter->local_view_return_rva || !adapter->exposure_offset ||
                 !g_hook->m_sceneview_data.constructor_hook.enabled() ||
                 g_hook->get_scene_view_constructor_hook_target_address() !=
                     reinterpret_cast<uintptr_t>(utility::get_executable()) + adapter->view_constructor_rva)) {
@@ -23176,7 +23187,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             if (draw.planar_family && (!draw.renderer_verified || (quad::planar_enabled() && !quad::planar_ready()))) {
                 draw.failed = true;
                 vr->quad_status(draw.scene.linked.enabled() ? "Waiting for matching linked views and pose" :
-                    "Waiting for verified renderer-owned views for planar reflections");
+                    "Waiting for verified renderer-owned views and exposure");
                 if (draw.trial) { draw.session->journal.reset(); }
             } else if (!draw.family_seen) { vr->quad_status("Waiting for the primary render family"); }
             else if (!draw.counted) { vr->quad_status("Native: unverified view-count call site"); }
@@ -29737,7 +29748,8 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 } catch (...) { return "Scene target unavailable"; }
                 draw->scene.render_scene = reinterpret_cast<uintptr_t>(si);
                 if (draw->adapter->viewport_getter) { rtm->observe_quad_direct_viewport(target); }
-                if (quad::planar_enabled() || draw->focus_source) {
+                if (quad::planar_enabled() || draw->focus_source ||
+                    (draw->adapter->legacy_passes() && draw->session->shared_exposure)) {
                     draw->planar_family = reinterpret_cast<uintptr_t>(&view_family);
                 }
                 if (!draw->building()) { return nullptr; }

@@ -15,9 +15,10 @@
 #include "QuadImage.hpp"
 #include "Quad57.hpp"
 #include "Quad427.hpp"
+#include "Quad427Optics.hpp"
 
 namespace uevr::quadview {
-bool install_planar_adapter(const EngineAdapter& adapter);
+bool install_renderer_adapter(const EngineAdapter& adapter, bool planar);
 bool prepare_linked57(const EngineAdapter& adapter);
 namespace {
 
@@ -148,14 +149,18 @@ bool verified_legacy_device(uintptr_t device) {
     return reviewed && live == *reviewed;
 }
 
-const char* project_blocker(bool request_linked) {
+const char* project_blocker(bool request_linked, bool automatic_exposure) {
     // Read-only shader setting. Never change it or infer that an actor is present.
     const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
     // Lumen does not require the global clip plane. Only the planar
     // remapper needs that project's visibility and uniform hooks.
     const auto* adapter = verified_engine_adapter();
-    if (auto reason = planar_blocker(clip, clip == 1 && adapter && install_planar_adapter(*adapter))) {
+    if (auto reason = planar_blocker(clip, clip == 1 && adapter && install_renderer_adapter(*adapter, true))) {
         return reason;
+    }
+    if (clip == 0 && automatic_exposure && adapter && adapter->legacy_passes() &&
+        !install_renderer_adapter(*adapter, false)) {
+        return "Native: UE4.27 automatic exposure requires verified renderer copies";
     }
     if (request_linked && (!adapter || adapter->image != Image::shipping57 || !prepare_linked57(*adapter))) {
         return "Native: linked lighting requires a verified UE5.7 Shipping renderer. Disable it and restart.";
@@ -163,19 +168,23 @@ const char* project_blocker(bool request_linked) {
     return nullptr;
 }
 
-const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure) {
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* legacy_aa) {
     using S = PreviewSetting;
     const auto check = preview_setting_blocker;
     if (adapter.legacy_passes()) {
-        if (check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.DefaultFeature.AntiAliasing"))) {
-            return "Native: UE4.27 requires r.DefaultFeature.AntiAliasing=0 or 1";
+        const auto aa = sdk::get_cvar_int(L"Engine", L"r.DefaultFeature.AntiAliasing");
+        if (!shipping427::allow_aa(aa, adapter.legacy_optics,
+                aa == 2 ? sdk::get_cvar_int(L"Engine", L"r.TemporalAA.Upsampling") : std::nullopt)) {
+            return "Native: UE4.27 needs Off, FXAA or verified TAA without temporal upsampling";
         }
+        if (legacy_aa) { *legacy_aa = *aa; }
     } else if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
     if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
     const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
-    shared_exposure = adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
+    shared_exposure = adapter.legacy_passes() ? adapter.legacy_optics && quality == 2 :
+        adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
     if (!shared_exposure) {
         if (auto p = check(S::eye_adaptation, quality)) { return p; }
     }

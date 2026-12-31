@@ -3144,7 +3144,7 @@ std::optional<std::string> VR::initialize_openxr() {
             if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
                 layer.reset();
                 quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
-            } else if (const auto* reason = uevr::quadview::project_blocker(m_quad_linked_lighting->value())) {
+            } else if (const auto* reason = uevr::quadview::project_blocker(m_quad_linked_lighting->value(), quad_shared_exposure)) {
                 layer.reset();
                 quad_status(reason);
             }
