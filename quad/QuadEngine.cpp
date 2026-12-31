@@ -7,16 +7,20 @@
 #include <sdk/DiscoveryMemory.hpp>
 #include <sdk/CVar.hpp>
 #include <sdk/UE59ViewLayout.hpp>
+#include <sdk/Utility.hpp>
 #include <utility/Module.hpp>
 
 #include "QuadEngine.hpp"
 #include "mods/vr/UE584Development.hpp"
 #include "QuadImage.hpp"
+#include "Quad57.hpp"
 
 namespace uevr::quadview {
-bool install_planar_adapter(Image image);
+bool install_planar_adapter(const EngineAdapter& adapter);
 namespace {
+
 constexpr EngineAdapter stock_development{
+    .image = Image::development58,
     .count_return_rva = 0x54d19d4,
     .view_constructor_rva = 0x5e36770,
     .viewport_subobject = 0x28,
@@ -35,6 +39,7 @@ constexpr EngineAdapter stock_development{
 };
 
 constexpr EngineAdapter development59{
+    .image = Image::development59,
     .count_return_rva = 0x5341454,
     .view_constructor_rva = 0x5bed470,
     .viewport_subobject = 0x28,
@@ -53,6 +58,7 @@ constexpr EngineAdapter development59{
 
 constexpr auto shipping59 = [] {
     auto adapter = development59;
+    adapter.image = Image::shipping59;
     adapter.count_return_rva = 0x2af6d3e;
     adapter.view_constructor_rva = 0x2f6b5b0;
     adapter.screen_percentage = 0x168;
@@ -60,10 +66,18 @@ constexpr auto shipping59 = [] {
 }();
 
 const EngineAdapter* reviewed_image() {
+    static const auto file = sdk::get_file_version_info();
     static const auto* const reviewed = []() -> const EngineAdapter* {
         const auto image = reinterpret_cast<uintptr_t>(utility::get_executable());
         const auto memory = sdk::discovery::process_memory();
         const auto read = [&](uintptr_t address, auto& value) { return memory.load(address, value); };
+        if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                            HIWORD(file.dwFileVersionLS))) {
+            // Cold opt-in discovery only. Never enumerate code or unwind records in Draw or Present.
+            static const auto result = shipping57::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
+            return result ? &*result : nullptr;
+        }
         if (image_contract::matches_shipping59(image,read)) {
             return image_contract::shipping_draw59(image,read) ? &shipping59 : nullptr;
         }
@@ -94,7 +108,9 @@ const EngineAdapter* reviewed_image() {
             read(image + (newer ? 0x560d56e : 0x57879ee), growth) && growth == lazy_growth &&
             read(image + adapter->count_return_rva - count_call.size(), call) && call == count_call ? adapter : nullptr;
     }();
-    return reviewed;
+    if (!reviewed) { return nullptr; }
+    return version_matches(reviewed->image, HIWORD(file.dwFileVersionMS), LOWORD(file.dwFileVersionMS),
+        HIWORD(file.dwFileVersionLS)) ? reviewed : nullptr;
 }
 
 } // namespace
@@ -105,19 +121,21 @@ const char* project_blocker() {
     if (clip != 1) { return planar_blocker(clip); }
     const auto* adapter = verified_engine_adapter();
     if (!adapter) { return planar_blocker(clip); }
-    const auto image = adapter == &shipping59 ? Image::shipping59 :
-        adapter == &development59 ? Image::development59 : Image::development58;
-    return planar_blocker(clip, install_planar_adapter(image));
+    return planar_blocker(clip, install_planar_adapter(*adapter));
 }
 
-const char* settings_blocker() {
+const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure) {
     using S = PreviewSetting;
     const auto check = preview_setting_blocker;
     if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
     if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
-    if (auto p = check(S::eye_adaptation, sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality"))) { return p; }
+    const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
+    shared_exposure = allow_shared_exposure && quality && *quality >= 1 && *quality <= 3;
+    if (!shared_exposure) {
+        if (auto p = check(S::eye_adaptation, quality)) { return p; }
+    }
     return check(S::screen_percentage, sdk::get_cvar_float(L"Engine", L"r.ScreenPercentage"));
 }
 
@@ -127,6 +145,10 @@ const EngineAdapter* verified_engine_adapter() {
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
     const auto ctor = base + adapter->view_constructor_rva;
     const auto memory = sdk::discovery::process_memory();
+    if (adapter->direct.dxgi_return) {
+        return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+            adapter : nullptr;
+    }
     const bool valid = adapter != &stock_development ?
         image_contract::constructor59(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) :
         ue584_development::view_layout(memory, ctor);

@@ -15,14 +15,12 @@
 namespace uevr::quadview {
 namespace {
 using namespace planar;
-struct Sites {
-    uintptr_t construct, destroy, visible, uniform, store, check;
-};
+using Sites = PlanarSites;
 constexpr Sites dev58{0x7962f80,0x7968470,0x7538b30,0x7995ba0,0x7998c73,0x7540a6a};
 constexpr Sites dev59{0x77f6740,0x77fbd60,0x73bad40,0x7829bc0,0x782cd12,0x73c2c9a};
-constexpr Sites ship59{0x3bf6340,0x3bf97a0,0x39e4b90,0x3c0e160,0x3c10c3e,0x366da8d};
+constexpr Sites ship59{0x3bf6340,0x3bf97a0,0x39e4b90,0x3c0e160,0x3c10c3e,0x366da8d,0x36837ea};
 
-// Private ABI: use only with the matching CodeView + Draw/Ctor witnesses.
+// Private ABI: use only with a verified renderer and Draw/Ctor witnesses.
 // Reject alternate dispatchers and previously patched entries.
 bool matches(uintptr_t base, const Sites& s, Image image) {
     using image_contract::witness;
@@ -37,24 +35,32 @@ bool matches(uintptr_t base, const Sites& s, Image image) {
     };
     // In Shipping the extra assertion inside RenderDeferredPlanarReflections
     // is compiled out. Verify both real compose call sites instead.
-    if (image == Image::shipping59) {
+    const bool early = image == Image::shipping57;
+    if (image == Image::shipping59 || early) {
+        const auto stack_lo = uint8_t(early ? 0x20 : 0xd0);
+        const auto stack_hi = uint8_t(early ? 0xe0 : 0xde);
+        const auto family = uint8_t(early ? 0xb8 : 0xc0);
+        const auto views = uint8_t(family + 8), count = uint8_t(family + 16);
+        const auto capture_lo = uint8_t(early ? 0xed : 0xad), capture_hi = uint8_t(early ? 0x11 : 0x12);
+        const auto eye = uint8_t(early ? 0xd4 : 0x84), slot = uint8_t(early ? 0xdc : 0x1c);
+        const auto page = uint8_t(early ? 0x0d : 0x0e);
         return witness(read,base+s.construct,{
             0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
-            0x48,0x8d,0xac,0x24,0xd0,0xde,0xff,0xff}) &&
-            witness(read,base+s.construct+0xd6,{0x48,0x8d,0x8f,0xc0,0,0,0}) &&
+            0x48,0x8d,0xac,0x24,stack_lo,stack_hi,0xff,0xff}) &&
+            witness(read,base+s.construct+(early ? 0xd3 : 0xd6),{0x48,0x8d,0x8f,family,0,0,0}) &&
             witness(read,base+s.destroy,{
                 0x48,0x89,0x5c,0x24,8,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xec,0x20}) &&
             witness(read,base+s.visible,{
-                0x48,0x89,0x5c,0x24,0x20,0x55,0x48,0x81,0xec,0x80,0,0,0,0x80,0xba,0xad,0x12,0,0,0}) &&
-            witness(read,base+s.visible+0x2d,{0x48,0x8b,0x91,0xc8,0,0,0,0x48,0x63,0x81,0xd0,0,0,0}) &&
+                0x48,0x89,0x5c,0x24,0x20,0x55,0x48,0x81,0xec,0x80,0,0,0,0x80,0xba,capture_lo,capture_hi,0,0,0}) &&
+            witness(read,base+s.visible+0x2d,{0x48,0x8b,0x91,views,0,0,0,0x48,0x63,0x81,count,0,0,0}) &&
             witness(read,base+s.visible+0x5e,{0x41,0x83,0xf8,2}) &&
-            calls_visibility(s.check) && calls_visibility(0x36837ea) &&
+            s.check && s.second && s.check != s.second && calls_visibility(s.check) && calls_visibility(s.second) &&
             witness(read,base+s.uniform,{
                 0x4c,0x8b,0xdc,0x55,0x41,0x55,0x41,0x56,0x49,0x8d,0xab,0x48,0xfd,0xff,0xff,
                 0x48,0x81,0xec,0xa0,3,0,0}) &&
             witness(read,base+s.store,{
-                0x41,0x8b,0x85,0x84,0x0e,0,0,0x83,0xf8,0xff,0x4c,0x8b,0xa4,0x24,0x80,3,0,0,
-                0x41,0x0f,0x44,0xc7,0x41,0x89,0x86,0x1c,0x0e,0,0});
+                0x41,0x8b,0x85,eye,page,0,0,0x83,0xf8,0xff,0x4c,0x8b,0xa4,0x24,0x80,3,0,0,
+                0x41,0x0f,0x44,0xc7,0x41,0x89,0x86,slot,page,0,0});
     }
     const bool newer = image == Image::development59;
     const auto eye = uint8_t(newer ? 0x84 : 0x74);
@@ -95,8 +101,8 @@ template<class T> T field(uintptr_t p) {
 // Only called synchronously on the object just returned from its real
 // constructor. Never follow a game-thread pointer saved by an earlier frame.
 bool identify(const Draw& d, Family& f) {
-    const auto family = f.renderer + 0xc0;
     const auto& a = *d.adapter;
+    const auto family = f.renderer + (a.direct.dxgi_return ? 0xb8 : 0xc0);
     const int count = f.pair ? 2 : 4;
     __try {
         // Views, AllViews, ViewMode, RenderTarget, RenderTargetDepth, Scene.
@@ -180,12 +186,13 @@ bool visible(const void* self, const void* view) {
     return visible_hook.unsafe_call<bool>(self, representative);
 }
 
+template<size_t Slot>
 void uniform(const void* view, const void* matrices, const void* previous, void* bounds, int num, void* output) {
     uniform_hook.unsafe_call<void>(view, matrices, previous, bounds, num, output);
     if (!output || !registered.load(std::memory_order_acquire)) { return; }
     // FViewInfo wrote this word in this invocation. Never touch a history,
     // the FSceneView eye index, the projection, or an uploaded GPU buffer.
-    const auto slot = reinterpret_cast<uintptr_t>(output) + 0xe1c;
+    const auto slot = reinterpret_cast<uintptr_t>(output) + Slot;
     std::lock_guard guard(table_mutex);
     if (auto eye = owners.physical_slot(reinterpret_cast<uintptr_t>(view), [slot] { return field<uint32_t>(slot); })) {
         std::memcpy(reinterpret_cast<void*>(slot), &*eye, sizeof(*eye));
@@ -195,9 +202,18 @@ void uniform(const void* view, const void* matrices, const void* previous, void*
     if (owners.conflict) { conflict.store(true, std::memory_order_release); }
 }
 
-bool install(Image image) {
+bool install(const EngineAdapter& adapter) {
+    const auto image = adapter.image;
+    Sites s{};
+    switch (image) {
+    case Image::shipping57: s = adapter.planar; break;
+    case Image::shipping59: s = ship59; break;
+    case Image::development59: s = dev59; break;
+    case Image::development58: s = dev58; break;
+    default: return false;
+    }
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
-    const auto& s = image == Image::shipping59 ? ship59 : image == Image::development59 ? dev59 : dev58;
+    const auto on_uniform = image == Image::shipping57 ? &uniform<0xddc> : &uniform<0xe1c>;
     if (!matches(base,s,image)) { return false; }
     const auto prepare = [&](auto& hook, uintptr_t rva, auto callback) {
         hook = safetyhook::create_inline(reinterpret_cast<void*>(base+rva), callback, safetyhook::InlineHook::StartDisabled);
@@ -205,14 +221,14 @@ bool install(Image image) {
     };
     // Publish the producer last. A partial installation cannot authorize
     // anything; enabled consumers remain transparent without a producer.
-    return prepare(destroy_hook,s.destroy,&destroy) && prepare(uniform_hook,s.uniform,&uniform) &&
+    return prepare(destroy_hook,s.destroy,&destroy) && prepare(uniform_hook,s.uniform,on_uniform) &&
         prepare(visible_hook,s.visible,&visible) && prepare(construct_hook,s.construct,&construct) &&
         destroy_hook.enable() && uniform_hook.enable() && visible_hook.enable() && construct_hook.enable();
 }
 } // namespace
 
-bool install_planar_adapter(Image image) {
-    static const bool ok = install(image);
+bool install_planar_adapter(const EngineAdapter& adapter) {
+    static const bool ok = install(adapter);
     installed.store(ok);
     return ok;
 }

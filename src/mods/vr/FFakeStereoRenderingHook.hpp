@@ -392,7 +392,12 @@ public:
     }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     sdk::FRenderTarget* verified_quad_viewport() const {
+        if (auto* p = quad_direct_viewport.load(std::memory_order_acquire)) { return p; }
         return validated_view_family_render_target.load(std::memory_order_acquire);
+    }
+    // Identity only. Never promote a pilot observation to the Native target manager.
+    void observe_quad_direct_viewport(sdk::FRenderTarget* p) {
+        quad_direct_viewport.store(p, std::memory_order_release);
     }
 #endif
 
@@ -588,6 +593,9 @@ protected:
     uint64_t in_flight_dedicated_ui_generation{0};
     sdk::FViewport* last_viewport{nullptr};
     std::atomic<sdk::FRenderTarget*> validated_view_family_render_target{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<sdk::FRenderTarget*> quad_direct_viewport{};
+#endif
     FRHITexture2D* ue58_pending_scene_target{nullptr};
     void* ue58_pending_native_resource{nullptr};
     uint32_t ue58_pending_scene_target_observations{0};
@@ -1933,6 +1941,9 @@ private:
     std::atomic<uint64_t> m_daysgone_bend_ui_restore_count{0};
     bool m_attempted_hook_update_viewport_rhi{false};
     bool m_attempted_hook_fsceneview_constructor{false};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<bool> m_quad_exposure_constructor{}; // published before enabling the pilot-only hook
+#endif
     bool m_attempted_hook_dead_island_ue425_compute_light_grid{false};
     bool m_attempted_hook_dead_island_ue425_hair_light_indices{false};
     bool m_attempted_hook_split_fiction_haze_view_builder{false};

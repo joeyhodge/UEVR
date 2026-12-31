@@ -20,6 +20,7 @@ public:
     bool owns_path() const noexcept;
 private:
     std::wstring m_path;
+    bool m_owns_mask{};
 };
 
 struct Candidate {

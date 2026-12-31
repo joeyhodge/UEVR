@@ -498,10 +498,11 @@ int test_native_openxr_submit_guard() {
     // follow, not replace, the independent stale-packet omission argument.
     auto call = submit < submit_end && submit_end < retry ? dx12.substr(submit, submit_end - submit) : std::string{};
     std::erase_if(call, [](char c) { return c == ' ' || c == '\r' || c == '\n' || c == '\t'; });
-    const auto guarded_call = call.ends_with(
-        ",nullptr,dispatch_movie,omit_native_fix_scene"
-        "#ifdefined(UEVR_ENABLE_QUAD_VIEWS),request_mirror?&mirror:nullptr#endif"
-        ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr");
+    const auto guarded_call = dx12.find("const bool submit_scene_depth = !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&",
+                                        guard_end) < submit &&
+        call == "vr->m_openxr->end_frame(quad_layers,submit_scene_depth,nullptr,dispatch_movie,omit_native_fix_scene"
+                "#ifdefined(UEVR_ENABLE_QUAD_VIEWS),request_mirror?&mirror:nullptr,native_copy.color?&native_copy:nullptr#endif"
+                ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr";
     expect(guard_start != std::string::npos && guard_end != std::string::npos &&
         dx12.find("if (!omit_native_fix_scene) {", guard_start) < guard_end &&
         dx12.find("m_last_native_fix_guarded_serial = stale_native_capture.serial;", guard_start) < guard_end &&

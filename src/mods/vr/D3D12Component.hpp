@@ -32,7 +32,7 @@
 
 class VR;
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-namespace uevr::quadview { struct DesktopMirror; }
+namespace uevr::quadview { struct DesktopMirror; struct NativeCopy; }
 #endif
 namespace uevr::dispatch_movie { struct Frame; }
 namespace runtimes { struct OpenXR; }
@@ -138,11 +138,16 @@ private:
 #endif
     );
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+    struct QuadSlateCopy;
     void draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror, uevr::desktop_spectator::Eye eye,
-        d3d12::TextureContext& empty_ui);
+        d3d12::TextureContext& empty_ui, D3D12_RESOURCE_STATES handoff, const QuadSlateCopy& slate);
 #endif
     void release_retired_spectator_capture_reads();
-    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
+    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        , const d3d12::TextureContext* slate = nullptr
+#endif
+    );
     bool carry_forward_spectator_backbuffer();
     bool ensure_ue58_spectator_texture(ID3D12Device* device, ID3D12Resource* source);
     void reset_ue58_converted_ui_textures(bool reset_sources = true);
@@ -220,10 +225,19 @@ private:
         ComPtr<ID3D12Fence> fence{};
         ComPtr<ID3D12Resource> source{};
         ComPtr<ID3D12DescriptorHeap> srv{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        ComPtr<ID3D12Resource> slate{};
+        ComPtr<ID3D12DescriptorHeap> slate_srv{}, source_rtv{};
+#endif
         uint64_t completion{};
     };
     // Keep pending reads alive until after the command contexts are destroyed.
     std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    d3d12::TextureContext m_quad_slate{};
+    ComPtr<ID3D12CommandQueue> m_quad_slate_queue{};
+    uint64_t m_quad_slate_extent{};
+#endif
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
     std::chrono::steady_clock::time_point m_last_on_frame{};
@@ -496,8 +510,15 @@ private:
             D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_PRESENT,
             D3D12_BOX* src_box = nullptr,
             std::shared_ptr<uevr::stalker2_native::PairFrame> retained_stalker_pair = nullptr,
-            const NativeArraySources* retained_native_sources = nullptr,
-            uevr::ue60::GloryFrame* glory = nullptr);
+            const NativeArraySources* retained_native_sources = nullptr
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            , uevr::quadview::NativeCopy* native_copy = nullptr
+#endif
+            , uevr::ue60::GloryFrame* glory = nullptr
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            , QuadSlateCopy* slate = nullptr
+#endif
+        );
 
         void copy(uint32_t swapchain_idx, ID3D12Resource* src,
             D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_PRESENT, D3D12_BOX* src_box = nullptr)

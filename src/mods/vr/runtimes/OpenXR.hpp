@@ -34,6 +34,9 @@
 #include "VRRuntime.hpp"
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include <QuadSession.hpp>
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+#include <QuadClient.hpp>
+#endif
 #endif
 
 namespace runtimes{
@@ -189,7 +192,7 @@ public:
         PackedStereoSubmission* packed_stereo = nullptr,
         uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-        , uevr::quadview::DesktopMirror* mirror = nullptr
+        , uevr::quadview::DesktopMirror* mirror = nullptr, const uevr::quadview::NativeCopy* native_copy = nullptr
 #endif
         , const uevr::ue60::GloryFrame* glory = nullptr
     );
@@ -268,6 +271,10 @@ public:
     std::shared_ptr<uevr::quadview::Session> quad{};
     uint64_t quad_edit_epoch{};
     uevr::quadview::ViewScale quad_edit_scale{};
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    uevr::quadview::LayerPanel quad_panel{};
+    void draw_quad_client();
+#endif
     void draw_quad_scales();
     bool quad_active() const { return quad && quad->active(); }
     uevr::quadview::Input pilot_input() const {

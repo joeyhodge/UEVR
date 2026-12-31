@@ -71,16 +71,23 @@ private:
 // A late xrWaitFrame may seed an already-rendering pipeline slot. That is a
 // forecast for pacing, not permission to change the time of the located views.
 struct PoseStamp {
+    enum class Route { reject, original, locate_again };
     uint64_t epoch{};
     uint32_t frame{};
     XrTime time{};
-    bool eligible(uint64_t session, uint32_t index, const XrFrameState& wait) const noexcept {
+    Route route(uint64_t session, uint32_t index, const XrFrameState& wait) const noexcept {
         const auto period = wait.predictedDisplayPeriod;
         if (!epoch || epoch != session || frame != index || time <= 0 ||
             wait.shouldRender != XR_TRUE || wait.predictedDisplayTime <= 0 ||
-            period <= 0 || period >= 1000000000) { return false; }
+            period <= 0 || period >= 1000000000) { return Route::reject; }
         const auto age = wait.predictedDisplayTime - time;
-        return age >= -period && age <= 2 * period;
+        if (age >= -period && age <= 2 * period) { return Route::original; }
+        // This only permits a fresh locate, never a late projection by itself.
+        const auto limit = (std::min)(12 * period, XrDuration{125'000'000});
+        return age >= -limit && age <= limit ? Route::locate_again : Route::reject;
+    }
+    bool eligible(uint64_t session, uint32_t index, const XrFrameState& wait) const noexcept {
+        return route(session, index, wait) == Route::original;
     }
 };
 
@@ -93,6 +100,34 @@ struct Target {
     uint32_t width{}, height{};
     bool operator==(const Target&) const = default;
     bool eligible() const { return viewport && resource && width && height && width<=16384 && height<=16384; }
+};
+
+// An empty or UI-only xrEndFrame can succeed while the scene is black.
+// One call-local receipt joins the real copy and submission for this pair.
+struct NativeCopy {
+    const PairProof* owner{};
+    uint64_t ticket{};
+    XrSwapchain color{XR_NULL_HANDLE};
+    int32_t width{}, height{};
+
+    bool confirm(PairProof& current, XrResult result, const XrCompositionLayerProjection& scene,
+        std::span<XrCompositionLayerBaseHeader* const> layers) const noexcept {
+        if (&current != owner || !ticket || !color || result != XR_SUCCESS || width <= 0 || height <= 0 ||
+            width % 2 || scene.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || !scene.views || scene.viewCount != 2 ||
+            std::find(layers.begin(), layers.end(), reinterpret_cast<const XrCompositionLayerBaseHeader*>(&scene)) ==
+                layers.end()) { return false; }
+        const auto half = width / 2;
+        for (int i = 0; i < 2; ++i) {
+            const auto& view = scene.views[i];
+            const auto& sub = view.subImage;
+            const auto& rect = sub.imageRect;
+            if (view.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW || sub.swapchain != color ||
+                sub.imageArrayIndex || rect.extent.width <= 0 || rect.extent.height <= 0 ||
+                rect.offset.x < i * half || rect.offset.x > (i + 1) * half - rect.extent.width ||
+                rect.offset.y < 0 || rect.offset.y > height - rect.extent.height) { return false; }
+        }
+        return current.presented(ticket);
+    }
 };
 
 // Call-local receipt for the desktop. Never lend a released XR image or
@@ -115,6 +150,41 @@ struct DesktopMirror {
     }
 };
 
+// Call-local only. The XR image is owned by the runtime after release;
+// only match its identity, never sample it in the desktop pass.
+struct DesktopSlate {
+    uint64_t epoch{};
+    uint32_t frame{};
+    uintptr_t dedicated{};
+    XrSwapchain released{XR_NULL_HANDLE};
+    int32_t width{}, height{};
+
+    bool included{};
+
+    bool matches(const DesktopMirror& mirror, uintptr_t current) const noexcept {
+        return epoch && epoch == mirror.epoch && frame == mirror.frame && dedicated &&
+            dedicated == current && released && included;
+    }
+
+    bool covers(const XrCompositionLayerBaseHeader& layer) const noexcept {
+        if (!released || width <= 0 || height <= 0) { return false; }
+        const auto whole = [&](const auto& ui) {
+            const auto& image = ui.subImage;
+            const auto& rect = image.imageRect;
+            return ui.eyeVisibility == XR_EYE_VISIBILITY_BOTH && image.swapchain == released &&
+                !image.imageArrayIndex && !rect.offset.x && !rect.offset.y &&
+                rect.extent.width == width && rect.extent.height == height;
+        };
+        switch (layer.type) {
+        case XR_TYPE_COMPOSITION_LAYER_QUAD:
+            return whole(reinterpret_cast<const XrCompositionLayerQuad&>(layer));
+        case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+            return whole(reinterpret_cast<const XrCompositionLayerCylinderKHR&>(layer));
+        default: return false;
+        }
+    }
+};
+
 struct Scene {
     uintptr_t render_scene{};
     Sample sample{};
@@ -125,6 +195,7 @@ struct Scene {
     uint64_t storage{};
     bool rendered{};
     bool planar_copies{};
+    XrTime confirmed_at{}; // Set only on the claimed copy, never by a draw.
 };
 
 struct Ready {
@@ -155,6 +226,21 @@ public:
         std::unique_lock lock{m_lock, std::try_to_lock};
         return lock ? m_layout : std::nullopt;
     }
+
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    // Preflight only. The event handler must still re-query all four views;
+    // the layer's preview may not match the final runtime recommendations.
+    bool fits(uint32_t wide_w, uint32_t wide_h, uint32_t focus_w, uint32_t focus_h) const {
+        std::unique_lock lock{m_lock, std::try_to_lock};
+        if (!lock || !m_layout || m_next_layout) { return false; }
+        auto forecast = m_config;
+        for (size_t i = 0; i < forecast.size(); ++i) {
+            forecast[i].recommendedImageRectWidth = i < 2 ? wide_w : focus_w;
+            forecast[i].recommendedImageRectHeight = i < 2 ? wide_h : focus_h;
+        }
+        return pack(m_config, m_width, m_height, &forecast).has_value();
+    }
+#endif
 
     // Only the presentation owner commits a whole layout. No XR call or
     // GPU resource operation under the journal lock.
@@ -232,6 +318,7 @@ public:
         }
         if (!s.epoch || !s.serial || s.serial != m_current.serial || s.frame != m_current.frame ||
             s.epoch != m_current.epoch || s.time != m_current.time || s.space != m_current.space ||
+            s.view_space != m_current.view_space ||
             !scene.render_scene || scene.observed.bad || scene.observed.mask != 15 || !scene.target.eligible() ||
             scene.packet.key.resource != scene.target.resource || scene.packet.width != scene.target.width ||
             scene.packet.height != scene.target.height || scene.packet.key.session != s.epoch ||
@@ -274,7 +361,7 @@ public:
 
     // This claim is final, including timeout, queue failure and release failure.
     std::optional<Scene> claim(uint64_t epoch, uint32_t frame, const Target& source, XrTime predicted,
-                               const char** reason = nullptr) {
+                               const char** reason = nullptr, const Sample* confirmation = nullptr) {
         std::scoped_lock lock{m_lock};
         m_pending = {};
         m_ready = {};
@@ -291,8 +378,10 @@ public:
         if (!scene.rendered) { return reject("no render confirmation"); }
         if (scene.target != source) { return reject("different target"); }
         if (scene.sample.time != predicted) { return reject("different pose time"); }
+        if (confirmation && !same_render_views(scene.sample, *confirmation)) { return reject("views changed at display time"); }
         m_pending = scene;
-        return scene;
+        m_pending->confirmed_at = confirmation ? confirmation->time : 0;
+        return m_pending;
     }
 
     std::optional<Key> bind(const Scene& scene, XrSwapchain chain, uint32_t image) {
@@ -318,7 +407,7 @@ public:
 
     bool consume(Projection& out, uint64_t epoch, uint32_t frame, XrTime predicted,
                  XrSpace space, XrSwapchain chain, bool should_render, DesktopMirror* mirror = nullptr,
-        bool* startup_echo = nullptr, bool* planar_echo = nullptr) {
+                 bool* startup_echo = nullptr, bool* planar_echo = nullptr, XrTime confirmed_at = 0) {
         if (mirror) { *mirror = {}; }
         if (planar_echo) { *planar_echo = false; }
         std::scoped_lock lock{m_lock};
@@ -337,8 +426,10 @@ public:
         m_pending = {};
         if (!ready || !should_render || ready->chain != chain || ready->scene.storage != m_storage) { return false; }
         const auto& scene = ready->scene;
+        const auto display = confirmed_at ? confirmed_at : predicted;
         if (!epoch || scene.sample.epoch != epoch || scene.sample.space != space ||
-            scene.sample.frame != frame || scene.sample.time != predicted || predicted <= m_last_time ||
+            scene.sample.frame != frame || scene.sample.time != predicted || predicted <= m_last_sample ||
+            confirmed_at != scene.confirmed_at || display <= m_last_time ||
             scene.sample.serial != m_claimed) { return false; }
         bool consumed{};
         if (!assemble(out, scene.sample, scene.packet, scene.observed, ready->proof, chain, consumed)) { return false; }
@@ -346,7 +437,8 @@ public:
             const auto& views = scene.packet.expected;
             *mirror = DesktopMirror{scene.target, epoch, frame, {views[0].rect, views[1].rect}};
         }
-        m_last_time = predicted;
+        m_last_sample = predicted;
+        m_last_time = display;
         return true;
     }
 private:
@@ -371,7 +463,7 @@ private:
     Target m_target{};
     XrSwapchain m_bound_chain{};
     uint32_t m_image{};
-    XrTime m_last_time{};
+    XrTime m_last_time{}, m_last_sample{};
 };
 
 struct Recovery {
@@ -417,6 +509,9 @@ struct Recovery {
 // Otherwise the pilot can temporarily reduce the two pairs independently.
 struct ViewChanges {
     bool enabled{}; // immutable after instance publication
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    std::atomic<uint64_t> updates{};
+#endif
     std::atomic<bool> pending{};
     std::atomic<ViewUpdate> result{};
     std::atomic<ViewScale> requested{}, applied{};
@@ -450,6 +545,9 @@ struct ViewChanges {
         if (enabled) { next_poll = std::chrono::steady_clock::now() + std::chrono::seconds(1); }
         attempts = 0;
         result.store(status);
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+        ++updates;
+#endif
         pending.store(false);
     }
     // Caller holds the event lease and has closed the previous XR frame.
@@ -476,11 +574,12 @@ struct Session {
     Lifecycle lifecycle{};
     XrInstance prepared_instance{};
     XrSystemId prepared_system{};
+    bool shared_exposure{}; // immutable after publication
     Journal journal{};
     bool candidate{};
     std::atomic<bool> suspended{};
     PairProof verified_pair{};
-    std::atomic<unsigned> submits{}, withheld{};
+    std::atomic<unsigned> submits{}, withheld{}, reconfirmed{};
     bool active() const { return lifecycle.active(); }
     bool native_controls_available() const {
         return change.phase() == Change::idle && !suspended.load() && !active() && !native_return.ticket();

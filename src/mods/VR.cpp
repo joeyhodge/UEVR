@@ -3124,6 +3124,7 @@ std::optional<std::string> VR::initialize_openxr() {
     // The layer must be present at instance creation. The first session is
     // always Native, with a live change possible after viewport verification.
     std::optional<uevr::quadview::LayerScope> layer;
+    bool quad_shared_exposure{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
         if (const auto* blocker = quad_blocker()) {
@@ -3131,9 +3132,10 @@ std::optional<std::string> VR::initialize_openxr() {
         } else if (const auto* blocker = uevr::quadview::version_blocker(HIWORD(file.dwFileVersionMS),
                        LOWORD(file.dwFileVersionMS), HIWORD(file.dwFileVersionLS))) {
             quad_status(blocker);
-        } else if (m_openxr->instance || !uevr::quadview::verified_engine_adapter()) {
+        } else if (const auto* adapter = uevr::quadview::verified_engine_adapter(); m_openxr->instance || !adapter) {
             quad_status("Native: existing XR instance or unverified engine image");
-        } else if (const auto* blocker = uevr::quadview::settings_blocker()) {
+        } else if (const auto* blocker = uevr::quadview::settings_blocker(
+                       adapter->local_view_return_rva && adapter->exposure_offset, quad_shared_exposure)) {
             quad_status(blocker);
         } else {
             const auto module = utility::get_module_pathw(g_framework->get_framework_module());
@@ -3241,6 +3243,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 m_openxr->system = c->system;
                 trial->prepared_instance = c->instance;
                 trial->prepared_system = c->system;
+                trial->shared_exposure = quad_shared_exposure;
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
             trial->candidate = false; // Begin in Native. Only the user may request a four-view session.
@@ -8810,7 +8813,7 @@ void VR::service_quad_switch() {
         const auto cfg = to_quad && prepared
             ? uevr::quadview::query(uevr::quadview::loader(), xr.instance, xr.system) : std::nullopt;
         const auto width = get_hmd_width(), height = get_hmd_height();
-        const bool pair = trial.verified_pair.load();
+        const bool pair = trial.verified_pair.ready();
         const auto start = uevr::quadview::Start{
             .opt_in = m_quad_views->value(),
             .raw_method = static_cast<int>(m_rendering_method->value()),
@@ -8894,6 +8897,7 @@ void VR::service_quad_switch() {
     trial.verified_pair.retire();
     trial.submits.store(0);
     trial.withheld.store(0);
+    trial.reconfirmed.store(0);
     trial.candidate = change.destination() && !quad_blocker();
 
     XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO, &graphics.binding};
@@ -9177,8 +9181,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         if (quad_attached()) {
-            ImGui::TextWrapped("Quad Views mirrors a wide eye (Auto: right), scene only. "
-                "The focus composite is headset-only. Your selected mirror mode resumes in Native.");
+            ImGui::TextWrapped("Quad Views mirrors one wide eye (Auto: right). Full adds the current game UI when verified. "
+                "The sharper focus region is headset-only.");
         }
 #endif
         }
@@ -9240,7 +9244,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 } else if (q.borrowed.load()) {
                     ImGui::TextWrapped("Live switching unavailable: an external client has requested session handles.");
                 } else if (q.active()) {
-                    ImGui::Text("Quad: %u submitted, %u withheld", q.submits.load(), q.withheld.load());
+                    ImGui::Text("Quad: %u submitted, %u withheld, %u reconfirmed",
+                        q.submits.load(), q.withheld.load(), q.reconfirmed.load());
                     if (ImGui::Button("Return to Native")) { q.change.request(false); }
                     ImGui::TextWrapped("%s", m_quad_status.load());
                 } else if (const char* reason = quad_blocker()) {
@@ -9252,7 +9257,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                         ImGui::TextWrapped("Returned to Native: no complete four-view frame arrived in time. No automatic retry.");
                     }
                     ImGui::TextWrapped("%s", m_quad_status.load());
-                    if (q.verified_pair.load() && ImGui::Button("Switch to Quad Views")) { q.change.request(true); }
+                    if (q.verified_pair.ready()) {
+                        if (ImGui::Button("Switch to Quad Views")) { q.change.request(true); }
+                        ImGui::TextWrapped("UE5 may disable Lumen lighting and reflections with four views. "
+                                           "Return to Native if lighting looks wrong.");
+                    }
                 }
             } else if (m_quad_views->value()) {
                 if (!xr || get_runtime() != xr) {

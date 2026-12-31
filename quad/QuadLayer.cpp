@@ -11,10 +11,18 @@
 namespace uevr::quadview {
 namespace {
 constexpr auto path_key = L"XR_API_LAYER_PATH";
+// The embedded manifest is explicit. Only suppress mbucchia's implicit
+// duplicate, not the runtime's other (e.g. tracking) API layers.
+constexpr auto mask_key = L"DISABLE_XR_APILAYER_MBUCCHIA_quad_views_foveated";
 constexpr auto manifest = L"XR_APILAYER_MBUCCHIA_quad_views_foveated.json";
 constexpr auto library = L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll";
+#ifdef UEVR_QV_CLIENT_PREVIEW
+constexpr auto manifest_hash = QV_JSON_SHA;
+constexpr auto library_hash = QV_DLL_SHA;
+#else
 constexpr auto manifest_hash = "c0a3ba2e48f2741f2ea9ff35cd5338d0c8a90a8f2871065d3ed6f02a8e41edd1";
 constexpr auto library_hash = "39a260b57c5440280117fd6ddcf3fb20c5cf304f0d2002a0ea4d8f3940822de0";
+#endif
 
 bool matches(const std::filesystem::path& path, std::string_view expected) {
     const auto flags = GetFileAttributesW(path.c_str());
@@ -44,6 +52,11 @@ bool unset(const wchar_t* key) {
     return GetEnvironmentVariableW(key, nullptr, 0) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
 }
 
+bool our_mask() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(mask_key, value, 2) == 1 && value[0] == L'1';
+}
+
 bool medium_integrity() {
     HANDLE token{};
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) { return false; }
@@ -62,15 +75,21 @@ const Runtime& loader() {
 
 LayerScope::~LayerScope() { reset(); }
 
-bool LayerScope::owns_path() const noexcept {
-    if (m_path.empty()) { return false; }
+static bool same_path(const std::wstring& path) noexcept {
+    if (path.empty()) { return false; }
     wchar_t current[1024]{};
     const auto length = GetEnvironmentVariableW(path_key, current, DWORD(std::size(current)));
-    return length == m_path.size() && m_path == current;
+    return length == path.size() && path == current;
+}
+
+bool LayerScope::owns_path() const noexcept {
+    return same_path(m_path) && (m_owns_mask ? our_mask() : GetEnvironmentVariableW(mask_key, nullptr, 0) != 0);
 }
 
 void LayerScope::reset() noexcept {
-    if (owns_path()) { SetEnvironmentVariableW(path_key, nullptr); }
+    if (same_path(m_path)) { SetEnvironmentVariableW(path_key, nullptr); }
+    if (m_owns_mask && our_mask()) { SetEnvironmentVariableW(mask_key, nullptr); }
+    m_owns_mask = false;
     m_path.clear();
 }
 
@@ -80,11 +99,26 @@ bool LayerScope::prepare(const std::filesystem::path& directory) noexcept try {
         !medium_integrity() || !unset(path_key) || !unset(L"XR_ENABLE_API_LAYERS") ||
         (GetFileAttributesW(directory.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) ||
         !matches(directory/manifest, manifest_hash) || !matches(directory/library, library_hash)) { return false; }
+    const auto settings = directory / L"settings-quadviews.cfg";
+#ifdef UEVR_QV_CLIENT_PREVIEW
+    if (!matches(settings, QV_SETTINGS_SHA)) { return false; }
+#else
+    if (std::filesystem::exists(settings)) { return false; }
+#endif
     for (const auto& f : std::filesystem::directory_iterator(directory)) {
         if (_wcsicmp(f.path().extension().c_str(), L".json") == 0 && f.path().filename() != manifest) { return false; }
     }
-    m_path = directory.native();
-    if (!unset(path_key) || !SetEnvironmentVariableW(path_key, m_path.c_str())) { m_path.clear(); return false; }
+    auto path = directory.native();
+    if (unset(mask_key)) {
+        if (!SetEnvironmentVariableW(mask_key, L"1")) { return false; }
+        m_owns_mask = true;
+    }
+    if (!unset(path_key) || !unset(L"XR_ENABLE_API_LAYERS") || !SetEnvironmentVariableW(path_key, path.c_str())) {
+        reset();
+        return false;
+    }
+    m_path.swap(path);
+    if (!owns_path()) { reset(); return false; }
     return true;
 } catch (...) { return false; }
 

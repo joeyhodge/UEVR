@@ -3,7 +3,12 @@
 #include "QuadLayer.hpp"
 #include "QuadDraw.hpp"
 #include "QuadImage.hpp"
+#include "Quad57.hpp"
 #include "QuadPlanar.hpp"
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+#include "QuadClient.hpp"
+#include <quad_views_client.h>
+#endif
 #include "../src/mods/vr/DesktopSpectator.hpp"
 #include <cmath>
 #include <cstring>
@@ -25,7 +30,85 @@ constexpr auto good_start = Start{
     .verified_count_pass_history_path=true
 };
 
+void unwind_contracts() {
+    constexpr uintptr_t base = 0x180000000;
+    std::array<uint8_t,0x6000> file{};
+    const auto put = [&](uint32_t offset, const auto& value) {
+        REQUIRE(offset+sizeof(value) <= file.size());
+        std::memcpy(file.data()+offset,&value,sizeof(value));
+    };
+    const auto read = [&](uintptr_t address, void* out, size_t n) {
+        REQUIRE(address >= base && n <= file.size() && address-base <= file.size()-n);
+        std::memcpy(out,file.data()+address-base,n);
+        return true;
+    };
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = 0x100;
+    put(0,dos);
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections = 4;
+    nt.FileHeader.SizeOfOptionalHeader = sizeof(nt.OptionalHeader);
+    nt.OptionalHeader.SizeOfImage = uint32_t(file.size());
+    nt.OptionalHeader.SizeOfHeaders = 0x400;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = {0x4000,513*sizeof(RUNTIME_FUNCTION)};
+    put(0x100,nt);
+    constexpr const char* names[]{".text",".rdata",".data",".pdata"};
+    for (unsigned i = 0; i < 4; ++i) {
+        IMAGE_SECTION_HEADER section{};
+        std::memcpy(section.Name,names[i],std::strlen(names[i]));
+        section.VirtualAddress = (i+1)*0x1000;
+        section.Misc.VirtualSize = i == 3 ? 0x2000 : 0x1000;
+        section.Characteristics = IMAGE_SCN_MEM_READ |
+            (i == 0 ? IMAGE_SCN_MEM_EXECUTE : i == 2 ? IMAGE_SCN_MEM_WRITE : 0);
+        put(uint32_t(0x100+sizeof(nt)+i*sizeof(section)),section);
+    }
+    const auto image = unwind::layout(base,file.size(),read);
+    REQUIRE(image && !image->code.covers(0x1fff,2) && !image->data.covers(UINTPTR_MAX,8));
+    REQUIRE(!unwind::layout(base,file.size()-1,read));
+    REQUIRE(!unwind::layout(UINTPTR_MAX,file.size(),read));
+    RUNTIME_FUNCTION entry{};
+    for (unsigned i = 0; i < 513; ++i) {
+        entry.BeginAddress = 0x1000+4*i;
+        entry.EndAddress = entry.BeginAddress+4;
+        entry.UnwindData = 0x2010;
+        put(uint32_t(0x4000+i*sizeof(entry)),entry);
+    }
+    unsigned visited = 0;
+    const auto visit = [&](uint32_t, uint32_t n) { ++visited; return n == 4; };
+    REQUIRE(unwind::visit(base,*image,read,visit) && visited == 513);
+    REQUIRE(!shipping57::discover(base,file.size(),read)); // Valid .pdata alone is not evidence.
+    --entry.BeginAddress;
+    put(0x4000+512*sizeof(entry),entry);
+    REQUIRE(!unwind::visit(base,*image,read,visit)); // Overlap across a batch boundary.
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size++;
+    put(0x100,nt);
+    REQUIRE(!unwind::layout(base,file.size(),read));
+    shipping57::Candidates c;
+    const auto same = [](uintptr_t, auto& out) {
+        constexpr uint8_t origin[]{0x44,0x0f,0x11,0x8b,0x18,8,0,0};
+        if (sizeof(out) != sizeof(origin)) { return false; }
+        std::memcpy(out.data(),origin,sizeof(origin));
+        return true;
+    };
+    REQUIRE(c.collect(0x1000,0xdad,same) && c.build.origin == 0x17a4);
+    REQUIRE(!c.collect(0x2000,0xdad,same)); // Two indistinguishable functions.
+    for (int n = -1; n <= 5; ++n) {
+        for (int capacity = -1; capacity <= 33; ++capacity) {
+            const LocalStates slots{0x10000,n,capacity};
+            REQUIRE(slots.room_for_four() == (n >= 2 && n <= 4 && capacity >= 4 && capacity <= 32));
+        }
+    }
+    REQUIRE(!(LocalStates{0,2,4}.room_for_four()));
+    REQUIRE(!(LocalStates{0x10001,2,4}.room_for_four()));
+}
+
 void renderer_contracts() {
+    unwind_contracts();
     constexpr uintptr_t base = 0x140000000;
     IMAGE_DOS_HEADER dos{};
     dos.e_magic = IMAGE_DOS_SIGNATURE;
@@ -72,6 +155,34 @@ void renderer_contracts() {
     REQUIRE(!image_contract::matches59(base,read));
     REQUIRE(!image_contract::shipping_draw59(base,read));
 
+    {
+        const shipping57::Review build{.draw=0x1000,.ctor=0x8000,.present=0xb000,.gpu_count=0xd000,.local_view_return=0x2000};
+        REQUIRE(!shipping57::matches(base,build,read));
+        REQUIRE(!shipping57::constructor(base + build.ctor,read));
+        const auto a = build.adapter();
+        REQUIRE(a.image == Image::shipping57);
+        const auto& path = a.direct;
+        const auto dxgi = base + path.dxgi_return;
+        const auto checked = base + path.checked_return;
+        const auto end = base + path.end_return;
+        REQUIRE(path.matches(base,dxgi,checked,end));
+        REQUIRE(!path.matches(base,dxgi,checked,end+1));
+        REQUIRE(!path.matches(base,dxgi,checked+1,end));
+        REQUIRE(!path.matches(base,dxgi+1,checked,end));
+        REQUIRE(!path.matches(base,dxgi,end,checked));
+        REQUIRE(!DirectPresent{}.matches(base,dxgi,checked,end));
+        REQUIRE(a.exposure_offset && a.local_view_return_rva && a.screen_percentage == 0x160 && a.eye_offset == 0xdd4);
+    }
+    REQUIRE(exposure_matches(true,10,10) && exposure_matches(false,10,0));
+    REQUIRE(!exposure_matches(true,0,0) && !exposure_matches(true,10,0));
+    REQUIRE(!exposure_matches(true,10,11) && !exposure_matches(false,10,10));
+    REQUIRE(shader_read_handoff(0x70,1));
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        REQUIRE(!shader_read_handoff(0x70 ^ (1u << bit),1));
+    }
+    REQUIRE(!shader_read_handoff(2,1) && !shader_read_handoff(0x70,0) &&
+        !shader_read_handoff(0x70,2) && !shader_read_handoff(0x70,3));
+
     REQUIRE(!planar_blocker(1,true) && planar_blocker(1,false));
     REQUIRE(planar_blocker(-1,true) && planar_blocker(2,true) && planar_blocker({},true));
     planar::Owners pending;
@@ -116,7 +227,16 @@ void startup() {
         for (unsigned minor = major == 4 ? 8 : 0; minor <= (major == 4 ? 27 : major == 5 ? 9 : 0); ++minor) {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
-                REQUIRE((!blocked) == (major == 5 && ((minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
+                for (const auto image : {Image::unknown, Image::shipping57, Image::development58,
+                                         Image::development59, Image::shipping59}) {
+                    const bool exact = major == 5 &&
+                        ((minor == 7 && patch <= 4 && image == Image::shipping57) ||
+                         (minor == 8 && patch == 4 && image == Image::development58) ||
+                         (minor == 9 && patch == 0 && (image == Image::development59 || image == Image::shipping59)));
+                    REQUIRE(version_matches(image, major, minor, patch) == exact);
+                }
+                REQUIRE((!blocked) == (major == 5 && ((minor == 7 && patch <= 4) ||
+                    (minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
                 REQUIRE(preflight(request) == Route::existing_renderer);
@@ -500,6 +620,12 @@ void view_changes() {
     Scene scene;
     journal.update(sample);
     REQUIRE(journal.prepare(5, w, h, scene) && scene.layout == *baseline);
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    REQUIRE(journal.fits(640, 480, 640, 480));
+    REQUIRE(!journal.fits(0, 480, 640, 480));
+    REQUIRE(!journal.fits(8192, 8192, 8192, 8192));
+    REQUIRE(journal.layout() == baseline);
+#endif
     REQUIRE(journal.layout() == baseline);
     ViewChanges changes;
     const auto apply = [&] { return changes.apply(journal, api, instance, 9, w, h); };
@@ -682,11 +808,22 @@ void frame_journal() {
     REQUIRE(!stamp.eligible(8,54,clock) && !stamp.eligible(7,53,clock));
     clock.predictedDisplayTime = 1021;
     REQUIRE(!stamp.eligible(7,54,clock));
+    using Route = PoseStamp::Route;
+    REQUIRE(stamp.route(7,54,clock) == Route::locate_again);
+    REQUIRE(stamp.route(8,54,clock) == Route::reject && stamp.route(7,53,clock) == Route::reject);
     clock.predictedDisplayTime = 989;
     REQUIRE(!stamp.eligible(7,54,clock));
+    REQUIRE(stamp.route(7,54,clock) == Route::locate_again);
+    clock.predictedDisplayTime = 1121;
+    REQUIRE(stamp.route(7,54,clock) == Route::reject);
+    clock.predictedDisplayTime = 125'001'001;
+    clock.predictedDisplayPeriod = 11'111'111;
+    REQUIRE(stamp.route(7,54,clock) == Route::reject);
+    clock.predictedDisplayPeriod = 10;
     clock.predictedDisplayTime = 1000;
     clock.shouldRender = XR_FALSE;
     REQUIRE(!stamp.eligible(7,54,clock));
+    REQUIRE(stamp.route(7,54,clock) == Route::reject);
     Recovery recovery{};
     for (auto i=0u; i<Recovery::limit-1; ++i) { REQUIRE(!recovery.failed(true,false,0)); }
     REQUIRE(!recovery.failed(false,false,0) && !recovery.consecutive);
@@ -768,8 +905,8 @@ void frame_journal() {
     };
     const auto claim = [&] { return journal.claim(s.epoch,s.frame,target,s.time); };
     const auto echo = [&] { return journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene); };
-    const auto release = [&](bool good) {
-        const auto pending = claim();
+    const auto release = [&](bool good, const Sample* confirmation = nullptr) {
+        const auto pending = journal.claim(s.epoch,s.frame,target,s.time,nullptr,confirmation);
         REQUIRE(pending);
         auto token = journal.bind(*pending,chain,2);
         REQUIRE(token && !journal.bind(*pending,chain,2));
@@ -828,6 +965,40 @@ void frame_journal() {
     REQUIRE((mirror.eye(s.epoch,target,1) == Rect{769,1,766,708}));
     REQUIRE(!mirror.eye(s.epoch,target,2) && !mirror.eye(s.epoch,target,3));
     REQUIRE(!mirror.eye(s.epoch+1,target,0));
+    {
+        XrCompositionLayerQuad ui{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        ui.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        ui.subImage = {chain, {{0, 0}, {1280, 720}}, 0};
+        const auto& layer = reinterpret_cast<const XrCompositionLayerBaseHeader&>(ui);
+        DesktopSlate slate{s.epoch, s.frame, 123, XR_NULL_HANDLE, 1280, 720};
+        REQUIRE(!slate.covers(layer));
+        slate.released = chain;
+        REQUIRE(slate.covers(layer) && !slate.matches(mirror,123));
+        slate.included = true;
+        REQUIRE(slate.matches(mirror,123) && !slate.matches(mirror,124) && !slate.matches({},123));
+        auto stale = mirror;
+        ++stale.frame;
+        REQUIRE(!slate.matches(stale,123));
+        stale = mirror;
+        ++stale.epoch;
+        REQUIRE(!slate.matches(stale,123));
+        XrCompositionLayerCylinderKHR cylinder{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        cylinder.subImage = ui.subImage;
+        cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        REQUIRE(slate.covers(reinterpret_cast<const XrCompositionLayerBaseHeader&>(cylinder)));
+        for (unsigned i=0; i<6; ++i) {
+            auto invalid = ui;
+            switch (i) {
+            case 0: invalid.subImage.imageArrayIndex = 1; break;
+            case 1: invalid.subImage.swapchain = XR_NULL_HANDLE; break;
+            case 2: invalid.eyeVisibility = XR_EYE_VISIBILITY_LEFT; break;
+            case 3: ++invalid.subImage.imageRect.offset.y; break;
+            case 4: --invalid.subImage.imageRect.extent.width; break;
+            default: invalid.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION; break;
+            }
+            REQUIRE(!slate.covers(reinterpret_cast<const XrCompositionLayerBaseHeader&>(invalid)));
+        }
+    }
     for (unsigned i=0; i<5; ++i) {
         auto other = target;
         switch (i) {
@@ -858,6 +1029,36 @@ void frame_journal() {
     REQUIRE(publish() && echo());
     release(true);
     REQUIRE(!consume()); // repeated display time
+    const auto consume_at = [&](XrTime t) {
+        return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror,nullptr,nullptr,t);
+    };
+    for (int i=0; i<7; ++i) {
+        ++s.frame; ++s.time;
+        REQUIRE(publish() && echo());
+        auto moved = s;
+        ++moved.time;
+        switch (i) {
+        case 0: moved.stage[0].pose.position.y += 1e-6f; break;
+        case 1: moved.relative[1].pose.orientation.z += 1e-6f; break;
+        case 2: moved.stage[2].fov.angleUp += 1e-6f; break;
+        case 3: moved.relative[3].fov.angleRight += 1e-6f; break;
+        case 4: moved.view_space = {}; break;
+        case 5: ++moved.frame; break;
+        default: ++moved.epoch; break;
+        }
+        REQUIRE(!journal.claim(s.epoch,s.frame,target,s.time,nullptr,&moved) && !claim());
+        REQUIRE(!consume_at(moved.time));
+    }
+    for (int i=0; i<6; ++i) {
+        ++s.frame; s.time += 4;
+        REQUIRE(publish() && echo());
+        auto fresh = s;
+        fresh.time += i == 5 ? -1 : 1;
+        release(i != 1, i == 0 ? nullptr : &fresh);
+        const auto time = i == 2 ? 0 : i == 3 ? fresh.time + 1 : fresh.time;
+        REQUIRE(consume_at(time) == (i >= 4));
+        REQUIRE(!consume_at(time) && !claim());
+    }
     ++s.frame; ++s.time;
     REQUIRE(publish() && echo());
     release(false);
@@ -1002,7 +1203,64 @@ void frame_journal() {
     REQUIRE(!draw.claim(draw.offsets,-1) && !draw.claim(draw.passes,4));
 }
 
+void native_scene_before_switch() {
+    PairProof pair, other;
+    REQUIRE(!pair.ready() && !pair.pending() && !pair.presented(pair.ticket()));
+    REQUIRE(pair.confirm(pair.ticket()) && pair.load() && !pair.ready());
+    const auto chain = reinterpret_cast<XrSwapchain>(uintptr_t{11});
+    NativeCopy copy{&pair, pair.pending(), chain, 2048, 768};
+    XrCompositionLayerProjectionView views[2]{};
+    for (int i = 0; i < 2; ++i) {
+        views[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        views[i].subImage = {chain, {{i * 1024 + 1, 1}, {1022,766}}, 0};
+    }
+    XrCompositionLayerProjection scene{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    scene.viewCount = 2;
+    scene.views = views;
+    auto dummy = scene;
+    std::array<XrCompositionLayerBaseHeader*,2> layers{
+        reinterpret_cast<XrCompositionLayerBaseHeader*>(&dummy),
+        reinterpret_cast<XrCompositionLayerBaseHeader*>(&scene)};
+    const auto accept = [&] { return copy.confirm(pair, XR_SUCCESS, scene, layers); };
+    REQUIRE(!copy.confirm(pair, XR_SUCCESS, scene, {}));
+    REQUIRE(!copy.confirm(pair, XR_SUCCESS, scene, std::span{layers}.first(1)));
+    REQUIRE(!copy.confirm(pair, XR_ERROR_LAYER_INVALID, scene, layers));
+    REQUIRE(!copy.confirm(pair, XR_SESSION_LOSS_PENDING, scene, layers));
+    REQUIRE(other.confirm(other.ticket()) && !copy.confirm(other, XR_SUCCESS, scene, layers));
+    scene.viewCount = 1;
+    REQUIRE(!accept());
+    scene.viewCount = 2;
+    auto& right = views[1].subImage;
+    right.swapchain = reinterpret_cast<XrSwapchain>(uintptr_t{12});
+    REQUIRE(!accept());
+    right.swapchain = chain;
+    right.imageArrayIndex = 1;
+    REQUIRE(!accept());
+    right.imageArrayIndex = 0;
+    for (const int x : {0, 1023, 1027, INT32_MAX}) {
+        right.imageRect.offset.x = x;
+        REQUIRE(!accept());
+    }
+    right.imageRect.offset.x = 1025;
+    right.imageRect.extent.height = 0;
+    REQUIRE(!accept());
+    right.imageRect.extent.height = 766;
+    copy.width = 2047;
+    REQUIRE(!accept());
+    copy.width = 2048;
+    copy.color = XR_NULL_HANDLE;
+    REQUIRE(!accept() && !pair.ready());
+    copy.color = chain;
+    pair.retire(); // Resize or session loss after the copy but before xrEndFrame.
+    REQUIRE(pair.confirm(pair.ticket()) && !accept() && !pair.ready());
+    copy.ticket = pair.pending();
+    REQUIRE(accept() && pair.ready() && !pair.pending() && !accept());
+    pair.retire();
+    REQUIRE(!pair.ready() && !pair.load() && !accept());
+}
+
 void live_switch() {
+    native_scene_before_switch();
     PairProof proof;
     const auto previous = proof.ticket();
     REQUIRE(!proof.load() && !proof.confirm(0));
@@ -1055,13 +1313,107 @@ void live_switch() {
     REQUIRE(begin_failed.phase() == Change::failed && !Input{&begin_failed});
 }
 
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+void layer_client() {
+    using namespace quad_views_foveated;
+    struct Mock {
+        Settings current{.4f,1.1f,.5f,.45f,.33f,.31f,0.f,-.04f,.3f,false};
+        bool online{true}, can_set{true}, details{true};
+        unsigned requests{}, writes{};
+        bool getSettings(Settings& out) { out = current; return online; }
+        bool setSettings(const Settings& in) {
+            ++requests;
+            if (!can_set) { return false; }
+            current = in;
+            ++writes;
+            return true;
+        }
+        bool getDetails(const Settings&, Details&) const { return details; }
+    } client;
+    LayerPanel panel;
+    bool fits = false;
+    const auto edit = [&](bool write, bool extension = true) {
+        return transact<Settings, Details>(client, panel, write, extension, [&](const Details&) { return fits; });
+    };
+    using enum LayerResult;
+    REQUIRE(edit(true) == stale);
+    REQUIRE(edit(false) == idle && panel.prior && panel.edit == *panel.prior);
+    REQUIRE(edit(true) == idle && !client.requests);
+    panel.edit.offset = -.15f;
+    panel.edit.sharpening = .7f;
+    panel.edit.tint = true;
+    REQUIRE(edit(true,false) == sent && client.writes == 1);
+    REQUIRE(client.current.debugFocusView && client.current.sharpenFocusView == .7f &&
+            client.current.verticalFixedOffset == -.15f && client.current.verticalFocusOffset == -.04f);
+    panel.edit.wide = .35f;
+    REQUIRE(edit(true,false) == unsupported);
+    REQUIRE(edit(true) == no_space && panel.prior->wide == .4f);
+    client.details = false;
+    REQUIRE(edit(true) == unavailable);
+    client.details = fits = true;
+    client.online = false;
+    REQUIRE(edit(true) == unavailable);
+    client.online = true;
+    client.current.focusMultiplier = 1.2f;
+    REQUIRE(edit(true) == stale && client.requests == 1);
+    REQUIRE(edit(false) == idle);
+    panel.edit.horizontal = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(edit(true) == unsupported);
+    panel.edit.horizontal = .4f;
+    client.can_set = false;
+    REQUIRE(edit(true) == unavailable && panel.prior->horizontal == .5f);
+    client.can_set = true;
+    client.current.verticalFocusSection = .36f;
+    REQUIRE(edit(true) == requested && client.writes == 2 && client.current.horizontalFixedSection == .4f &&
+            client.current.verticalFocusSection == .36f);
+    client.current.verticalFocusSection = std::numeric_limits<float>::infinity();
+    REQUIRE(edit(false) == unavailable && client.requests == 3);
+}
+#endif
+
+void exposure_handoff() {
+    REQUIRE(ExposureInputs::stack_options(0x1100,0x10a0,0x1000,0x1300));
+    REQUIRE(!ExposureInputs::stack_options(0x1101,0x10a0,0x1000,0x1300));
+    REQUIRE(!ExposureInputs::stack_options(0x1040,0x10a0,0x1000,0x1300));
+    REQUIRE(!ExposureInputs::stack_options(0x1280,0x10a0,0x1000,0x1300));
+    ExposureInputs pair;
+    REQUIRE(pair.accept(false,0,10,20,30,0,1,0));
+    REQUIRE(!pair.accept(false,0,11,20,31,0,1,1));
+    REQUIRE(pair.accept(false,0,11,20,31,0,2,1));
+    REQUIRE(pair.matches(20,2,1,11,31) && !pair.matches(20,4,1,11,31));
+    ExposureInputs trial;
+    REQUIRE(!trial.accept(true,1,10,20,30,91,1,0)); // game supplied its own exposure
+    REQUIRE(!trial.accept(true,1,10,20,30,0,1,1));
+    REQUIRE(trial.accept(true,1,10,20,30,0,1,0));
+    REQUIRE(!trial.accept(true,1,11,20,31,0,1,1)); // missing pass
+    REQUIRE(!trial.accept(true,3,11,20,30,0,1,1)); // duplicate temporal history
+    REQUIRE(!trial.accept(true,3,11,21,31,0,1,1)); // family changed
+    REQUIRE(!trial.accept(true,3,11,20,31,0,2,1)); // secondary instead of independent primary
+    for (int i=1; i<4; ++i) {
+        REQUIRE(trial.accept(true,uint8_t((2u<<i)-1),10+i,20,30+i,0,1,i));
+    }
+    REQUIRE(!trial.accept(true,15,14,20,34,0,1,4));
+    REQUIRE(!trial.matches(21,4,1,11,31) && !trial.matches(20,4,1,11,30));
+    for (int i=0; i<4; ++i) {
+        REQUIRE(trial.matches(20,4,i,10+i,30+i));
+        REQUIRE(exposure_matches(true,trial.states[0],30));
+    }
+}
+
 void layer_files(const std::filesystem::path& directory) {
     constexpr auto key = L"XR_API_LAYER_PATH";
+    constexpr auto mask = L"DISABLE_XR_APILAYER_MBUCCHIA_quad_views_foveated";
+    constexpr auto other = L"DISABLE_XR_APILAYER_TEST_unrelated";
     // Test process only. No call to xrCreateInstance or access to a headset.
+    SetEnvironmentVariableW(mask, nullptr);
+    SetEnvironmentVariableW(other, L"kept");
     SetEnvironmentVariableW(key,L"existing");
     LayerScope scope;
     REQUIRE(!scope.prepare(directory));
     SetEnvironmentVariableW(key,nullptr);
+    SetEnvironmentVariableW(L"XR_ENABLE_API_LAYERS",L"external");
+    REQUIRE(!scope.prepare(directory));
+    REQUIRE(!GetEnvironmentVariableW(mask,nullptr,0));
     SetEnvironmentVariableW(L"XR_ENABLE_API_LAYERS",nullptr);
     REQUIRE(!scope.prepare(directory/"absent"));
     if (!scope.prepare(directory)) {
@@ -1075,13 +1427,35 @@ void layer_files(const std::filesystem::path& directory) {
         return;
     }
     REQUIRE(scope.owns_path());
+    wchar_t value[16]{};
+    REQUIRE(GetEnvironmentVariableW(mask,value,16)==1 && value[0]==L'1');
+    REQUIRE(GetEnvironmentVariableW(other,value,16)==4 && std::wstring_view(value)==L"kept");
     SetEnvironmentVariableW(key,L"another-owner");
     scope.reset();
+    REQUIRE(!GetEnvironmentVariableW(mask,nullptr,0));
     REQUIRE(GetEnvironmentVariableW(key,nullptr,0)==14);
     SetEnvironmentVariableW(key,nullptr);
     REQUIRE(scope.prepare(directory));
+    SetEnvironmentVariableW(mask,L"someone-else");
+    REQUIRE(!scope.owns_path());
     scope.reset();
     REQUIRE(!GetEnvironmentVariableW(key,nullptr,0));
+    REQUIRE(GetEnvironmentVariableW(mask,value,16)==12 && std::wstring_view(value)==L"someone-else");
+    REQUIRE(scope.prepare(directory) && scope.owns_path());
+    scope.reset();
+    REQUIRE(GetEnvironmentVariableW(mask,value,16)==12 && std::wstring_view(value)==L"someone-else");
+    SetEnvironmentVariableW(mask,L"");
+    REQUIRE(scope.prepare(directory) && scope.owns_path());
+    scope.reset();
+    REQUIRE(GetEnvironmentVariableW(mask,nullptr,0)==1);
+    SetEnvironmentVariableW(mask,nullptr);
+    REQUIRE(scope.prepare(directory));
+    REQUIRE(!create_candidate(scope, XrInstanceCreateInfo{XR_TYPE_INSTANCE_CREATE_INFO}));
+    REQUIRE(!scope.owns_path() && !GetEnvironmentVariableW(key,nullptr,0));
+    REQUIRE(!GetEnvironmentVariableW(mask,nullptr,0));
+    { LayerScope rollback; REQUIRE(rollback.prepare(directory)); }
+    REQUIRE(!GetEnvironmentVariableW(mask,nullptr,0) && !GetEnvironmentVariableW(key,nullptr,0));
+    REQUIRE(GetEnvironmentVariableW(other,value,16)==4 && std::wstring_view(value)==L"kept");
 }
 }
 
@@ -1093,6 +1467,10 @@ int main(int argc, char** argv) {
     forecast_cadence();
     frame_journal();
     live_switch();
+    exposure_handoff();
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    layer_client();
+#endif
     if (argc==2) { layer_files(argv[1]); }
     std::printf("PASS: %d Quad contract and OpenXR dispatch checks\n",checks);
 }

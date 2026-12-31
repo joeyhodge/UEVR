@@ -437,9 +437,69 @@ void emit_openxr_state_probes(OpenXR* openxr, const char* context) {
 }
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+void OpenXR::draw_quad_client() {
+    using namespace uevr::quadview;
+    if (!quad->submits.load() || !ImGui::TreeNode("Embedded Quad Views settings (preview)")) { return; }
+    auto& panel = quad_panel;
+    auto& views = quad->view_changes;
+    const auto epoch = quad->lifecycle.epoch();
+    const auto transact_once = [&](bool write) {
+        // The same order as the session transition. Never wait for Present,
+        // retain the mapping, or send changes for a previous generation.
+        std::unique_lock events{event_mtx, std::try_to_lock};
+        if (!events) { return LayerResult::busy; }
+        std::unique_lock input{quad->change.input_mutex, std::try_to_lock};
+        if (!input || !epoch || panel.epoch != quad->lifecycle.epoch() ||
+            !session_ready || !session || instance != quad->prepared_instance || system != quad->prepared_system ||
+            !quad_active() || quad->suspended.load() || quad->borrowed.load() ||
+            quad->change.phase() != Change::idle || views.pending.load()) { return LayerResult::busy; }
+        panel.last_update = views.updates.load();
+        return layer_settings(panel, write, views.enabled, quad->journal);
+    };
+    if (ImGui::Button("Reload layer settings") || panel.epoch != epoch) {
+        panel = {};
+        panel.epoch = epoch;
+        panel.result = transact_once(false);
+    }
+    if (panel.prior) {
+        ImGui::TextWrapped("Fixed focus. Changes last for this OpenXR instance. Rendered sizes are shown separately.");
+        auto& s = panel.edit;
+        ImGui::BeginDisabled(!views.enabled);
+        ImGui::SliderFloat("Wide density", &s.wide, .1f, 2.f, "%.2fx");
+        ImGui::SliderFloat("Focus density", &s.focus, .1f, 2.f, "%.2fx");
+        ImGui::SliderFloat("Focus width", &s.horizontal, .1f, .9f, "%.2f");
+        ImGui::SliderFloat("Focus height", &s.vertical, .1f, .9f, "%.2f");
+        ImGui::EndDisabled();
+        ImGui::SliderFloat("Focus Y offset", &s.offset, -.5f, .5f, "%.2f");
+        ImGui::SliderFloat("Focus sharpening", &s.sharpening, 0.f, 1.f, "%.2f");
+        ImGui::Checkbox("Tint focus region", &s.tint);
+        ImGui::BeginDisabled(views.pending.load() || !s.valid() || s == *panel.prior);
+        if (ImGui::Button("Apply layer settings")) { panel.result = transact_once(true); }
+        ImGui::EndDisabled();
+    }
+    switch (panel.result) {
+    case LayerResult::busy: ImGui::TextDisabled("Session busy. Retry when stable."); break;
+    case LayerResult::unavailable: ImGui::TextDisabled("Layer client not available. Reload to retry."); break;
+    case LayerResult::unsupported: ImGui::TextDisabled("Unsupported change. Reload to reset."); break;
+    case LayerResult::stale: ImGui::TextDisabled("Settings changed. Reload before editing."); break;
+    case LayerResult::no_space: ImGui::TextWrapped("Cannot fit these views in the current target. Try lower densities."); break;
+    case LayerResult::requested:
+        if (views.updates.load() == panel.last_update) { ImGui::TextDisabled("Requested. Waiting for a view change event."); }
+        break;
+    case LayerResult::sent: ImGui::TextDisabled("Sent to the layer."); break;
+    default: break;
+    }
+    ImGui::TreePop();
+}
+#endif
+
 void OpenXR::draw_quad_scales() {
     using namespace uevr::quadview;
     auto& views = quad->view_changes;
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    draw_quad_client();
+#endif
     const bool pending = views.pending.load();
     if (views.enabled) {
         ImGui::TextWrapped("Live view sizes are supplied by the OpenXR layer.");
@@ -4129,7 +4189,7 @@ bool OpenXR::can_bridge_glory(const uevr::ue60::GloryFrame& next) {
 XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth,
     PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    , uevr::quadview::DesktopMirror* mirror
+    , uevr::quadview::DesktopMirror* mirror, const uevr::quadview::NativeCopy* native_copy
 #endif
     , const uevr::ue60::GloryFrame* glory
 ) {
@@ -4455,21 +4515,25 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::optional<uevr::quadview::Projection> quad_projection;
     bool startup_echo{}, planar_echo{};
+    XrTime quad_confirmed_at{};
     if (use_quad) {
         layers.clear();
         const auto it = swapchains.find(uint32_t(SwapchainIndex::DOUBLE_WIDE));
         const auto handle = it == swapchains.end() ? XR_NULL_HANDLE : it->second.handle;
         const auto& stamp = submit_state.quad_pose;
-        const bool drawable = quad_frame && *quad_frame == submit_state.frame_count &&
-            stamp.eligible(quad->lifecycle.epoch(), *quad_frame, frame_state) &&
+        using Route = uevr::quadview::PoseStamp::Route;
+        const auto route = quad_frame && *quad_frame == submit_state.frame_count
+            ? stamp.route(quad->lifecycle.epoch(), *quad_frame, frame_state) : Route::reject;
+        if (route == Route::locate_again) { quad_confirmed_at = frame_state.predictedDisplayTime; }
+        const bool drawable = route != Route::reject &&
             !debug_submit_empty && !vr->quad_blocker() && !quad->suspended.load() &&
             !packed_stereo && pipelined_frame_state.shouldRender == XR_TRUE && frame_state.shouldRender == XR_TRUE;
         const bool check_startup = !quad->recovery.startup_complete && quad_frame &&
             *quad_frame == submit_state.frame_count;
         if (quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
                 submit_state.frame_count, stamp.time, stage_space, handle, drawable, mirror,
-                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr)) {
-            frame_end_info.displayTime = stamp.time;
+                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at)) {
+            frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
             layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad_projection->layer));
             for (auto* layer : quad_layers) {
                 if (layer && (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD ||
@@ -4522,6 +4586,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     if (use_quad) {
         const bool submitted = !layers.empty() && result == XR_SUCCESS;
         if (!submitted && mirror) { *mirror = {}; }
+        if (submitted && quad_confirmed_at) {
+            ++quad->reconfirmed;
+            SPDLOG_INFO_EVERY_N_SEC(4,"[QuadViews] Reconfirmed all four views at display time: count={}",
+                quad->reconfirmed.load());
+        }
         if (submitted && ++quad->submits == 1) {
             SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
         }
@@ -4553,6 +4622,14 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         }
     }
     uevr::dispatch_movie::note_submission(movie_override,movie_presented);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (native_copy && quad && !quad_active() && projection_layer_cache.size() == 1 &&
+        projection_layer_views.size() == 2 && projection_layer_cache.front().views == projection_layer_views.data()) {
+        if (native_copy->confirm(quad->verified_pair, result, projection_layer_cache.front(), layers)) {
+            vr->quad_status("Native stereo submission verified. Ready to switch to Quad.");
+        }
+    }
+#endif
     if (packed_stereo) {
         packed_stereo->submitted = result == XR_SUCCESS && !projection_layer_cache.empty() &&
             projection_layer_views.size() == 2 &&

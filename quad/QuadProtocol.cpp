@@ -193,9 +193,34 @@ bool locate(const Runtime& api, XrSession session, XrSpace view, XrSpace stage, 
             a.angleUp != b.angleUp || a.angleDown != b.angleDown) { return false; }
     }
     local.space = stage;
+    local.view_space = view;
     local.time = time;
     out = local;
     return true;
+}
+
+bool same_render_views(const Sample& rendered, const Sample& confirmed) noexcept {
+    // Not a motion tolerance. A different eye, focus direction or head pose
+    // needs a different render, even if the change is very small.
+    if (!rendered.epoch || rendered.epoch != confirmed.epoch || rendered.frame != confirmed.frame ||
+        !rendered.space || rendered.space != confirmed.space || !rendered.view_space ||
+        rendered.view_space != confirmed.view_space || rendered.space == rendered.view_space ||
+        confirmed.time <= 0 || confirmed.time == rendered.time) { return false; }
+    const auto same = [](const Views& a, const Views& b) {
+        for (unsigned i = 0; i < a.size(); ++i) {
+            const auto& x = a[i];
+            const auto& y = b[i];
+            if (x.type != XR_TYPE_VIEW || y.type != XR_TYPE_VIEW || x.next || y.next ||
+                x.pose.position.x != y.pose.position.x || x.pose.position.y != y.pose.position.y ||
+                x.pose.position.z != y.pose.position.z || x.pose.orientation.x != y.pose.orientation.x ||
+                x.pose.orientation.y != y.pose.orientation.y || x.pose.orientation.z != y.pose.orientation.z ||
+                x.pose.orientation.w != y.pose.orientation.w || x.fov.angleLeft != y.fov.angleLeft ||
+                x.fov.angleRight != y.fov.angleRight || x.fov.angleUp != y.fov.angleUp ||
+                x.fov.angleDown != y.fov.angleDown) { return false; }
+        }
+        return true;
+    };
+    return same(rendered.relative, confirmed.relative) && same(rendered.stage, confirmed.stage);
 }
 
 bool assemble(Projection& out, const Sample& sample, const Packet& packet,

@@ -7,6 +7,8 @@ UEVR Quad View work in [PR #42](https://github.com/joeyhodge/UEVR/pull/42).
 [integration review](https://github.com/joeyhodge/UEVR/pull/42#issuecomment-8215217337),
 [settings and viewport guidance](https://github.com/joeyhodge/UEVR/pull/42#issuecomment-8231962130)
 and [embedding guide](https://github.com/mbucchia/Quad-Views-Foveated/wiki/Developers:-Embedding-in-your-project).
+The optional settings client and duplicate-layer handling follow his
+[integration demo](https://github.com/joeyhodge/UEVR/pull/42#issuecomment-8240840388).
 This pilot adapts that work. It is **not** a merge of the PR's renderer, eye-index heuristics,
 actor filters or LOD edits.
 
@@ -21,17 +23,22 @@ actor filters or LOD edits.
   [2.0.1 release](https://github.com/mbucchia/Quad-Views-Foveated/releases/tag/2.0.1).
   Keep the packaged `quad-views-layer` directory including the notices next to UEVRBackend.dll.
   Only the pilot CI job downloads this pinned archive. CMake checks it before extraction.
-  Nothing registers a layer system-wide. A missing layer cannot enable Quad.
-- Use a **reviewed Win64 image**: UE5.8.4 Development (CL 58902052) or UE5.9.0 Development
-  or Shipping (CL 61469031). See QuadEngine.cpp and QuadImage.hpp for the exact identities
-  and allocation proofs. Neither the game name nor the version or changelist alone is sufficient.
-  A different executable needs its own review. The pilot requires D3D12, non-instanced, one
+  Nothing registers a layer system-wide. A missing layer cannot enable Quad. During
+  discovery and instance creation only, suppress the matching implicit copy of
+  Quad-Views-Foveated. Other implicit layers are not disabled or reordered. Existing
+  explicit path/list overrides still block the pilot; they are not overwritten.
+- Use a **verified Win64 layout**: UE5.7 Shipping (see below), UE5.8.4 Development
+  (CL 58902052) or UE5.9.0 Development or Shipping (CL 61469031).
+  Neither a game name nor a version or changelist alone is sufficient.
+  The pilot requires D3D12, non-instanced, one
   local player, OpenXR, Native stereo, Game aim, no Native Fix, no roomscale,
   raw projections, zero prediction adjustment, no incompatible plugins or extra rendering experiments.
-- The test process used FXAA, fixed exposure and fixed resolution:
+- The 5.8/5.9 test process used FXAA, fixed exposure and fixed resolution:
   `-ExecCmds="r.AntiAliasingMethod 1,r.EyeAdaptationQuality 0,r.DynamicRes.OperationMode 0,r.ScreenPercentage 100"`.
   The pilot checks these inputs; it does not set them, unload plugins, or edit game settings.
-  No temporal upscalers, dynamic gaze, shared eye adaptation or independent depth submission yet.
+  For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
+  zero can wash out even the Native baseline. No temporal upscalers, dynamic gaze,
+  instancing, shader conversion, constant-buffer rewriting or independent depth submission.
 - Projects with global clip planes need additional proof of the deferred planar path. Wait
   for the Native renderer check below. Do not change the read-only shader setting to bypass it.
 - In VR > Unreal, check **Prepare OpenXR Quad Views at startup (pilot)**, save the Native
@@ -39,11 +46,14 @@ actor filters or LOD edits.
   This writes a separate `VR_OpenXRQuadViewsV1` preference. **Do not change**
   `VR_RenderingMethod` to a new number: Native stays 0 for compatibility with earlier builds.
   Other methods, DIBR and Mono never select this pilot.
-- Injection starts in ordinary Native. After a verified two-eye draw, use **Switch to Quad Views**
+- Injection starts in ordinary Native. After a verified two-eye draw **and a submitted scene**, use **Switch to Quad Views**
   or **Return to Native** without closing the game or reinjecting. Each direction starts a new
   OpenXR session; expect a brief pause, not a seamless frame. Preparation persists, the live
   selection does not. A missing, conflicting, elevated or unverified layer leaves Native selected.
   Do not combine the embedded layer with a system-install variant. No frontend update is required.
+  The switch needs a successful D3D12 copy and release followed by an accepted two-view
+  projection from the same packed swapchain. A UI-only frame, placeholder or an old
+  submission after resize cannot establish readiness. This is not a check of pixel content.
 - **VR > Runtime > Resolution Scale** rebuilds the whole render target. In Quad, use
   **Return to Native to resize**, adjust the slider once Native is ready, then switch back in
   **VR > Unreal** after the replacement target is verified. No reinjection is required.
@@ -56,8 +66,10 @@ actor filters or LOD edits.
   the full target, sharpening, gaze, exposure or the underlying OpenXR session.
 - **Desktop Spectator View** can stay enabled. During Quad, **Desktop Spectator Eye** chooses
   the left or right wide view (Auto: right), center-cropped to the desktop aspect ratio. This is
-  the scene, not a copy of the layer's final focus composite or separate UI. Native resumes
-  your previous mirror mode. A switch, missing projection, changed source or busy command
+  not the layer's final focus composite. A low wide density can make the desktop softer
+  than the headset. Full overlays a private copy of the matching dedicated Slate image
+  (single BGRA surface up to 16 megapixels). Unverified UI falls back to the scene.
+  Scene Only and Off skip that copy. A switch, missing projection, changed source or busy command
   slot can leave the desktop without a mirror for a frame; never fall back to half an atlas.
 - The **UEVR menu** is independent of the game scene and the spectator eye. If the profile
   starts with the menu closed, focus the game and press **Insert** (or your configured menu
@@ -91,16 +103,36 @@ non-rendering frame resets the deadline. Never retry Quad automatically or relab
 
 Quad estimates render cadence from consecutive visible OpenXR waits in the current session.
 The lookahead is limited to two engine frames and eight display periods in total. A gap,
-hidden frame, refresh change or clock discontinuity discards the estimate. Submission still
-requires the original located pose to be within one period ahead or two periods behind the
-runtime's display time. The first unverified frames after a switch can therefore be withheld;
-the submitted/withheld counts in VR > Unreal are not a headset FPS counter.
+hidden frame, refresh change or clock discontinuity discards the estimate. The original
+prediction window is one period ahead to two periods behind. On a miss within 12 periods
+and 125 ms, re-locate at the actual wait time. Only submit this same frame if all four
+poses and fields of view still match exactly in both reference spaces. This is not a
+last-frame cache. Motion, invalid tracking or a changed view cannot authorize a late copy.
+Reconfirmed submissions are a subset of submitted frames, not an FPS counter.
 
-The embedded layer must advertise [XR_EXT_view_configuration_views_change v1](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/extensions/ext/ext_view_configuration_views_change.adoc)
-itself to replace these temporary controls with layer-driven sizing. The current pinned
-archive does **not** advertise it. A future layer needs separate review, updated package
-hashes and an integration test. No private settings IPC is assumed. Layer composition,
-blending and sharpening remain the layer's responsibility.
+### Embedded settings preview (local builds only)
+
+The official 2.0.1 package has **no IPC controls**. To test the
+[reviewed client](https://github.com/mbucchia/Quad-Views-Foveated/tree/ab57115a32ed5c7d06a8cfa52bcd186ca69d5657)
+use a separate clean checkout at that revision with its pinned submodules. Build
+the vendor solution's openxr-api-layer target for x64 ReleaseEmbed (restore
+packages.config first). Verify that build independently; do not use a DLL from another
+package. In a new UEVR build tree set UEVR_ENABLE_QUAD_VIEWS=ON,
+UEVR_QV_PREVIEW_ROOT to that checkout and UEVR_QV_PREVIEW_DLL_SHA256 to the SHA256 of
+that exact build. Leave UEVR_QV_EMBED_ZIP unset. Both builds check the DLL and
+manifest before loading. The preview also requires the matching local IPC configuration.
+
+After a successful four-view submission open **VR > Runtime > OpenXR Options >
+Embedded Quad Views settings (preview)**. The panel reads once on opening for a new
+session. **Reload layer settings** discards edits; **Apply layer settings** sends a
+validated draft through the vendor client. There is no polling or per-frame IPC in
+UEVR. If the mapping is unavailable or belongs to another process, do not edit it.
+Settings last for the current OpenXR instance; they are not written into profiles.
+Offset, sharpening and focus tint do not require a resize. Density and focus section
+changes require [XR_EXT_view_configuration_views_change v1](https://github.com/KhronosGroup/OpenXR-Docs/blob/main/specification/sources/chapters/extensions/ext/ext_view_configuration_views_change.adoc)
+advertised by the layer. A request is not proof of rendered dimensions. Check the
+actual wide/focus rectangles after the event. The full target does not grow.
+Layer composition, blending and sharpening remain the layer's responsibility.
 
 On a matching event the presentation owner re-queries all four recommendations, not the
 stereo pair. Duplicate events are coalesced. We retain the session's original pixel density
@@ -127,13 +159,46 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | --- | --- |
 | 4.8-4.19 | No proven four-state allocator. Earlier sampled releases have named stereo states. |
 | 4.20-4.25, 4.26.0-1 | Verify preallocation and pass-to-index rules before any additional view. |
-| 4.26.2, 4.27 | Ordered insertion and inverse pass mapping need an independent adapter. In both sampled 4.27 PDBs the pass is not a separate stereo view index. |
-| 5.0-5.5 | Indexed views; verify growth, call sites and layout per binary. The Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
-| 5.6-5.7 | Also verify the explicit exposure state and its producer. The 5.7 Editor layout is not proof for a packaged title. |
+| 4.26.2, 4.27 | Ordered insertion and inverse pass mapping need an independent adapter. Neither sampled 4.27 layout has a separate eye index. Both LocalPlayer and the render-thread shader setup use the inverse mapping. |
+| 5.0 | Indexed views with initial allocation and growth. The sampled 5.0.3 viewport uses a self-resolve, not the 5.1+ explicit transition. Verify the final resource state and legacy command list submission separately. |
+| 5.1-5.5 | Verify indexed growth, draw and Present call sites per binary. Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
+| 5.6 | No verified exposure and submission adapter. |
+| 5.7.0-5.7.4 | One monolithic Win64 Shipping code layout. Tested on 5.7.0 and 5.7.4, not every patch or compiler configuration. The Editor layout differs. |
 | 5.8 | External state ownership. Only the reviewed 5.8.4 Development image. |
 | 5.9 | Reviewed 5.9.0 Development and Shipping images only. Distinct Draw, allocation, constructor and renderer evidence; screen-percentage interface at +0x178 vs +0x168. |
 | 6.x | The sampled renderer constructs from render inputs on the render thread. Do not reuse the synchronous UE5 family witness. |
 | Unknown or modified layouts | No adapter. |
+
+The 5.7 adapter uses the engine version only to select a one-time check at opt-in
+startup. It walks bounded Win64 unwind records, not a list of game names, PDB IDs or
+absolute addresses. The Draw and LocalPlayer allocation code, constructor call and
+layout, viewport owner and getter, renderer and shader slots, and direct Present
+chain must agree. Missing, ambiguous or incompatible evidence keeps Native. New
+compiler layouts require independent verification. No discovery runs per frame.
+
+The live checks still require a direct DXGI call chain, single GPU, and the separated
+viewport texture in graphics SRV access with the expected native owner. The local
+player must already have storage for four view states; the pilot does not force
+relocation of existing linked state references. The texture state is
+not inferred from the desktop backbuffer. The 5.1-5.6 sources also use SRVMask, but
+this does not prove the same compiled owners or queue ordering. Do not use the 5.7
+offsets there. For 4.27.2, a self-resolve alone is not evidence of SRV access.
+
+On the verified 5.7 layout, with nonzero eye adaptation, verify the original
+Native pair first. For each Quad family, pass the first wide view's exposure owner
+through Unreal's dedicated InitOptions field during the other three local-view
+constructors. Restore the caller's field immediately. Each view remains primary
+with a separate temporal state. Reject an existing override, unexpected caller,
+out-of-order view, mismatched family, duplicate state or divergent final owner.
+Other adapters retain the manual exposure requirement. Compare both eyes before,
+during and after the switch, especially on bright exteriors. Shared adaptation
+does not guarantee matching local exposure, screen-space effects or translucency.
+
+**Lighting:** UE5.7 can disable Lumen in a four-view family. In a comparison scene,
+disabling Lumen in Native reproduced the cooler lighting seen with Quad. The pilot
+does not raise the engine's two-view Lumen limit or change lighting settings.
+Return to Native if the difference is distracting. The desktop mirror shows a
+scaled wide view, not the layer's final high-detail focus composite.
 
 ### Planar reflections
 

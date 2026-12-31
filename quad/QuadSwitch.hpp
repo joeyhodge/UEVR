@@ -13,15 +13,25 @@ class PairProof {
 public:
     uint64_t ticket() const { return m_word.load(std::memory_order_acquire); }
     bool load() const { return (ticket() & 1u) != 0; }
+    bool ready() const { return (ticket() & 3u) == 3u; }
+    uint64_t pending() const {
+        const auto word = ticket();
+        return (word & 3u) == 1u ? word : 0;
+    }
     bool confirm(uint64_t word) {
         return m_word.compare_exchange_strong(word, word | 1u, std::memory_order_acq_rel);
     }
+    bool presented(uint64_t word) {
+        return (word & 3u) == 1u &&
+            m_word.compare_exchange_strong(word, word | 2u, std::memory_order_acq_rel);
+    }
     void retire() {
         auto word = ticket();
-        while (!m_word.compare_exchange_weak(word, (word | 1u) + 1u, std::memory_order_acq_rel)) {}
+        while (!m_word.compare_exchange_weak(word, (word | 3u) + 1u, std::memory_order_acq_rel)) {}
     }
 private:
-    std::atomic<uint64_t> m_word{2};
+    // bit 0: game-thread eye pair, bit 1: submitted packed projection.
+    std::atomic<uint64_t> m_word{4};
 };
 
 // XR session retirement doesn't flush the Unreal render queue. Don't let a

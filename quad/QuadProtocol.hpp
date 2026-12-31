@@ -59,6 +59,7 @@ struct Sample {
     XrTime time{};
     XrSpace space{};
     Views relative{}, stage{};
+    XrSpace view_space{};
 };
 
 struct Projection {
@@ -83,6 +84,7 @@ bool valid(const Views& views, XrViewStateFlags flags);
 std::optional<Matrix> projection(const XrFovf& fov, double near_plane);
 bool locate(const Runtime& api, XrSession session, XrSpace view, XrSpace stage, XrTime time,
             Sample& out, XrViewState& relative_state, XrViewState& stage_state);
+bool same_render_views(const Sample& rendered, const Sample& confirmed) noexcept;
 bool assemble(Projection& out, const Sample& sample, const Packet& packet,
               const Observed& observed, const Receipt& receipt, XrSwapchain chain, bool& consumed);
 
