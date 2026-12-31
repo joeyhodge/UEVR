@@ -38,6 +38,7 @@
 #include "B1RendererTests.hpp"
 #include "StellarBladeSlateTests.hpp"
 #include "ProSpiPlayerVisibilityTests.hpp"
+#include "ProSpiCrowdViewsTests.hpp"
 #include "ProSpiPlayerCutTests.hpp"
 #include "ValidationThresholdTests.hpp"
 #include "SceneStateValidationTests.hpp"
@@ -2776,6 +2777,7 @@ int main(int argc, char** argv) {
     prospi_slate_validation_tests::run(expect);
     prospi_fresh_observation_tests::run(expect);
     prospi_player_tests::run(expect);
+    prospi_crowd_tests::run(expect);
     prospi_player_cut_tests::run(expect);
     ue58_native_tests::run(expect);
     paradoxdrive_rhi_tests::run(expect);
