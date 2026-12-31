@@ -3875,6 +3875,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     const bool pre57_ui_handled = ffsr->get_render_target_manager()->try_get_pre57_slate_ui_native(ui_target, pre57_ui_native);
     ComPtr<ID3D12Resource> ue60_ui;
     const bool ue60_openxr = ue60 && runtime->is_openxr();
+    uevr::ue60::GloryFrame glory_frame{};
+    const bool had_native_capture = m_scene_capture_generation != 0;
     auto missing_slate = uevr::ue60::MissingSlate::Legacy;
     if (ue60) {
         auto* const rtm = ffsr->get_render_target_manager();
@@ -3902,6 +3904,28 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             }
             if (recover && rtm->request_ue60_ui_recovery(generation)) {
                 SPDLOG_INFO_EVERY_N_SEC(2, "[UE6][Glory][SlateUI] Requested dedicated-only recovery for generation {}", generation);
+            }
+            if (owned && (m_glory_slate_warmup.pending() || ue60_ui)) {
+                const bool eligible = !recover && ffsr->ue6_native_fix_supported() &&
+                    !vr->is_using_mono() && !vr->is_mono_transition_pending() && !vr->is_dibr_rendering_method_selected() &&
+                    vr->is_using_native_stereo() && !is_actually_afr && !vr->is_using_2d_screen() &&
+                    vr->is_gui_enabled() && !vr->m_disable_overlay && !vr->is_stereo_emulation_enabled() &&
+                    !vr->is_splitscreen_compatibility_enabled() && !vr->is_extreme_compatibility_mode_enabled() &&
+                    !vr->is_sceneview_compatibility_enabled() && !suppress_scene_copy && !suppress_ui_copy &&
+                    !vr->m_native_stereo_fix_texture_array_submit->value() &&
+                    !vr->m_native_stereo_fix_async_openxr_wait->value() && !vr->m_native_openxr_wait_only->value();
+                if (m_glory_slate_warmup.pending() &&
+                    m_glory_slate_warmup.defer(eligible, ue60_ui.Get() != nullptr, GetTickCount64())) {
+                    vr->m_openxr->close_synced_frame_without_layers("glory_slate_warmup");
+                    return vr::VRCompositorError_None;
+                }
+                if (eligible && ue60_ui && !rebind && !replace_ui && !vr->is_depth_enabled() &&
+                    !use_stable_external_backbuffer_copy && !debug_disable_depth_submit &&
+                    backbuffer.Get() != real_backbuffer.Get() && backbuffer.Get() == m_game_tex.texture.Get() &&
+                    scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    glory_frame.ui_generation = generation;
+                    glory_frame.scene = reinterpret_cast<uintptr_t>(backbuffer.Get());
+                }
             }
         }
     }
@@ -4027,7 +4051,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     auto* const native_stereo_hook = ffsr.get();
     const auto record_native_submit = [&](frame_diag::Runtime api, frame_diag::Stage stage,
         int32_t result = 0, uint8_t eye = 2, uint8_t call = 0) {
-        if (native_frame_ticket && native_stereo_packet != nullptr && native_stereo_hook != nullptr) {
+        if (native_frame_ticket && !glory_frame.bridge && native_stereo_packet != nullptr && native_stereo_hook != nullptr) {
             native_stereo_hook->record_native_frame_stage(*native_stereo_packet, native_frame_ticket,
                 frame_diag::Backend::d3d12, api, stage, result, eye, call);
         }
@@ -6696,7 +6720,26 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                             }
                         }
                         if (!native_stereo_array_submit_active) {
-                            if (stalker_exact) {
+                            using Source = uevr::ue60::GlorySource;
+                            if (glory_frame.ui_generation && !use_2d_screen && !stalker_exact && !use_native_array_submit &&
+                                !scene_depth_tex && !shf_using_mono_expansion && !dune_using_hmd_mono_expansion &&
+                                !openxr_runtime->push_dummy_projection && !suppress_scene_copy) {
+                                const bool enabled = vr->is_native_stereo_fix_enabled();
+                                if (enabled && native_stereo_packet && scene_capture_packet_ready) {
+                                    glory_frame.source = Source::Split;
+                                } else if (!native_stereo_packet && (!enabled || !had_native_capture)) {
+                                    glory_frame.source = enabled ? Source::Warming : Source::Native;
+                                }
+                                if ((glory_frame.source == Source::Split && !had_native_capture) ||
+                                    (glory_frame.source == Source::Native && had_native_capture)) {
+                                    glory_frame.bridge = openxr_runtime->can_bridge_glory(glory_frame);
+                                }
+                            }
+                            auto* const receipt = glory_frame.source != Source::None ? &glory_frame : nullptr;
+                            if (glory_frame.bridge) {
+                                // Leave DOUBLE_WIDE untouched. The last released image and
+                                // its projection stay together; UI is still submitted live.
+                            } else if (stalker_exact) {
                                 copy_stalker_pair();
                             } else if (native_stereo_packet == nullptr ||
                                        m_scene_capture_tex.texture.Get() == nullptr ||
@@ -6709,12 +6752,14 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                     (scene_source_state == D3D12_RESOURCE_STATE_RENDER_TARGET || ue59_present_scene) &&
                                     openxr_runtime->frame_state.shouldRender == XR_TRUE;
                                 if (!omit_native_fix_scene) {
-                                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), scene_source_state, nullptr);
+                                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(),
+                                        std::nullopt, std::nullopt, scene_source_state, nullptr, nullptr, nullptr, receipt);
                                 } else {
                                     m_last_native_fix_guarded_serial = stale_native_capture.serial;
                                 }
                             } else {
-                                m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+                                m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr,
+                                    pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, nullptr, nullptr, receipt);
                             }
                         }
                     }
@@ -7091,10 +7136,11 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
                     !native_stereo_array_submit_active &&
                     !dead_island_2_afr_depth_disabled,
-                (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie, omit_native_fix_scene);
+                (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie, omit_native_fix_scene,
+                glory_frame.source != uevr::ue60::GlorySource::None ? &glory_frame : nullptr);
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_result, static_cast<int32_t>(result));
 
-            if (!omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID) {
+            if (!glory_frame.bridge && !omit_native_fix_scene && result == XR_ERROR_LAYER_INVALID) {
                 spdlog::info("[VR] Attempting to correct invalid layer");
 
                 m_openxr.wait_for_all_copies();
@@ -8358,6 +8404,7 @@ void D3D12Component::on_reset(VR* vr, bool mono_retired) {
     m_openvr_ui_suppressed.store(true, std::memory_order_release);
     m_openvr_ui_verified_extent.store(false, std::memory_order_release);
     if (!reset_mirror_first) { m_game_ui_tex.reset(); }
+    m_glory_slate_warmup.reset();
     reset_ue58_converted_ui_textures();
     m_game_tex.reset();
     m_sw_zero_company_scene_source_tex.reset();
@@ -10007,7 +10054,8 @@ bool D3D12Component::OpenXR::copy(
     std::optional<std::function<void(d3d12::CommandContext&, ID3D12Resource*)>> post_copy_commands,
     ID3D12Resource* retained_mono_source,
     std::shared_ptr<uevr::stalker2_native::PairFrame> retained_stalker_pair,
-    const NativeArraySources* retained_native_sources)
+    const NativeArraySources* retained_native_sources,
+    uevr::ue60::GloryFrame* glory)
 {
     ZoneScopedN("D3D12/OpenXR swapchain copy");
     std::scoped_lock _{this->mtx};
@@ -10246,6 +10294,9 @@ bool D3D12Component::OpenXR::copy(
         }
     }};
 
+    const bool check_pair = glory != nullptr;
+    const bool clean_pair_list = check_pair && retired && texture_ctx->commands.ready() &&
+        !texture_ctx->commands.waiting_for_fence && !texture_ctx->commands.has_commands;
     if (pre_commands) {
         (*pre_commands)(texture_ctx->commands, ctx.textures[texture_index].texture);
     }
@@ -10283,6 +10334,9 @@ bool D3D12Component::OpenXR::copy(
     const bool native_recorded = retained_native_sources && texture_ctx->commands.has_commands;
     const auto stalker_fence_before = retained_stalker_pair ? texture_ctx->commands.fence_value : 0;
     const bool stalker_recorded = retained_stalker_pair && texture_ctx->commands.has_commands;
+    const auto pair_fence = check_pair ? texture_ctx->commands.fence_value : 0;
+    const bool pair_recorded = clean_pair_list && !src_box && !additional_commands &&
+        swapchain_idx == (uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE && texture_ctx->commands.has_commands;
     texture_ctx->commands.execute();
     const bool mono_ui_enqueued = mono_ui_copy && uevr::native_array::copy_enqueued(mono_ui_recorded,
         texture_ctx->commands.ready(), texture_ctx->commands.waiting_for_fence, mono_ui_fence_before, texture_ctx->commands.fence_value);
@@ -10393,6 +10447,17 @@ bool D3D12Component::OpenXR::copy(
     }
     ctx.last_acquired_frame = vr->get_frame_count();
     ctx.ever_acquired = true;
+    if (pair_recorded && uevr::native_array::copy_enqueued(true, texture_ctx->commands.ready(),
+        texture_ctx->commands.waiting_for_fence, pair_fence, texture_ctx->commands.fence_value)) {
+        const auto& hook = g_framework->get_d3d12_hook();
+        if (hook && binding.queue && binding.queue == hook->get_command_queue()) {
+            if (glory && binding.device == hook->get_device() &&
+                (glory->source == uevr::ue60::GlorySource::Split
+                    ? !resource && pre_commands.has_value() : resource && !pre_commands)) {
+                glory->released_color = reinterpret_cast<uintptr_t>(swapchain.handle);
+            }
+        }
+    }
     return !texture_ctx->commands.poisoned && (!retained_stalker_pair || stalker_enqueued) &&
         (!mono_ui_copy || mono_ui_enqueued) &&
         (!retained_native_sources || native_enqueued);
