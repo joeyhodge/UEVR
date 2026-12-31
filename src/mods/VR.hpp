@@ -1827,6 +1827,8 @@ private:
     const ModSlider::Ptr m_match_game_fov_prospi_plate_high_actual_min{ ModSlider::create(generate_name("MatchGameFOVProSpiPlateHighActualMin"), 10.0f, 60.0f, 15.0f) };
     const ModSlider::Ptr m_match_game_fov_prospi_deep_outfield_actual_min{ ModSlider::create(generate_name("MatchGameFOVProSpiDeepOutfieldActualMin"), 10.0f, 60.0f, 18.0f) };
     const ModToggle::Ptr m_prospi_slow_shot_shadows{ ModToggle::create(generate_name("ProSpiSlowShotShadows"), false) };
+    const ModToggle::Ptr m_prospi_per_view_crowd{ ModToggle::create(generate_name("ProSpiPerViewCrowd"), false) };
+    const ModToggle::Ptr m_prospi_tick_timing{ ModToggle::create(generate_name("ProSpiTickTiming"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_telephoto_perf_override{ ModToggle::create(generate_name("MatchGameFOVProSpiTelephotoPerfOverride"), false) };
     const ModToggle::Ptr m_match_game_fov_prospi_runtime_lod_cvar_switching{ ModToggle::create(generate_name("MatchGameFOVProSpiRuntimeLODCVarSwitching"), false) };
     const ModSlider::Ptr m_match_game_fov_prospi_telephoto_perf_trigger_fov{ ModSlider::create(generate_name("MatchGameFOVProSpiTelephotoPerfTriggerFOV"), 10.0f, 40.0f, 26.0f) };
@@ -2382,6 +2384,8 @@ public:
             *m_match_game_fov_prospi_plate_high_actual_min,
             *m_match_game_fov_prospi_deep_outfield_actual_min,
             *m_prospi_slow_shot_shadows,
+            *m_prospi_per_view_crowd,
+            *m_prospi_tick_timing,
             *m_match_game_fov_prospi_telephoto_perf_override,
             *m_match_game_fov_prospi_runtime_lod_cvar_switching,
             *m_match_game_fov_prospi_telephoto_perf_trigger_fov,

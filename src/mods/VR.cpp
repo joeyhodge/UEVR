@@ -5,6 +5,8 @@
 #include "vr/ProSpiAuthoredTargetGuard.hpp"
 #include "vr/ProSpiNativeCameraLayout.hpp"
 #include "vr/ProSpiPlayerFocus.hpp"
+#include "vr/ProSpiCrowdViews.hpp"
+#include "vr/ProSpiTickTiming.hpp"
 #include "vr/ProSpiSubjectFraming.hpp"
 #include "vr/NativeOpenXRArrayPolicy.hpp"
 #include "vr/ControllerTouchBindings.hpp"
@@ -6362,7 +6364,124 @@ bool VR::should_defer_stalker2_openxr_frame_for_transition(const char* reason) {
     return true;
 }
 
+namespace {
+namespace crowd = uevr::prospi::crowd;
+
+struct CrowdProxy {
+    safetyhook::MidHook binding;
+    safetyhook::InlineHook gather;
+    uintptr_t table{};
+    std::atomic<uintptr_t> viewport{};
+    std::atomic<bool> four{};
+    std::atomic<unsigned> observed{};
+    bool attempted{}, available{};
+};
+CrowdProxy crowd_proxy{};
+thread_local crowd::Binding* crowd_call{};
+
+// This is the proxy's own AddMesh call, not the global mesh collector.
+// Only a synchronous call from the verified proxy may supply an index.
+void crowd_index(safetyhook::Context& ctx) {
+    auto* current = crowd_call;
+    uintptr_t collector{};
+    if (current && read_prospi_player_bytes(ctx.rsp+0x110,&collector,sizeof(collector)) &&
+        current->accepts(ctx.rbp,collector,ctx.rdx,ctx.r8,ctx.rsi)) {
+        ++current->batches;
+        ctx.rdx = current->index;
+    }
+}
+
+void gather_crowd(uintptr_t proxy, uintptr_t views, uintptr_t family, uint32_t visibility, uintptr_t collector) {
+    auto& hook = crowd_proxy;
+    const auto original = [&] { hook.gather.unsafe_call<void>(proxy,views,family,visibility,collector); };
+    const auto viewport = hook.viewport.load(std::memory_order_acquire);
+    uintptr_t table{};
+    auto* previous = std::exchange(crowd_call,nullptr);
+    utility::ScopeGuard restore{[&] { crowd_call = previous; }};
+    if (!viewport || previous || !read_prospi_player_bytes(proxy,&table,sizeof(table)) || table != hook.table) {
+        original();
+        return;
+    }
+    auto extra = crowd::destinations(read_prospi_player_bytes,viewport,family,views,collector,visibility,
+        hook.four.load(std::memory_order_relaxed));
+    if (!extra) { original(); return; }
+
+    // A collector mutates MeshIdInPrimitive and the dynamic primitive-data
+    // index per view. Have the proxy allocate its own independent batches;
+    // never share or memcpy an already submitted FMeshBatch.
+    crowd::Binding call{proxy,collector};
+    crowd_call = &call;
+    original();
+    const auto original_batches = call.batches;
+    if (!original_batches || hook.viewport.load(std::memory_order_acquire) != viewport) { return; }
+    unsigned observed = 1;
+    for (unsigned i=1; i<4; ++i) {
+        if (!(extra & (1u<<i))) { continue; }
+        call.index = i;
+        call.batches = 0;
+        original();
+        if (call.batches != original_batches) { break; }
+        observed |= 1u<<i;
+    }
+    if (observed & ~hook.observed.load(std::memory_order_relaxed)) {
+        hook.observed.fetch_or(observed,std::memory_order_relaxed);
+    }
+}
+
+bool install_crowd_proxy() {
+    auto& hook = crowd_proxy;
+    const auto module = utility::get_executable();
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto size = utility::get_module_size(module);
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (!size || !read_prospi_player_bytes(base,&dos,sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew <= 0 || dos.e_lfanew >= 0x1000 ||
+        !read_prospi_player_bytes(base+dos.e_lfanew,&nt,sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.SizeOfImage != *size ||
+        !crowd::verified(read_prospi_player_bytes,base,nt.OptionalHeader.SizeOfImage,nt.FileHeader.TimeDateStamp)) {
+        return false;
+    }
+    hook.table = base+crowd::proxy_table;
+    hook.binding = safetyhook::create_mid(reinterpret_cast<void*>(base+crowd::bind_index),
+        crowd_index,safetyhook::MidHook::StartDisabled);
+    hook.gather = safetyhook::create_inline(reinterpret_cast<void*>(base+crowd::gather),
+        gather_crowd,safetyhook::InlineHook::StartDisabled);
+    return hook.binding && hook.gather && hook.binding.enable() && hook.gather.enable();
+}
+} // namespace
+
 void VR::publish_prospi_world_cull_settings() {
+    if (m_prospi_per_view_crowd->value() || crowd_proxy.attempted) {
+        auto& hook = crowd_proxy;
+        uintptr_t viewport{};
+        bool four{};
+        if (m_prospi_per_view_crowd->value() && is_prospi_executable() && is_ebaseball_pro_spirit_variant() &&
+            g_framework->is_dx12() && is_hmd_active() && is_using_native_stereo() && !is_native_stereo_fix_enabled() &&
+            !is_using_2d_screen() && !is_stereo_emulation_enabled() && !is_splitscreen_compatibility_enabled() &&
+            !is_sceneview_compatibility_enabled() && m_fake_stereo_hook) {
+            if (!hook.attempted) {
+                hook.attempted = true;
+                hook.available = install_crowd_proxy();
+                SPDLOG_INFO("[ProSpi][Crowd] Verified per-view proxy: {}", hook.available);
+            }
+            if (hook.available) {
+                if (auto* rtm = m_fake_stereo_hook->get_render_target_manager()) {
+                    viewport = reinterpret_cast<uintptr_t>(rtm->get_viewport());
+                }
+            }
+        }
+        if (hook.viewport.load(std::memory_order_relaxed) != viewport || hook.four.load() != four) {
+            hook.four.store(four,std::memory_order_relaxed);
+            hook.viewport.store(viewport,std::memory_order_release);
+        }
+        static unsigned reported{};
+        const auto now = hook.observed.load(std::memory_order_relaxed);
+        if (now != reported) {
+            reported = now;
+            SPDLOG_INFO("[ProSpi][Crowd] Observed mesh submission mask=0x{:x}",now);
+        }
+    }
     using uevr::prospi::bookkeeping::WorldCullValues;
     const bool enabled = is_prospi_executable() && m_match_game_fov_prospi_spectator_world_cull_override->value();
     m_prospi_world_cull_changes.update(enabled, [&] {
@@ -8034,6 +8153,15 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     const auto now = std::chrono::steady_clock::now();
     const auto previous_engine_tick = m_last_engine_tick.load(std::memory_order_relaxed);
     const bool hitch_diagnostics_enabled = m_enable_hitch_diagnostics->value();
+    static uevr::prospi::TickTiming timing{};
+    if (m_prospi_tick_timing->value() && is_prospi_executable()) {
+        int mode = m_rendering_method->value();
+        if (is_native_stereo_fix_enabled()) { mode = 100; }
+        if (auto w = timing.sample(now,mode,delta)) {
+            SPDLOG_INFO("[ProSpi][Tick] mode={} ticks={} elapsed={:.4f} engine={:.4f} rate={:.2f} ratio={:.4f}",
+                w->mode,w->ticks,w->real,w->engine,w->ticks/w->real,w->engine/w->real);
+        }
+    } else if (timing.primed) { timing = {}; }
 
     m_cvar_manager->on_pre_engine_tick(engine, delta);
     if (!hitch_diagnostics_enabled) {
@@ -17761,7 +17889,13 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
 
                 if (is_prospi_executable() &&
                     ImGui::CollapsingHeader("ProSpi Telephoto Performance", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    m_prospi_tick_timing->draw("Log engine tick timing (Diagnostic)");
                     if (is_ebaseball_pro_spirit_variant()) {
+                        m_prospi_per_view_crowd->draw("Per-view crowd (Experimental)");
+                        if (m_prospi_per_view_crowd->value()) {
+                            ImGui::TextWrapped("eBaseball 2.4.0, D3D12 Native only. Rebuild crowd meshes for missing visible eyes. Leaves Native Fix and Synced unchanged.");
+                            ImGui::Text("Observed crowd view mask: 0x%x",crowd_proxy.observed.load());
+                        }
                         using ShadowStatus = uevr::prospi::slow_shots::Status;
                         m_prospi_slow_shot_shadows->draw("Slow Shot Shadow Relief (Experimental)");
                         const auto status = m_prospi_shadow_status.load(std::memory_order_relaxed);
