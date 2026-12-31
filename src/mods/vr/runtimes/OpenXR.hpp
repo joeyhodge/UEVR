@@ -29,6 +29,7 @@
 #include "../ControllerTouchBindings.hpp"
 #include "../NativeOpenXRArrayPolicy.hpp"
 #include "../NativeOpenXRWaitOnly.hpp"
+#include "../UE60TargetRecovery.hpp"
 
 #include "VRRuntime.hpp"
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
@@ -190,7 +191,10 @@ public:
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         , uevr::quadview::DesktopMirror* mirror = nullptr
 #endif
+        , const uevr::ue60::GloryFrame* glory = nullptr
     );
+    bool can_bridge_glory(const uevr::ue60::GloryFrame& next);
+    uevr::ue60::GloryReceipt glory_receipt{}; // sync_mtx; views live in end_frame_data.
     uevr::dispatch_movie::ReleasedMovie last_dispatch_movie; // Protected by sync_mtx.
     XrResult recover_wedged_frame(const char* reason);
     bool close_synced_frame_without_layers(const char* reason);
@@ -330,9 +334,9 @@ public:
         std::vector<XrCompositionLayerDepthInfoKHR> depth_layers{};
         std::vector<XrCompositionLayerProjection> projection_layer_cache{};
 
-        void clear() {
+        void clear(bool keep_color_views = false) {
             layers.clear();
-            projection_layer_views.clear();
+            if (!keep_color_views) { projection_layer_views.clear(); }
             depth_layers.clear();
             projection_layer_cache.clear();
         }

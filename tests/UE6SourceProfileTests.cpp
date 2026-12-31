@@ -36,13 +36,60 @@ struct Code {
         }};
     }
 };
+void test_glory_transition() {
+    namespace r = uevr::ue60;
+    using Source = r::GlorySource;
+    const r::GloryFrame packed{Source::Native, 8, 1}, split{Source::Split, 8, 1};
+    const r::GloryReceipt warm{{Source::Warming, 8, 1, 17}, 2, 101, 1'000'000, 6};
+    auto prior = warm;
+    const auto accepts = [&](r::GloryFrame next) {
+        return prior.permits(next, 2, 102, 30'000'000, 6, 17);
+    };
+    expect(accepts(split) && !accepts(packed), "first split after the original pair only");
+    prior.frame.source = Source::Split;
+    expect(accepts(packed) && !accepts(split), "first packed frame after disabling only");
+    expect(!accepts({Source::Warming, 8, 1}), "no hold on a rejected or missing split packet");
+    prior.frame.bridge = true;
+    expect(!accepts(packed), "a held projection cannot be held again");
+    prior = warm;
+    expect(!accepts({Source::Split, 9, 1}) && !accepts({Source::Split, 8, 2}),
+        "no handoff across scene or UI replacement");
+    expect(!accepts({Source::Split, 8, 1, 17}), "a new release supersedes the old image");
+    expect(!warm.permits(split, 3, 102, 30'000'000, 6, 17) &&
+           !warm.permits(split, 2, 102, 30'000'000, 7, 17) &&
+           !warm.permits(split, 2, 102, 30'000'000, 6, 18), "same session, space and color swapchain only");
+    expect(!warm.permits(split, 2, 101, 30'000'000, 6, 17) &&
+           !warm.permits(split, 2, 103, 30'000'000, 6, 17) &&
+           !warm.permits(split, 2, 102, 1'000'000, 6, 17) &&
+           !warm.permits(split, 2, 102, 76'000'001, 6, 17), "reject repeats, gaps and stale frames");
+    prior.frame.released_color = 0;
+    expect(!accepts(split), "unsuccessful releases cannot authorize a bridge");
+}
+
 void test_target_recovery() {
+    test_glory_transition();
     namespace r = uevr::ue60;
     using Target = r::PendingTarget;
     expect(r::missing_slate(false, 0) == r::MissingSlate::Legacy &&
         r::missing_slate(false, 12) == r::MissingSlate::Legacy, "unmanaged paths keep the legacy policy");
     expect(r::missing_slate(true, 0) == r::MissingSlate::Retry, "no ticket is not proof of owner loss");
     expect(r::missing_slate(true, 12) == r::MissingSlate::RecoverPublished, "lost owner requests UI recovery only");
+    r::GlorySlateWarmup warmup;
+    expect(!warmup.defer(false, false, 1) && !warmup.pending(), "other routes do not wait for UI");
+    warmup.reset();
+    expect(!warmup.defer(true, true, 2) && !warmup.defer(true, false, 3),
+        "published first target or a later busy gate does not interrupt submissions");
+    warmup.reset();
+    expect(warmup.defer(true, false, 4) && warmup.defer(true, true, 30) &&
+        !warmup.defer(true, true, 50) && !warmup.defer(true, false, 60),
+        "drain the packed UI only during the initial handoff");
+    warmup.reset();
+    expect(warmup.defer(true, false, 100), "resize starts a new warmup");
+    warmup.reset();
+    expect(!warmup.defer(true, false, 550), "setup retries do not extend the time limit");
+    warmup.reset();
+    for (unsigned i = 0; i < 16; ++i) { expect(warmup.defer(true, false, i), "bounded warmup"); }
+    expect(!warmup.defer(true, false, 16), "missing target cannot stall a session indefinitely");
 
     int first{}, second{};
     expect(!r::replacing_borrowed_scene(nullptr, &first, false), "first bind needs no retirement");
@@ -166,10 +213,51 @@ void test_glory_relocation() {
     expect(!validate(), "out-of-image callback rejected");
 }
 
+void test_glory_root() {
+    namespace g = uevr::ue60::glory;
+    expect(g::keep_warming_pair(true, false) && !g::keep_warming_pair(false, false) &&
+           !g::keep_warming_pair(true, true), "keep both original views only during verified Glory warmup");
+    sdk::object_array::Layout layout{};
+    layout.ue58 = layout.chunked = layout.packed_flags = layout.packed_object = true;
+    layout.objects_offset = layout.flags = 0;
+    layout.object = 8;
+    layout.serial = 0xc;
+    layout.cluster = 0x10;
+    const sdk::object_liveness::Identity owner{0x1000, 0x2000, 23, 31, &layout};
+    sdk::object_liveness::Observation current{owner};
+    const auto change = [&](bool root) { return g::can_change_ui_root(owner, current, 23, root); };
+    expect(change(true) && !change(false), "acquire only a new UI root");
+    current.flags = g::ui_root_flag;
+    expect(!change(true) && change(false), "never claim an existing root");
+    expect(!g::can_change_ui_root(owner, current, 24, false), "native object index must agree");
+    ++current.identity.serial;
+    expect(!change(false), "do not unroot a recycled object");
+    current.identity = owner;
+    ++current.identity.vtable;
+    expect(!change(false), "owner type must still match on retirement");
+    current.identity = owner;
+    for (const auto bit : {21, 28, 31}) {
+        current.flags = 1u << bit;
+        expect(!change(true), "reject garbage, unreachable and unfinished UI objects");
+        current.flags |= g::ui_root_flag;
+        expect(!change(false), "unsafe UI object must not be touched on retirement");
+    }
+    layout.stride = 32;
+    current.flags = 0;
+    expect(!change(true), "other packed layouts do not authorize native root calls");
+    layout.stride = 24;
+    layout.packed_object = false;
+    expect(!change(true), "unpacked objects do not authorize native root calls");
+    const auto& b = g::december_update;
+    expect(!g::reviewed_ui_roots({}, {0x1000, b.size, b.slate}).set &&
+           !g::reviewed_ui_roots({}, {0x1000, b.size, b.slate, &b}).clear,
+        "relocated UI or unreadable code cannot authorize private GC calls");
+}
 void test_glory() {
     namespace g = uevr::ue60::glory;
     namespace rt = uevr::ue58_owned_ui;
     test_glory_relocation();
+    test_glory_root();
     constexpr g::Runtime image{0x1000, 4};
     Code range{{1,2,3,4}};
     const auto digest = g::fingerprint(range.bytes);

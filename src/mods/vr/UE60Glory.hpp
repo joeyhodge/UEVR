@@ -6,6 +6,7 @@
 #include <limits>
 #include <span>
 #include <sdk/BoundedDiscovery.hpp>
+#include <sdk/ObjectIdentity.hpp>
 
 namespace uevr::ue60::glory {
 // These offsets belong to independently reviewed images. In particular, the
@@ -256,6 +257,44 @@ inline bool linked_renderer(const sdk::discovery::Memory& memory, const Runtime&
         code<0x1b>(memory, r, p.base_destructor, h[9]) &&
         code<0x4c9>(memory, r, p.owned_inputs, h[10]) &&
         code<0x6ac>(memory, r, p.copy_views, h[11]);
+}
+
+// FUObjectItem::Set/ClearRootFlags also notify the collector when membership
+// changes. A raw flag write bypasses this even if the bit reads back correctly.
+struct UIRootOps {
+    uintptr_t objects{}, set{}, clear{};
+};
+
+inline UIRootOps reviewed_ui_roots(const sdk::discovery::Memory& memory, const Runtime& r) {
+    const bool old = r.build == &original;
+    if ((!old && r.build != &december_update) || r.size != r.build->size ||
+        !valid_range(r.base, r.size, 0, r.size)) { return {}; }
+    const uintptr_t set = old ? 0x173fb30 : 0x173fb00;
+    const uintptr_t objects = old ? 0xf55b7c0 : 0xf6058c0;
+    // Both complete bodies include their relative calls to the same dirty-root
+    // routine. Its two GUObjectArray references differ between the builds.
+    if (!code<0x7b>(memory, r, set, 0x6c5d5c93e78df173ull) ||
+        !code<0x82>(memory, r, set + 0x80, 0x6972ada309bbfc5eull) ||
+        !code<0x1b7>(memory, r, set - 0x1c0, old ? 0x3102c52b8650bc45ull : 0xc437dfc2df364e38ull)) {
+        return {};
+    }
+    return {r.base + objects, r.base + set, r.base + set + 0x80};
+}
+
+inline constexpr uint32_t ui_root_flag = 1u << 30;
+
+constexpr bool keep_warming_pair(bool verified_renderer, bool bootstrap_failed) noexcept {
+    return verified_renderer && !bootstrap_failed;
+}
+
+inline bool can_change_ui_root(const sdk::object_liveness::Identity& owner,
+    const sdk::object_liveness::Observation& current, int32_t native_index, bool acquire) {
+    using namespace sdk::object_liveness;
+    // The native routines read the index at UObject+0xc without masking it.
+    return native_index >= 0 && native_index == owner.index && matches(owner, current.identity) &&
+        owner.layout && owner.layout->packed_object && owner.layout->stride == 0x18 && owner.layout->valid() &&
+        !rejected(Policy::ue60_garbage_unreachable, current.flags) && !(current.flags & (1u << 31)) &&
+        bool(current.flags & ui_root_flag) != acquire;
 }
 
 inline bool viewport_family(const sdk::discovery::Memory& memory, const Runtime& r, uintptr_t address) {
