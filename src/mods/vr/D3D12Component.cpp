@@ -6753,13 +6753,15 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                                     openxr_runtime->frame_state.shouldRender == XR_TRUE;
                                 if (!omit_native_fix_scene) {
                                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(),
-                                        std::nullopt, std::nullopt, scene_source_state, nullptr, nullptr, nullptr, receipt);
+                                        std::nullopt, std::nullopt, scene_source_state, nullptr,
+                                        std::nullopt, nullptr, nullptr, nullptr, receipt);
                                 } else {
                                     m_last_native_fix_guarded_serial = stale_native_capture.serial;
                                 }
                             } else {
                                 m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr,
-                                    pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, nullptr, nullptr, receipt);
+                                    pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    std::nullopt, nullptr, nullptr, nullptr, receipt);
                             }
                         }
                     }
@@ -7130,12 +7132,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             }
 
+            const bool submit_scene_depth = !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
+                !native_stereo_array_submit_active && !dead_island_2_afr_depth_disabled;
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_attempt);
-            auto result = vr->m_openxr->end_frame(
-                quad_layers,
-                !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
-                    !native_stereo_array_submit_active &&
-                    !dead_island_2_afr_depth_disabled,
+            auto result = vr->m_openxr->end_frame(quad_layers, submit_scene_depth,
                 (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie, omit_native_fix_scene,
                 glory_frame.source != uevr::ue60::GlorySource::None ? &glory_frame : nullptr);
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_result, static_cast<int32_t>(result));
