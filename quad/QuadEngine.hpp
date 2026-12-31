@@ -1,10 +1,12 @@
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <span>
 namespace uevr::quadview {
-enum class Image { unknown, development58, development59, shipping59, shipping57 };
+enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427 };
 
 constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint32_t patch) noexcept {
+    if (image == Image::shipping427) { return major == 4 && minor == 27 && patch == 2; }
     if (major != 5) { return false; }
     switch (image) {
     case Image::shipping57: return minor == 7 && patch <= 4;
@@ -15,11 +17,19 @@ constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint
     }
 }
 
+namespace shipping427 {
+// A product version may request the dedicated 4.27 image check. Never
+// reinterpret a conflicting Unreal version (including an earlier 4.27 patch).
+constexpr bool product_metadata(uint32_t major) noexcept { return major > 0 && major < 4; }
+}
+
 // Version metadata can reject an incompatible layout, never authorize one.
 // The positive path still needs the exact image, constructor, four-state
 // allocation, and observed draw and resource contracts.
 constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t patch) noexcept {
+    if (shipping427::product_metadata(major)) { return nullptr; }
     if (major == 4 && minor >= 8 && minor <= 27) {
+        if (version_matches(Image::shipping427, major, minor, patch)) { return nullptr; }
         if (minor <= 19) { return "Native: no verified four-state path for early UE4"; }
         if (minor <= 25 || (minor == 26 && patch < 2)) {
             return "Native: UE4 pass mapping and four preallocated view states not verified";
@@ -39,7 +49,7 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     return "Native: unknown engine layout";
 }
 
-// The reviewed UE5.7 getter selects the first reference (+8) on the game
+// The reviewed UE4.27.2 and UE5.7 getters select the first reference (+8) on the game
 // thread. This is an identity check, not ownership of the pointed-to object.
 struct ViewportHead57 {
     uintptr_t table{}, texture{};
@@ -51,15 +61,34 @@ struct ViewportHead57 {
 static_assert(sizeof(ViewportHead57) == 16);
 
 // These Shipping builds call DXGI directly under FD3D12Viewport::Present
-// after WaitForSubmission, rather than the later dynamic-RHI scheduling gate.
+// after flushing prior work, rather than the later dynamic-RHI scheduling gate.
 struct DirectPresent {
     uintptr_t dxgi_return{}, checked_return{}, end_return{}, gpu_count{};
+    bool inlined_checked{};
 
     constexpr bool matches(uintptr_t base, uintptr_t caller, uintptr_t checked, uintptr_t end) const {
-        return base && dxgi_return && checked_return && end_return && gpu_count &&
+        return base && dxgi_return && end_return && gpu_count &&
             caller > base && caller - base == dxgi_return &&
-            checked > base && checked - base == checked_return &&
-            end > base && end - base == end_return;
+            checked > base && (inlined_checked ?
+                !checked_return && checked - base == end_return :
+                checked_return && checked - base == checked_return && end > base && end - base == end_return);
+    }
+
+    // A forwarding hook must be inside the engine's Present, not just
+    // somewhere on the stack. Still require the complete original chain.
+    bool stack_matches(uintptr_t base, uintptr_t caller, uintptr_t forwarded,
+                       std::span<void* const> stack) const {
+        bool observed = !forwarded;
+        for (size_t i = 0; i < stack.size(); ++i) {
+            const auto frame = reinterpret_cast<uintptr_t>(stack[i]);
+            if (frame == caller) {
+                return observed && stack.size() - i >= (inlined_checked ? 2 : 3) &&
+                    matches(base, caller, reinterpret_cast<uintptr_t>(stack[i+1]),
+                            inlined_checked ? 0 : reinterpret_cast<uintptr_t>(stack[i+2]));
+            }
+            if (frame == forwarded) { observed = true; }
+        }
+        return false;
     }
 };
 
@@ -79,6 +108,13 @@ struct EngineAdapter {
     DirectPresent direct{};
     uintptr_t viewport_vtable{}, viewport_getter{};
     PlanarSites planar{};
+    uintptr_t legacy_device_offset{};
+    uintptr_t legacy_calc_view_rva{};
+    constexpr bool legacy_passes() const { return image == Image::shipping427; }
+    constexpr bool owns_legacy_device(uintptr_t offset) const {
+        return legacy_passes() && legacy_device_offset && legacy_device_offset == offset;
+    }
+    constexpr unsigned viewport_slot() const { return legacy_passes() ? 1 : 2; }
 };
 
 // With the pilot's manual exposure, UE may omit eye adaptation entirely.
@@ -109,7 +145,8 @@ constexpr bool shader_read_handoff(uint32_t access, uint8_t pipelines) {
 // The returned adapter has both compiled allocation/call-site evidence and
 // live constructor layout proof. Unknown images must keep the native pair.
 const EngineAdapter* verified_engine_adapter();
-const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure);
+bool verified_legacy_device(uintptr_t device);
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure);
 enum class Lighting57 { disabled, observing, ready, rejected };
 Lighting57 lighting57() noexcept;
 const char* project_blocker(bool request_linked);

@@ -4,6 +4,10 @@
 #include "QuadDraw.hpp"
 #include "QuadImage.hpp"
 #include "Quad57.hpp"
+#include "Quad427.hpp"
+#include "Quad427Texture.hpp"
+#include "Quad427Storage.hpp"
+#include "QuadMedia.hpp"
 #include "QuadLink57.hpp"
 #include "QuadPlanar.hpp"
 #if defined(UEVR_QV_CLIENT_PREVIEW)
@@ -30,6 +34,234 @@ constexpr auto good_start = Start{
     .quad_config=true, .view_count=4, .instancing=Instancing::disabled,
     .verified_count_pass_history_path=true
 };
+
+void legacy_contracts() {
+    constexpr LegacyPlayerRect full{1,0,0,0x3f800000u,0x3f800000u}, hidden{1};
+    REQUIRE(full.full_and_dormant(1, hidden));
+    REQUIRE(!full.full_and_dormant(2, hidden));
+    REQUIRE(!full.full_and_dormant(1, {2}));
+    REQUIRE(!full.full_and_dormant(1, full));
+    REQUIRE(!hidden.full_and_dormant(1, full));
+    REQUIRE(!full.full_and_dormant(1, {1,0,1}));
+    REQUIRE(!full.full_and_dormant(1, {1,0,0,0,0x7fc00000u}));
+    auto split = full;
+    split.w = 0x3f000000u;
+    REQUIRE(!split.full_and_dormant(1, hidden));
+    Draw iter{};
+    iter.counted = true;
+    REQUIRE(!iter.accept_dormant_count());
+    iter.dormant_player = true;
+    iter.counted = false;
+    REQUIRE(!iter.accept_dormant_count());
+    iter.counted = true;
+    auto native = iter;
+    REQUIRE(native.accept_dormant_count() && !native.accept_dormant_count());
+    iter.trial = true;
+    REQUIRE(!iter.accept_dormant_count());
+    iter.passes = iter.projections = iter.rects = iter.offsets = 15;
+    iter.family_seen = true;
+    REQUIRE(!iter.accept_dormant_count());
+    iter.family_seen = false;
+    REQUIRE(iter.accept_dormant_count() && iter.complete() && !iter.accept_dormant_count());
+
+    using Entry = std::array<uintptr_t,2>;
+    std::array<Entry,32> storage{};
+    storage[0][0] = 123;
+    Entry* data{};
+    int32_t capacity{};
+    int calls{};
+    const auto reserve = [&](int32_t count) {
+        return shipping427::reserve_extension(data,count,capacity,[&](size_t bytes) -> void* {
+            REQUIRE(bytes == sizeof(storage));
+            return ++calls == 1 ? nullptr : storage.data();
+        });
+    };
+    REQUIRE(!reserve(1) && !calls);
+    REQUIRE(!reserve(0) && !data && !capacity && calls == 1);
+    REQUIRE(reserve(0) && data == storage.data() && capacity == 32 && !data[0][0]);
+    data[0][0] = 123;
+    REQUIRE(reserve(1) && data[0][0] == 123 && calls == 2);
+    REQUIRE(!reserve(-1) && !reserve(32) && !reserve(33) && calls == 2);
+
+    EngineAdapter engine{.image=Image::shipping427};
+    REQUIRE(!engine.owns_legacy_device(0));
+    engine.legacy_device_offset = 0xaf8;
+    REQUIRE(engine.owns_legacy_device(0xaf8) && !engine.owns_legacy_device(0xb28));
+    engine.legacy_device_offset = 0xb28;
+    REQUIRE(engine.owns_legacy_device(0xb28) && !engine.owns_legacy_device(0xaf8));
+    Draw draw{.adapter=&engine};
+    REQUIRE(engine.viewport_slot() == 1);
+    REQUIRE(verified_viewport_getter(8,100,100,0,200,0));
+    REQUIRE(verified_viewport_getter(8,200,100,8,200,100));
+    REQUIRE(!verified_viewport_getter(8,200,100,16,200,100));
+    REQUIRE(!verified_viewport_getter(8,200,100,8,200,0));
+    REQUIRE(!verified_viewport_getter(8,200,100,8,200,300));
+    REQUIRE(!verified_viewport_getter(8,300,100,8,200,100));
+    REQUIRE(!verified_viewport_getter(8,100,100,8,200,100));
+    REQUIRE(!verified_viewport_getter(8,0,100,8,200,100));
+    REQUIRE(!verified_viewport_getter(0,100,100,0,200,0));
+    REQUIRE(draw.ordinal(INT_MIN) < 0 && draw.ordinal(-1) < 0 && draw.ordinal(0) < 0 && draw.ordinal(5) < 0);
+    for (int p=1;p<=4;++p) { REQUIRE(draw.ordinal(p) == p-1); }
+    std::array<float,6> r{1,2,3,999}, t{4,5,6,777};
+    draw.after[1] = draw.pose(r.data(), t.data());
+    draw.after[1][2] = -50;
+    draw.after[1][3] = 50;
+    draw.apply_pose(1,r.data(),t.data());
+    REQUIRE((r == std::array<float,6>{1,2,-50,999}));
+    REQUIRE((t == std::array<float,6>{50,5,6,777}));
+    Matrix projection{};
+    projection[0] = 1./3;
+    projection[15] = -2;
+    std::array<float,32> dst{};
+    dst[16] = 111;
+    draw.apply_projection(3,projection,dst.data());
+    REQUIRE(dst[15] == -2 && dst[16] == 111 && draw.matrices[3][0] == double(float(1./3)));
+    engine.image = Image::shipping57;
+    REQUIRE(draw.ordinal(0) == 0 && draw.ordinal(3) == 3 && engine.viewport_slot() == 2);
+    Matrix wide{};
+    draw.apply_projection(0,projection,wide.data());
+    REQUIRE(wide == projection && draw.matrices[0] == projection);
+
+    DirectPresent path{0x100,0,0x200,0x300,true};
+    std::array<void*,4> forwarding{reinterpret_cast<void*>(0x8181),reinterpret_cast<void*>(0x7777),
+        reinterpret_cast<void*>(0x1100),reinterpret_cast<void*>(0x1200)};
+    REQUIRE(path.stack_matches(0x1000,0x1100,0x7777,forwarding));
+    REQUIRE(path.stack_matches(0x1000,0x1100,0,std::span{forwarding}.last(2)));
+    REQUIRE(!path.stack_matches(0x1000,0x1100,0x7777,std::span{forwarding}.last(2)));
+    REQUIRE(!path.stack_matches(0x1000,0x1100,0x7777,std::span{forwarding}.first(3)));
+    REQUIRE(!path.stack_matches(0x1000,0x1100,0x1200,forwarding));
+    REQUIRE(!path.stack_matches(0x1000,0x7777,0x8181,forwarding));
+    REQUIRE(path.matches(0x1000,0x1100,0x1200,0));
+    REQUIRE(!path.matches(0x1000,0x1100,0,0x1200));
+    REQUIRE(!path.matches(0x1000,0x1100,0x1201,0));
+    path.checked_return = 1;
+    REQUIRE(!path.matches(0x1000,0x1100,0x1200,0));
+
+    for (uint8_t disp : {0x52,0x53}) {
+        shipping427::GetterBody getter{};
+        std::copy_n(shipping427::texture_getter.begin(),36,getter.begin());
+        getter[28] = disp;
+        std::array<uint8_t,9> ret{0x48,0x8b,0xc3,0x48,0x83,0xc4,0x20,0x5b,0xc3};
+        std::copy(ret.begin(),ret.end(),getter.begin()+29+disp);
+        REQUIRE(shipping427::direct_getter(getter));
+        getter[29+disp] = 0;
+        REQUIRE(!shipping427::direct_getter(getter));
+        getter[28] = 0xff;
+        REQUIRE(!shipping427::direct_getter(getter));
+    }
+    shipping427::TrackedTarget target{};
+    target.native = 0x20000;
+    target.desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,2560,1400,1,1,DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        {1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    const auto desc = target.desc;
+    target.planes = target.subresources = target.count = target.heap = 1;
+    target.capacity = target.writable = 4;
+    target.flags = 5;
+    target.readable = 0xc0;
+    target.uniform_state = 0x80000004u;
+    REQUIRE(target.matches(target.native, desc));
+    REQUIRE(!target.matches(target.native+8, desc));
+    const auto rejects = [&](auto change) {
+        auto copy = target;
+        change(copy);
+        REQUIRE(!copy.matches(target.native, desc));
+    };
+    rejects([](auto& t) { t.desc.Width /= 2; });
+    rejects([](auto& t) { t.planes = 2; });
+    rejects([](auto& t) { t.count = 0; });
+    rejects([](auto& t) { t.flags &= ~1u; });
+    rejects([](auto& t) { t.flags |= 8; });
+    rejects([](auto& t) { t.uniform_state = 4; });
+    rejects([](auto& t) { t.uniform_state = 0x800000c0u; });
+    rejects([](auto& t) { t.uniform_state = 0x80000000u; });
+}
+
+void legacy_product_contracts() {
+    REQUIRE(shipping427::product_metadata(1) && shipping427::product_metadata(2));
+    REQUIRE(!shipping427::product_metadata(0) && !shipping427::product_metadata(4));
+    REQUIRE(!shipping427::product_metadata(5) && !shipping427::product_metadata(6));
+    // The OpenXR startup gate must reach image discovery for a product
+    // version, but that version is never proof of any UE layout.
+    REQUIRE(!version_blocker(1,0,0) && !version_blocker(2,4,0));
+    REQUIRE(version_blocker(0,0,0) && version_blocker(4,27,1));
+    REQUIRE(!version_matches(Image::shipping427,1,0,0));
+    REQUIRE(!version_matches(Image::shipping427,2,4,0));
+    constexpr uintptr_t base = 0x180000000;
+    std::array<uint8_t,0x6000> file{};
+    const auto put = [&](uint32_t offset, const auto& value) {
+        REQUIRE(offset+sizeof(value) <= file.size());
+        std::memcpy(file.data()+offset,&value,sizeof(value));
+    };
+    uint32_t auxiliary_reads{};
+    const auto read = [&](uintptr_t address, void* out, size_t n) {
+        REQUIRE(address >= base && n <= file.size() && address-base <= file.size()-n);
+        if (address-base >= 0x4000 && address-base < 0x5000) { ++auxiliary_reads; return false; }
+        std::memcpy(out,file.data()+address-base,n);
+        return true;
+    };
+    IMAGE_DOS_HEADER dos{};
+    dos.e_magic=IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew=0x80;
+    put(0,dos);
+    IMAGE_NT_HEADERS64 nt{};
+    nt.Signature=IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine=IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections=5;
+    nt.FileHeader.SizeOfOptionalHeader=sizeof(nt.OptionalHeader);
+    nt.OptionalHeader.Magic=IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.SizeOfImage=uint32_t(file.size());
+    nt.OptionalHeader.SizeOfHeaders=0x400;
+    nt.OptionalHeader.NumberOfRvaAndSizes=IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION]={0x5000,2*sizeof(RUNTIME_FUNCTION)};
+    put(0x80,nt);
+    constexpr uint32_t table=0x80+sizeof(nt);
+    for (unsigned i=0;i<5;++i) {
+        IMAGE_SECTION_HEADER h{};
+        h.VirtualAddress=(i+1)*4096;
+        h.Misc.VirtualSize=i==4 ? 2*sizeof(RUNTIME_FUNCTION) : 4096;
+        h.Characteristics=IMAGE_SCN_MEM_READ | (i==0 ? IMAGE_SCN_MEM_EXECUTE|IMAGE_SCN_CNT_CODE :
+            IMAGE_SCN_CNT_INITIALIZED_DATA | (i==2 ? IMAGE_SCN_MEM_WRITE : 0));
+        put(uint32_t(table+i*sizeof(h)),h);
+    }
+    const auto primary = unwind::Sections::primary_image;
+    const auto layout = [&]{return unwind::layout(base,file.size(),read,primary);};
+    const auto image = layout();
+    REQUIRE(image && !unwind::layout(base,file.size(),read));
+    for (unsigned i : {0,1,2,4}) {
+        auto& high=file[table+i*sizeof(IMAGE_SECTION_HEADER)+offsetof(IMAGE_SECTION_HEADER,Characteristics)+3];
+        high ^= 0x80;
+        REQUIRE(!layout());
+        high ^= 0x80;
+    }
+    put(0x5000,RUNTIME_FUNCTION{0x1000,0x1010,0x2100});
+    put(0x500c,RUNTIME_FUNCTION{0x4000,0x4010,0x4300});
+    unsigned count{};
+    const auto visit = [&]{return unwind::visit(base,*image,read,[&](auto,auto){++count;return true;});};
+    REQUIRE(visit() && count==1 && !auxiliary_reads);
+    put(0x500c,RUNTIME_FUNCTION{0x3fff,0x4010,0x4300});
+    REQUIRE(!visit());
+    put(0x500c,RUNTIME_FUNCTION{0x4000,0x4010,0x3010});
+    REQUIRE(!visit());
+    // Three 16-byte leaf functions return read-only branch, date and build strings.
+    constexpr char16_t strings[]=u"++UE4+Release-4.27\0\0Dec 22 2024\0++UE4+Release-4.27-CL-0";
+    static_assert(sizeof(strings)==112);
+    put(0x2200,strings);
+    uint32_t leaf=0x1010;
+    for (uint32_t text : {0x2200,0x2228,0x2240}) {
+        uint8_t bytes[]{0x48,0x8d,0x05,0,0,0,0,0xc3,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc};
+        put(leaf,bytes);
+        put(leaf+3,text-leaf-7);
+        leaf+=16;
+    }
+    const auto settings=[&]{return shipping427::settings(base,*image,0x1010,read);};
+    REQUIRE(settings() && !shipping427::discover(base,file.size(),read,primary));
+    for (uint32_t i : {0x1010,0x1023,0x1037,0x2200,0x2240,0x226c}) {
+        file[i]^=1;
+        REQUIRE(!settings());
+        file[i]^=1;
+    }
+    REQUIRE(!shipping427::settings(base,*image,0x4000,read) && !auxiliary_reads);
+}
 
 void unwind_contracts() {
     constexpr uintptr_t base = 0x180000000;
@@ -129,6 +361,7 @@ void renderer_contracts() {
         REQUIRE(linked57::independent(i) == original);
     }
     unwind_contracts();
+    legacy_contracts();
     constexpr uintptr_t base = 0x140000000;
     IMAGE_DOS_HEADER dos{};
     dos.e_magic = IMAGE_DOS_SIGNATURE;
@@ -205,6 +438,59 @@ void renderer_contracts() {
 
     REQUIRE(!planar_blocker(1,true) && planar_blocker(1,false));
     REQUIRE(planar_blocker(-1,true) && planar_blocker(2,true) && planar_blocker({},true));
+    {
+        // UE4.27.2 renderer copies: each view keeps its one-based pass,
+        // history and family. Only the returned shader index is zero-based.
+        using shipping427::FamilyHeader;
+        std::array<uintptr_t,4> sources{10,20,30,40}, histories{101,102,103,104};
+        struct Copy {
+            uintptr_t family, history;
+            std::array<uint8_t,0xae0> padding{};
+            int32_t pass;
+            std::array<uint8_t,0x2ac> tail{};
+            uint16_t capture{};
+        };
+        static_assert(offsetof(Copy,pass)==0xaf0 && offsetof(Copy,capture)==0xda0);
+        std::array<Copy,4> views{};
+        std::array<uintptr_t,4> copies{};
+        FamilyHeader source{uintptr_t(sources.data()),4,4,0,42,99};
+        struct { uintptr_t vt, scene; FamilyHeader family; } renderer{1,99,source};
+        renderer.family.data=uintptr_t(copies.data());
+        for (int i=0;i<4;++i) {
+            views[i].family=uintptr_t(&renderer.family);
+            views[i].history=histories[i];
+            views[i].pass=i+1;
+            copies[i]=uintptr_t(&views[i]);
+        }
+        auto valid=[&](bool pair=false) {
+            planar::Family f{.renderer=uintptr_t(&renderer),.pair=pair};
+            return shipping427::identify(f,uintptr_t(&source),42,99,sources,histories,[](uintptr_t p,auto value) {
+                std::memcpy(&value,reinterpret_cast<const void*>(p),sizeof(value));
+                return value;
+            });
+        };
+        REQUIRE(valid() && !valid(true));
+        auto reject=[&](auto& field, auto wrong) {
+            auto original=field;
+            field=static_cast<decltype(original)>(wrong);
+            REQUIRE(!valid());
+            field=original;
+        };
+        reject(views[2].family,uintptr_t(&source));
+        reject(views[2].history,histories[0]);
+        reject(views[3].pass,2);
+        reject(views[0].capture,1);
+        reject(views[1].capture,0x100);
+        reject(copies[1],copies[0]);
+        reject(renderer.scene,100);
+        reject(source.scene,100);
+        reject(renderer.family.viewport,0);
+        reject(renderer.family.capacity,2);
+        reject(source.data,renderer.family.data);
+        REQUIRE(valid());
+        renderer.family.count=source.count=2;
+        REQUIRE(valid(true) && !valid());
+    }
     planar::Owners pending;
     unsigned reads{};
     const auto slot = [&](uintptr_t view, uint32_t logical) {
@@ -247,15 +533,16 @@ void startup() {
         for (unsigned minor = major == 4 ? 8 : 0; minor <= (major == 4 ? 27 : major == 5 ? 9 : 0); ++minor) {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
-                for (const auto image : {Image::unknown, Image::shipping57, Image::development58,
+                const bool legacy = major == 4 && minor == 27 && patch == 2;
+                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping57, Image::development58,
                                          Image::development59, Image::shipping59}) {
-                    const bool exact = major == 5 &&
+                    const bool exact = (legacy && image == Image::shipping427) || (major == 5 &&
                         ((minor == 7 && patch <= 4 && image == Image::shipping57) ||
                          (minor == 8 && patch == 4 && image == Image::development58) ||
-                         (minor == 9 && patch == 0 && (image == Image::development59 || image == Image::shipping59)));
+                        (minor == 9 && patch == 0 && (image == Image::development59 || image == Image::shipping59))));
                     REQUIRE(version_matches(image, major, minor, patch) == exact);
                 }
-                REQUIRE((!blocked) == (major == 5 && ((minor == 7 && patch <= 4) ||
+                REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 7 && patch <= 4) ||
                     (minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
@@ -402,6 +689,45 @@ void frames() {
 
 namespace {
 template<typename T> T handle(uintptr_t value) { return reinterpret_cast<T>(value); }
+
+void media_layers() {
+    REQUIRE(media_session(1,1,true,true,false));
+    REQUIRE(!media_session(0,0,true,true,false));
+    REQUIRE(!media_session(1,2,true,true,false));
+    REQUIRE(!media_session(1,1,false,true,false));
+    REQUIRE(!media_session(1,1,true,false,false));
+    REQUIRE(!media_session(1,1,true,true,true));
+    const auto base = [](auto& layer) { return reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer); };
+    XrCompositionLayerProjection scene{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerQuad film{XR_TYPE_COMPOSITION_LAYER_QUAD}, framework{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerCylinderKHR ui{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+    const auto reserved = film.subImage.swapchain = handle<XrSwapchain>(3);
+    framework.subImage.swapchain = handle<XrSwapchain>(4);
+    ui.subImage.swapchain = handle<XrSwapchain>(5);
+    auto duplicate = ui;
+    duplicate.subImage.swapchain = reserved;
+    std::array extras{base(film),base(scene),base(duplicate),base(ui),base(framework)};
+    std::vector<XrCompositionLayerBaseHeader*> layers;
+    compose(layers,extras,&scene,reserved,&film);
+    REQUIRE(layers.size()==3 && layers[0]==base(film) && layers[1]==base(ui) && layers[2]==base(framework));
+    compose(layers,extras,nullptr,reserved,&film);
+    REQUIRE(layers.size()==3 && layers[0]==base(film));
+    compose(layers,extras,&scene,reserved,nullptr);
+    REQUIRE(layers.size()==3 && layers[0]==base(scene) && layers[1]==base(ui) && layers[2]==base(framework));
+    compose(layers,extras,nullptr,reserved,&framework);
+    REQUIRE(layers.empty());
+    compose(layers,extras,nullptr,reserved,nullptr);
+    REQUIRE(layers.empty());
+    // A rejected movie cannot displace a valid scene. UI and ImGui keep
+    // their original order even when an extra is null or duplicates the film.
+    std::array<XrCompositionLayerBaseHeader*,4> pause{nullptr,base(ui),base(film),base(framework)};
+    compose(layers,pause,&scene,reserved,&framework);
+    REQUIRE(layers.size()==3 && layers[0]==base(scene) && layers[1]==base(ui) && layers[2]==base(framework));
+    compose(layers,pause,nullptr,reserved,&film);
+    REQUIRE(layers.size()==3 && layers[0]==base(film) && layers[1]==base(ui) && layers[2]==base(framework));
+    compose(layers,{},&scene,XR_NULL_HANDLE,&film);
+    REQUIRE(layers.size()==1 && layers[0]==base(scene));
+}
 struct Fake {
     unsigned count{4}, returned{4}, begins{}, locates{};
     bool supported{true}, bad_dimensions{}, bad_flags{}, fail_stage{};
@@ -940,6 +1266,32 @@ void frame_journal() {
         return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror);
     };
     REQUIRE(!claim() && !consume());
+    {
+        // Late prediction before acquiring an XR image. Only the display
+        // can use this exact render echo, and only once.
+        const auto desktop = [&] { return journal.desktop_only(s.epoch,s.frame,s.time,s.space); };
+        REQUIRE(publish() && !desktop().epoch && echo());
+        REQUIRE(!journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,false,&mirror));
+        REQUIRE(!journal.desktop_only(s.epoch+1,s.frame,s.time,s.space).epoch);
+        REQUIRE(!journal.desktop_only(s.epoch,s.frame+1,s.time,s.space).epoch);
+        REQUIRE(!journal.desktop_only(s.epoch,s.frame,s.time+1,s.space).epoch);
+        REQUIRE(!journal.desktop_only(s.epoch,s.frame,s.time,XR_NULL_HANDLE).epoch);
+        auto screen = desktop();
+        REQUIRE(screen.epoch == s.epoch && screen.frame == s.frame && screen.eye(s.epoch,target,0));
+        screen.movie_revision = 2;
+        REQUIRE(!screen.eye(s.epoch,target,0) && !screen.blend(1,screen.wide[1]));
+        REQUIRE(!desktop().epoch && !claim() && !consume());
+        journal.reset();
+        REQUIRE(publish() && echo() && !echo() && !desktop().epoch);
+        journal.reset();
+        REQUIRE(publish() && echo());
+        release(false);
+        REQUIRE(!consume() && !desktop().epoch);
+        journal.reset();
+        REQUIRE(publish() && echo());
+        journal.reset();
+        REQUIRE(!desktop().epoch);
+    }
     journal.update(s);
     s = *journal.current(s.epoch);
     for (int i=0; i<7; ++i) {
@@ -981,6 +1333,7 @@ void frame_journal() {
     REQUIRE(progress_only(s.epoch) && !planar_progress);
     release(true);
     REQUIRE(consume() && mirror.frame == s.frame && mirror.epoch == s.epoch);
+    REQUIRE(!journal.desktop_only(s.epoch,s.frame,s.time,s.space).epoch);
     REQUIRE((mirror.eye(s.epoch,target,0) == Rect{1,1,766,708}));
     REQUIRE((mirror.eye(s.epoch,target,1) == Rect{769,1,766,708}));
     REQUIRE(!mirror.eye(s.epoch,target,2) && !mirror.eye(s.epoch,target,3));
@@ -1030,6 +1383,14 @@ void frame_journal() {
         REQUIRE(slate.covers(layer) && !slate.matches(mirror,123));
         slate.included = true;
         REQUIRE(slate.matches(mirror,123) && !slate.matches(mirror,124) && !slate.matches({},123));
+        DesktopMirror film{};
+        film.epoch = mirror.epoch;
+        film.frame = mirror.frame;
+        film.movie_revision = 1;
+        REQUIRE(slate.matches(film,123) && !slate.matches(film,124));
+        REQUIRE(!film.eye(s.epoch,target,0) && !film.blend(0,mirror.wide[0]));
+        ++film.frame;
+        REQUIRE(!slate.matches(film,123));
         auto stale = mirror;
         ++stale.frame;
         REQUIRE(!slate.matches(stale,123));
@@ -1565,6 +1926,8 @@ void layer_files(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) {
+    legacy_product_contracts();
+    media_layers();
     startup();
     frames();
     protocol();

@@ -3137,8 +3137,7 @@ std::optional<std::string> VR::initialize_openxr() {
             quad_status(blocker);
         } else if (const auto* adapter = uevr::quadview::verified_engine_adapter(); m_openxr->instance || !adapter) {
             quad_status("Native: existing XR instance or unverified engine image");
-        } else if (const auto* blocker = uevr::quadview::settings_blocker(
-                       adapter->local_view_return_rva && adapter->exposure_offset, quad_shared_exposure)) {
+        } else if (const auto* blocker = uevr::quadview::settings_blocker(*adapter, quad_shared_exposure)) {
             quad_status(blocker);
         } else {
             const auto module = utility::get_module_pathw(g_framework->get_framework_module());
@@ -8900,6 +8899,7 @@ void VR::service_quad_switch() {
     trial.drain_attempts = 0;
     trial.verified_pair.retire();
     trial.submits.store(0);
+    trial.movies.store(0);
     trial.withheld.store(0);
     trial.reconfirmed.store(0);
     trial.candidate = change.destination() && !quad_blocker();
@@ -9250,6 +9250,9 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 } else if (q.active()) {
                     ImGui::Text("Quad: %u submitted, %u withheld, %u reconfirmed",
                         q.submits.load(), q.withheld.load(), q.reconfirmed.load());
+                    if (const auto movies = q.movies.load()) {
+                        ImGui::Text("Independent movie frames: %u", movies);
+                    }
                     if (ImGui::Button("Return to Native")) { q.change.request(false); }
                     ImGui::TextWrapped("%s", m_quad_status.load());
                 } else if (const char* reason = quad_blocker()) {
@@ -9265,11 +9268,17 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                         if (ImGui::Button("Switch to Quad Views")) { q.change.request(true); }
                         if (uevr::quadview::lighting57() == uevr::quadview::Lighting57::ready) {
                             ImGui::TextWrapped("Linked lighting ready. Each pair can use the game's Lumen settings.");
-                        } else {
+                        } else if (sdk::get_engine_version().major == 5) {
                             ImGui::TextWrapped("UE5 may disable Lumen lighting and reflections with four views. "
                                 "Return to Native if lighting looks wrong.");
                         }
                     }
+                }
+                if (state == Change::idle && (q.active() || q.verified_pair.ready()) &&
+                    m_desktop_fix->value() && get_desktop_mirror_mode() == DESKTOP_MIRROR_SCENE_ONLY &&
+                    sdk::get_engine_version().major == 4) {
+                    ImGui::TextWrapped("Scene Only hides menus drawn on the UI layer. For menus, set "
+                                       "VR > Runtime > Desktop Spectator View Mode to Full.");
                 }
             } else if (m_quad_views->value()) {
                 if (!xr || get_runtime() != xr) {

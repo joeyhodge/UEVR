@@ -14,6 +14,7 @@
 #include "mods/vr/UE584Development.hpp"
 #include "QuadImage.hpp"
 #include "Quad57.hpp"
+#include "Quad427.hpp"
 
 namespace uevr::quadview {
 bool install_planar_adapter(const EngineAdapter& adapter);
@@ -72,6 +73,14 @@ const EngineAdapter* reviewed_image() {
         const auto image = reinterpret_cast<uintptr_t>(utility::get_executable());
         const auto memory = sdk::discovery::process_memory();
         const auto read = [&](uintptr_t address, auto& value) { return memory.load(address, value); };
+        const bool product = shipping427::product_metadata(HIWORD(file.dwFileVersionMS));
+        if (product || version_matches(Image::shipping427,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping427::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); },
+                product ? unwind::Sections::primary_image : unwind::Sections::standard);
+            return result ? &*result : nullptr;
+        }
         if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
                             HIWORD(file.dwFileVersionLS))) {
             // Cold opt-in discovery only. Never enumerate code or unwind records in Draw or Present.
@@ -110,11 +119,34 @@ const EngineAdapter* reviewed_image() {
             read(image + adapter->count_return_rva - count_call.size(), call) && call == count_call ? adapter : nullptr;
     }();
     if (!reviewed) { return nullptr; }
+    // Both legacy routes completed their own version and layout proof in
+    // discover(). Product metadata must never authorize any other adapter.
+    if (reviewed->legacy_passes()) { return reviewed; }
     return version_matches(reviewed->image, HIWORD(file.dwFileVersionMS), LOWORD(file.dwFileVersionMS),
         HIWORD(file.dwFileVersionLS)) ? reviewed : nullptr;
 }
 
 } // namespace
+
+bool verified_legacy_device(uintptr_t device) {
+    // UEVR shadows the device vtable. Verify the actual, unhooked pass
+    // mapping slots on the device used by this Draw, not a table by name.
+    const auto memory = sdk::discovery::process_memory();
+    uintptr_t table{};
+    shipping427::Mapping live{};
+    if (!memory.load(device,table) || !table || table > UINTPTR_MAX - 80 ||
+        !memory.load(table+5*sizeof(uintptr_t),live)) { return false; }
+    static const auto reviewed = [&]() -> std::optional<shipping427::Mapping> {
+        const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+        const auto size = utility::get_module_size(utility::get_executable()).value_or(0);
+        if (!shipping427::mapping(live,[&](uintptr_t address, auto& bytes) {
+            return address >= base && size >= sizeof(bytes) && address-base <= size-sizeof(bytes) &&
+                sdk::discovery::executable_image(nullptr,address,sizeof(bytes)) && memory.load(address,bytes);
+        })) { return {}; }
+        return live;
+    }();
+    return reviewed && live == *reviewed;
+}
 
 const char* project_blocker(bool request_linked) {
     // Read-only shader setting. Never change it or infer that an actor is present.
@@ -131,15 +163,19 @@ const char* project_blocker(bool request_linked) {
     return nullptr;
 }
 
-const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure) {
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure) {
     using S = PreviewSetting;
     const auto check = preview_setting_blocker;
-    if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
+    if (adapter.legacy_passes()) {
+        if (check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.DefaultFeature.AntiAliasing"))) {
+            return "Native: UE4.27 requires r.DefaultFeature.AntiAliasing=0 or 1";
+        }
+    } else if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
     if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
     const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
-    shared_exposure = allow_shared_exposure && quality && *quality >= 1 && *quality <= 3;
+    shared_exposure = adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
     if (!shared_exposure) {
         if (auto p = check(S::eye_adaptation, quality)) { return p; }
     }
@@ -149,6 +185,7 @@ const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure) 
 const EngineAdapter* verified_engine_adapter() {
     const auto* adapter = reviewed_image();
     if (!adapter) { return nullptr; }
+    if (adapter->legacy_passes()) { return adapter; }
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
     const auto ctor = base + adapter->view_constructor_rva;
     const auto memory = sdk::discovery::process_memory();

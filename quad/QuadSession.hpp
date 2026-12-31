@@ -140,14 +140,15 @@ struct DesktopMirror {
     std::array<Rect, 2> wide{};
     std::array<Rect, 2> focus{};
     std::array<XrFovf, 4> fovs{};
+    uint64_t movie_revision{}; // Nonzero selects a private opaque copy, never a projection.
 
     std::optional<MirrorBlend> blend(unsigned index, Rect crop) const {
-        if (!epoch || !owner.eligible()) { return {}; }
+        if (movie_revision || !epoch || !owner.eligible()) { return {}; }
         return mirror_blend({wide[0],wide[1],focus[0],focus[1]}, fovs, index, crop, owner.width, owner.height);
     }
 
     std::optional<Rect> eye(uint64_t session, const Target& source, unsigned index) const noexcept {
-        if (!epoch || epoch != session || !source.eligible() || source != owner || index >= wide.size() ||
+        if (movie_revision || !epoch || epoch != session || !source.eligible() || source != owner || index >= wide.size() ||
             wide[0].overlaps(wide[1])) { return {}; }
         for (const auto& r : wide) {
             if (!r.inside(source.width, source.height) || r.w < 64 || r.h < 64) { return {}; }
@@ -466,17 +467,34 @@ public:
             scene.sample.serial != m_claimed) { return false; }
         bool consumed{};
         if (!assemble(out, scene.sample, scene.packet, scene.observed, ready->proof, chain, consumed)) { return false; }
-        if (mirror) {
-            const auto& views = scene.packet.expected;
-            *mirror = DesktopMirror{scene.target, epoch, frame, {views[0].rect, views[1].rect},
-                                    {views[2].rect, views[3].rect}};
-            for (unsigned i=0;i<4;++i) { mirror->fovs[i] = scene.sample.stage[i].fov; }
-        }
+        if (mirror) { *mirror = desktop(scene); }
         m_last_sample = predicted;
         m_last_time = display;
         return true;
     }
+    // The desktop reads Unreal's own texture. A missed XR prediction does
+    // not invalidate its render echo. Never grant an image ticket here.
+    DesktopMirror desktop_only(uint64_t epoch, uint32_t frame, XrTime predicted, XrSpace space) {
+        std::scoped_lock lock{m_lock};
+        const auto& scene = m_frames[frame % m_frames.size()];
+        const auto& s = scene.sample;
+        if (!epoch || s.epoch != epoch || s.frame != frame || !space || space != s.space ||
+            m_pending || m_ready || s.serial <= m_claimed || s.time != predicted ||
+            predicted <= m_last_sample || scene.storage != m_storage || !scene.rendered ||
+            scene.observed.bad || scene.observed.mask != 15 || scene.target != m_target ||
+            !scene.target.eligible() || scene.linked.enabled() ||
+            !valid(s.stage, XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT)) { return {}; }
+        m_claimed = s.serial;
+        return desktop(scene);
+    }
 private:
+    static DesktopMirror desktop(const Scene& scene) {
+        const auto& views = scene.packet.expected;
+        DesktopMirror result{scene.target, scene.sample.epoch, scene.sample.frame,
+            {views[0].rect, views[1].rect}, {views[2].rect, views[3].rect}};
+        for (unsigned i=0;i<4;++i) { result.fovs[i] = scene.sample.stage[i].fov; }
+        return result;
+    }
     void invalidate_locked() {
         ++m_storage;
         m_current = {};
@@ -614,7 +632,7 @@ struct Session {
     bool candidate{};
     std::atomic<bool> suspended{};
     PairProof verified_pair{};
-    std::atomic<unsigned> submits{}, withheld{}, reconfirmed{};
+    std::atomic<unsigned> submits{}, withheld{}, reconfirmed{}, movies{};
     bool active() const { return lifecycle.active(); }
     bool native_controls_available() const {
         return change.phase() == Change::idle && !suspended.load() && !active() && !native_return.ticket();

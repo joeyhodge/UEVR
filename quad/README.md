@@ -27,15 +27,18 @@ actor filters or LOD edits.
   discovery and instance creation only, suppress the matching implicit copy of
   Quad-Views-Foveated. Other implicit layers are not disabled or reordered. Existing
   explicit path/list overrides still block the pilot; they are not overwritten.
-- Use a **verified Win64 layout**: UE5.7 Shipping (see below), UE5.8.4 Development
+- Use a **verified Win64 layout**: UE4.27.2 or UE5.7 Shipping (see below), UE5.8.4 Development
   (CL 58902052) or UE5.9.0 Development or Shipping (CL 61469031).
   Neither a game name nor a version or changelist alone is sufficient.
   The pilot requires D3D12, non-instanced, one
-  local player, OpenXR, Native stereo, Game aim, no Native Fix, no roomscale,
+rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no roomscale,
   raw projections, zero prediction adjustment, no incompatible plugins or extra rendering experiments.
 - The 5.8/5.9 test process used FXAA, fixed exposure and fixed resolution:
   `-ExecCmds="r.AntiAliasingMethod 1,r.EyeAdaptationQuality 0,r.DynamicRes.OperationMode 0,r.ScreenPercentage 100"`.
   The pilot checks these inputs; it does not set them, unload plugins, or edit game settings.
+  On UE4.27.2 use `r.DefaultFeature.AntiAliasing` instead of `r.AntiAliasingMethod`.
+  The UE4 tests use FXAA (`1`), manual exposure, 100% screen percentage and dynamic
+  resolution off. Some Shipping builds ignore console overrides.
   For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
   zero can wash out even the Native baseline. No temporal upscalers, dynamic gaze,
   instancing, shader conversion, constant-buffer rewriting or independent depth submission.
@@ -164,7 +167,8 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | --- | --- |
 | 4.8-4.19 | No proven four-state allocator. Earlier sampled releases have named stereo states. |
 | 4.20-4.25, 4.26.0-1 | Verify preallocation and pass-to-index rules before any additional view. |
-| 4.26.2, 4.27 | Ordered insertion and inverse pass mapping need an independent adapter. Neither sampled 4.27 layout has a separate eye index. Both LocalPlayer and the render-thread shader setup use the inverse mapping. |
+| 4.26.2, 4.27.0-1 | No verified pass mapping, history allocation and submission contract. |
+| 4.27.2 | Four reviewed monolithic Win64 Shipping layouts with synchronous D3D12 Present. Separate proof for clip-plane projects. No D3D11, linked lighting or shared exposure. |
 | 5.0 | Indexed views with initial allocation and growth. The sampled 5.0.3 viewport uses a self-resolve, not the 5.1+ explicit transition. Verify the final resource state and legacy command list submission separately. |
 | 5.1-5.5 | Verify indexed growth, draw and Present call sites per binary. Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
@@ -174,14 +178,62 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 6.x | The sampled renderer constructs from render inputs on the render thread. Do not reuse the synchronous UE5 family witness. |
 | Unknown or modified layouts | No adapter. |
 
-The 5.7 adapter uses the engine version only to select a one-time check at opt-in
+The 4.27.2 and 5.7 adapters use the engine version only to select a one-time check at opt-in
 startup. It walks bounded Win64 unwind records, not a list of game names, PDB IDs or
 absolute addresses. The Draw and LocalPlayer allocation code, constructor call and
 layout, viewport owner and getter, renderer and shader slots, and direct Present
 chain must agree. Missing, ambiguous or incompatible evidence keeps Native. New
 compiler layouts require independent verification. No discovery runs per frame.
 
-The live checks still require a direct DXGI call chain, single GPU, and the separated
+Some UE4 releases use a product version instead of an engine version. For the two
+reviewed product layouts, require a separate read-only exception directory and
+three matching Unreal build-settings getters in the primary image. Their strings
+identify the 4.27 branch, **not** the patch or ABI. Each layout must also match
+its constructor, scene fields, engine member at all three stereo calls, viewport,
+flush and Present chain. Never use supplementary code as engine evidence or
+override an explicit incompatible Unreal version.
+
+Keep a working profile's **AHUD UI Compatibility** selection, including for
+P3R. Quad accepts that redirect only on the reviewed viewport slot with
+UEVR's own hook and the exact original getter. It does not enable AHUD
+globally or treat a half of the scene texture as a HUD. On a verified
+4.27.2 OpenXR/D3D12 request an empty extension array must use engine
+storage even if layer attachment fails and rendering remains Native.
+
+UE4.27.2 uses float poses and one-based stereo passes. Require both unmodified
+device mappings and four distinct view histories in the local player's existing
+storage. A second UE4 local player is permitted only when its viewport is
+fully dormant: the active player fills the screen, the other rectangle is all
+zero, and both use the same verified CalcSceneView with zero-size early exits.
+Both iterations and the resulting single player's views must still match on
+every draw. Active split screen is unsupported.
+The two Present shapes differ in whether PresentChecked is inlined.
+Require single GPU, the matching direct resource and uniform RENDER_TARGET state
+at every handoff; restore that state for both the XR copy and desktop read.
+Full spectator mode also accepts the independent UE4 Slate texture created during
+stereo allocation, never a provider or scene fallback. A UI-only screen can appear
+black with Scene Only selected. Keep Desktop Spectator View on Full for menus.
+If a prediction misses the XR deadline before a scene image is claimed, the
+desktop alone can consume the same frame's complete four-view render record.
+This does not submit an old projection or count as an accepted XR frame.
+
+For Dispatch on D3D12, enable **Dispatch World-Locked Movies** explicitly to
+use the dedicated movie source. Only after successful four-view startup can
+an independently verified opaque stage-space movie replace a projection.
+Slate and the UEVR overlay stay separate. The desktop uses a private copy on
+the same graphics queue, not a decoder surface or a released OpenXR image.
+The movie does not supply four-view or live-switch evidence. When disabled or
+unavailable, this feature does not attempt to extract a movie from the atlas.
+
+**UE4.27.2 simulator coverage (D3D12):** P3R switched Native to Quad and back
+at the title and in a loaded game with **AHUD UI Compatibility** on and the
+desktop set to **Full**. A thin black edge was visible on the title's UI
+in both modes, but not on the in-game HUD. Dispatch passed the same switch
+at the main menu with **Dispatch World-Locked Movies** on. The callbacks
+registered, but this screen had no movie. Episode playback, its pause menu
+and physical headset output still need separate checks.
+
+The 5.7 live checks still require a direct DXGI call chain, single GPU, and the separated
 viewport texture in graphics SRV access with the expected native owner. The local
 player must already have storage for four view states; the pilot does not force
 relocation of existing linked state references. The texture state is
@@ -224,6 +276,13 @@ global clip planes the pilot requires exact constructor, destructor, visibility,
 writer and call-site checks. It must then see a completed Native renderer with both eye
 slots and both visibility queries. An absent check leaves the game in Native.
 
+UE4.27.2 uses the seven-argument view-uniform writer (including the scene
+render targets), a family without a vtable and one-based CPU eye passes.
+Verify the engine pointer and device offset against the local-player draw,
+the shared constructor/destructor table, the visibility call and the
+two-slot shader store. Do not substitute the UE5 writer or change the
+device's view-index mapping; local-player history still needs four indices.
+
 Only the main renderer's private copies qualify. The source and copied families must
 agree on viewport, scene, count, order, pass and histories. The fixed-size table never
 evicts live renderers; the destructor retires the entry even across a session change.
@@ -249,12 +308,13 @@ submit one four-view projection. No stale, partial, wrapped or repurposed stereo
 The target size stays unchanged; per-view recommendations are fitted into one single-slice atlas.
 This is a correctness experiment, **not a performance claim**.
 
-The desktop mirror uses the frame's accepted rectangles and asymmetric FOVs on the engine
-scene after successful submission. The wide crop is mapped through the matching focus
+The scene mirror uses the current frame's verified rectangles and asymmetric FOVs.
+The wide crop is mapped through the matching focus
 projection in one scene draw. Missing evidence, lower focus density, unsupported formats
 or an unavailable PSO keep the existing wide-only path. It never reads an XR swapchain
 image after release. The desktop read retains the engine texture, SRV heap and composite
-PSO/root until its own fence retires. No fifth view, readback, additional copy or wait.
+PSO/root until its own fence retires. Focus blending needs no fifth view, readback,
+extra copy or wait. Independent Slate and movie layers use the separate copies above.
 
 Render callbacks confirm a published frame against the session epoch, frame number, viewport,
 scene and target generation. The callback only records that observation; it does not access

@@ -147,6 +147,8 @@ private:
     );
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     struct QuadSlateCopy;
+    bool stage_quad_movie(d3d12::CommandContext& commands, const uevr::dispatch_movie::Frame& movie,
+        D3D12_RESOURCE_STATES source_state);
     void draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror, uevr::desktop_spectator::Eye eye,
         d3d12::TextureContext& empty_ui, D3D12_RESOURCE_STATES handoff, const QuadSlateCopy& slate);
 #endif
@@ -242,11 +244,18 @@ private:
         uint64_t completion{};
     };
     // Keep pending reads alive until after the command contexts are destroyed.
-    std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // A Full movie mirror can have a Slate copy, a movie copy and a
+    // desktop read in flight on each presentation.
+    std::array<SpectatorCaptureRead, 12> m_spectator_capture_reads{};
+    d3d12::TextureContext m_quad_movie{};
+    ComPtr<ID3D12CommandQueue> m_quad_movie_queue{};
+    uint64_t m_quad_movie_extent{}, m_quad_movie_revision{};
     d3d12::TextureContext m_quad_slate{};
     ComPtr<ID3D12CommandQueue> m_quad_slate_queue{};
     uint64_t m_quad_slate_extent{};
+#else
+    std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
 #endif
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
@@ -494,7 +503,11 @@ private:
         std::optional<std::string> create_swapchains();
         void destroy_swapchains();
         bool ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch);
-        bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame);
+        bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            , D3D12Component* mirror = nullptr, uint64_t revision = 0
+#endif
+        );
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         bool copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state);
 #endif

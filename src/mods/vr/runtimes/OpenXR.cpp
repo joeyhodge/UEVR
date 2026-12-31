@@ -30,6 +30,9 @@
 #include "../SteamFrameBindings.hpp"
 #include "../DispatchMovie.hpp"
 #include "../DispatchMovieOpenXR.hpp"
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#include "QuadMedia.hpp"
+#endif
 
 using namespace nlohmann;
 
@@ -4222,7 +4225,20 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 
     auto vr = VR::get();
     const auto is_afr = vr->is_using_afr();
-    const bool movie_eligible=!omit_native_fix_scene &&
+    bool allow_movie = !omit_native_fix_scene;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    const bool use_quad = quad_active();
+    const auto quad_media_ready = [&] {
+        return use_quad && dispatch_movie.quad_epoch && uevr::quadview::media_session(
+            dispatch_movie.quad_epoch, quad->lifecycle.epoch(),
+            quad->submits.load() && quad->change.phase() == uevr::quadview::Change::idle,
+            frame_state.shouldRender == XR_TRUE && session_state == XR_SESSION_STATE_FOCUSED,
+            debug_submit_empty_frame->value() || packed_stereo || wants_reinitialize || wants_reset_origin ||
+            quad->suspended.load() || vr->quad_blocker());
+    };
+    if (use_quad) { allow_movie = (dispatch_movie.epoch || last_dispatch_movie.epoch) && quad_media_ready(); }
+#endif
+    const bool movie_eligible=allow_movie &&
         (dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
         !is_afr && !vr->is_stereo_emulation_enabled() &&
         vr->is_using_native_stereo() && !vr->is_using_2d_screen();
@@ -4234,8 +4250,19 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto movie=uevr::dispatch_movie::read();
         if (movie && movie->epoch == dispatch_movie.epoch && image != swapchains.end() &&
             image->second.width == movie->width && image->second.height == movie->height) {
-            fresh_movie=uevr::dispatch_movie::opaque_layer(quad_layers,stage_space,image->second.handle,
-                image->second.width,image->second.height);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (use_quad) {
+                const auto* candidate = dispatch_movie.quad_movie;
+                if (candidate && uevr::dispatch_movie::opaque_quad(*candidate,stage_space,image->second.handle,
+                        image->second.width,image->second.height)) {
+                    fresh_movie = candidate;
+                }
+            } else
+#endif
+            {
+                fresh_movie=uevr::dispatch_movie::opaque_layer(quad_layers,stage_space,image->second.handle,
+                    image->second.width,image->second.height);
+            }
         }
     }
     bool movie_override=fresh_movie != nullptr;
@@ -4286,7 +4313,6 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    const bool use_quad = quad_active();
     std::optional<uint32_t> quad_frame;
     if (use_quad) {
         std::scoped_lock lock{sync_assignment_mtx};
@@ -4381,6 +4407,16 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto scene = swapchains.find((uint32_t)SwapchainIndex::DOUBLE_WIDE);
         return scene != swapchains.end() && scene->second.handle == packed_stereo->color_swapchain;
     };
+    const auto can_hold_movie = [&] {
+        if (!movie_eligible || !dispatch_movie.allow_handoff || dispatch_movie.epoch ||
+            session_state != XR_SESSION_STATE_FOCUSED || wants_reinitialize || wants_reset_origin) { return false; }
+        const auto image=swapchains.find(movie_index);
+        const auto revision=uevr::dispatch_movie::presentation_revision();
+        return image != swapchains.end() && last_dispatch_movie.matches(session,stage_space,image->second.handle,
+            image->second.width,image->second.height,revision) &&
+            uevr::dispatch_movie::handoff_current(last_dispatch_movie.epoch,last_dispatch_movie.submitted_ms) &&
+            revision == uevr::dispatch_movie::presentation_revision();
+    };
     if (!omit_native_fix_scene && packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty()) {
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
@@ -4466,18 +4502,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         layer.views = projection_layer_views.data();
         layer.layerFlags = 0;
 
-        if (movie_eligible && dispatch_movie.allow_handoff && !dispatch_movie.epoch &&
-            session_state == XR_SESSION_STATE_FOCUSED && !wants_reinitialize && !wants_reset_origin) {
-            const auto image=swapchains.find(movie_index);
-            const auto revision=uevr::dispatch_movie::presentation_revision();
-            if (image != swapchains.end() && last_dispatch_movie.matches(session,stage_space,image->second.handle,
-                    image->second.width,image->second.height,revision) &&
-                uevr::dispatch_movie::handoff_current(last_dispatch_movie.epoch,last_dispatch_movie.submitted_ms) &&
-                revision == uevr::dispatch_movie::presentation_revision()) {
-                // OpenXR uses the last released image. No acquire, wait or game texture is needed here.
-                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_dispatch_movie.quad));
-                movie_override=held_movie=true;
-            }
+        if (can_hold_movie()) {
+            // OpenXR uses the last released image. No acquire, wait or game texture is needed here.
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_dispatch_movie.quad));
+            movie_override=held_movie=true;
         }
 
         if (should_push_dummy && !movie_override) {
@@ -4515,6 +4543,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::optional<uevr::quadview::Projection> quad_projection;
     bool startup_echo{}, planar_echo{};
+    bool sent_projection{};
     XrTime quad_confirmed_at{};
     if (use_quad) {
         layers.clear();
@@ -4525,21 +4554,47 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto route = quad_frame && *quad_frame == submit_state.frame_count
             ? stamp.route(quad->lifecycle.epoch(), *quad_frame, frame_state) : Route::reject;
         if (route == Route::locate_again) { quad_confirmed_at = frame_state.predictedDisplayTime; }
-        const bool drawable = route != Route::reject &&
-            !debug_submit_empty && !vr->quad_blocker() && !quad->suspended.load() &&
+        const bool can_draw = !debug_submit_empty && !vr->quad_blocker() && !quad->suspended.load() &&
             !packed_stereo && pipelined_frame_state.shouldRender == XR_TRUE && frame_state.shouldRender == XR_TRUE;
+        const bool drawable = route != Route::reject && can_draw;
         const bool check_startup = !quad->recovery.startup_complete && quad_frame &&
             *quad_frame == submit_state.frame_count;
-        if (quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
+        const bool projected = quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
                 submit_state.frame_count, stamp.time, stage_space, handle, drawable, mirror,
-                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at)) {
-            frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
-            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad_projection->layer));
-            for (auto* layer : quad_layers) {
-                if (layer && (layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD ||
-                    layer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR)) { layers.push_back(layer); }
+                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at);
+        // Retire the scene ticket even for a movie. Never submit the game's
+        // post-process projection behind the same opaque movie a second time.
+        const auto movie = movie_eligible ? swapchains.find(movie_index) : swapchains.end();
+        const auto reserved = movie != swapchains.end() ? movie->second.handle : XR_NULL_HANDLE;
+        const bool media_ready = can_draw && movie_eligible && reserved && quad_media_ready();
+        held_movie = media_ready && can_hold_movie();
+        if (!media_ready || !fresh_movie || fresh_movie->subImage.swapchain != reserved ||
+            dispatch_movie.revision != uevr::dispatch_movie::presentation_revision()) {
+            fresh_movie = nullptr;
+        }
+        movie_override = held_movie || fresh_movie;
+        sent_projection = projected && !movie_override;
+        uevr::quadview::compose(layers, quad_layers, projected ? &quad_projection->layer : nullptr,
+            reserved, held_movie ? &last_dispatch_movie.quad : fresh_movie);
+        if (movie_override) {
+            frame_end_info.displayTime = frame_state.predictedDisplayTime;
+            if (mirror) {
+                *mirror = {};
+                if (quad_frame && *quad_frame == submit_state.frame_count) {
+                    mirror->epoch = dispatch_movie.quad_epoch;
+                    mirror->frame = *quad_frame;
+                    mirror->movie_revision = held_movie ? last_dispatch_movie.revision : dispatch_movie.revision;
+                }
             }
+        } else if (projected) {
+            frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
         } else {
+            // A late display prediction can withhold a valid UE4 frame from
+            // the headset. Mirror only this frame's complete render echo.
+            if (mirror && can_draw && route != Route::original && quad_frame && *quad_frame == submit_state.frame_count &&
+                dispatch_movie.quad_epoch && dispatch_movie.quad_epoch == quad->lifecycle.epoch()) {
+                *mirror = quad->journal.desktop_only(dispatch_movie.quad_epoch, *quad_frame, stamp.time, stage_space);
+            }
             ++quad->withheld;
             SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] Withheld projection: submitted={} withheld={} render={} frame={} drawable={} age={} period={}",
                 quad->submits.load(), quad->withheld.load(), quad_frame.value_or(0), submit_state.frame_count, drawable,
@@ -4584,8 +4639,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (use_quad) {
-        const bool submitted = !layers.empty() && result == XR_SUCCESS;
-        if (!submitted && mirror) { *mirror = {}; }
+        const bool submitted = sent_projection && result == XR_SUCCESS;
+        const bool sent_movie = movie_override && !layers.empty() && result == XR_SUCCESS;
+        if (result != XR_SUCCESS && mirror) { *mirror = {}; }
+        if (sent_movie) { ++quad->movies; }
         if (submitted && quad_confirmed_at) {
             ++quad->reconfirmed;
             SPDLOG_INFO_EVERY_N_SEC(4,"[QuadViews] Reconfirmed all four views at display time: count={}",
@@ -4594,7 +4651,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         if (submitted && ++quad->submits == 1) {
             SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
         }
-        const bool timed_out = quad->recovery.failed(frame_state.shouldRender == XR_TRUE, submitted,
+        const bool timed_out = quad->recovery.failed(!sent_movie && frame_state.shouldRender == XR_TRUE, submitted,
             frame_state.predictedDisplayTime, startup_echo, planar_echo);
         if (timed_out || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
             if (quad->change.request(false)) {

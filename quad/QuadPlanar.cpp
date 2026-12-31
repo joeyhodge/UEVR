@@ -9,6 +9,7 @@
 #include <utility/Module.hpp>
 
 #include "QuadImage.hpp"
+#include "Quad427Planar.hpp"
 #include "QuadDraw.hpp"
 #include "QuadPlanar.hpp"
 
@@ -22,8 +23,9 @@ constexpr Sites ship59{0x3bf6340,0x3bf97a0,0x39e4b90,0x3c0e160,0x3c10c3e,0x366da
 
 // Private ABI: use only with a verified renderer and Draw/Ctor witnesses.
 // Reject alternate dispatchers and previously patched entries.
-bool matches(uintptr_t base, const Sites& s, Image image) {
+bool matches(uintptr_t base, const Sites& s, const EngineAdapter& adapter) {
     using image_contract::witness;
+    const auto image = adapter.image;
     const auto mem = sdk::discovery::process_memory();
     const auto read = [&](uintptr_t p, auto& v) {
         return sdk::discovery::executable_image(nullptr,p,sizeof(v)) && mem.load(p,v);
@@ -33,6 +35,17 @@ bool matches(uintptr_t base, const Sites& s, Image image) {
         return witness(read,base+site,{0xe8}) && read(base+site+1,delta) &&
             int64_t(site)+5+delta == int64_t(s.visible);
     };
+    if (adapter.legacy_passes()) {
+        if (!s.construct || !s.destroy || !s.visible || !s.uniform || !s.store || !s.check ||
+            !calls_visibility(s.check)) { return false; }
+        const auto code = [&](uintptr_t p, auto& dst) { return read(base+p,dst); };
+        const bool folded = adapter.direct.inlined_checked;
+        const bool padded = adapter.legacy_device_offset == 0xb28;
+        const auto match = [&](uint32_t ctor) {
+            return shipping427::PlanarProbe::matches(s,folded,padded,ctor,folded ? 0x187 : 0x184,code);
+        };
+        return match(0x58a) || (folded && !padded && match(0x5ba));
+    }
     // In Shipping the extra assertion inside RenderDeferredPlanarReflections
     // is compiled out. Verify both real compose call sites instead.
     const bool early = image == Image::shipping57;
@@ -106,6 +119,10 @@ bool identify(const Draw& d, Family& f, uintptr_t owner, int offset) {
     const bool linked = d.focus_source != 0;
     const int count = f.pair || linked ? 2 : 4;
     __try {
+        if (a.legacy_passes()) {
+            return !linked && !offset && shipping427::identify(f, owner, d.viewport, d.scene.render_scene,
+                d.source_views, d.histories, [](uintptr_t p, auto type) { return field<decltype(type)>(p); });
+        }
         // Views, AllViews, ViewMode, RenderTarget, RenderTargetDepth, Scene.
         // Both families must still describe the verified main viewport.
         const auto source = field<uintptr_t>(owner+8);
@@ -201,8 +218,7 @@ bool visible(const void* self, const void* view) {
 }
 
 template<size_t Slot>
-void uniform(const void* view, const void* matrices, const void* previous, void* bounds, int num, void* output) {
-    uniform_hook.unsafe_call<void>(view, matrices, previous, bounds, num, output);
+void remap_uniform(const void* view, void* output) {
     if (!output || !registered.load(std::memory_order_acquire)) { return; }
     // FViewInfo wrote this word in this invocation. Never touch a history,
     // the FSceneView eye index, the projection, or an uploaded GPU buffer.
@@ -216,10 +232,25 @@ void uniform(const void* view, const void* matrices, const void* previous, void*
     if (owners.conflict) { conflict.store(true, std::memory_order_release); }
 }
 
+template<size_t Slot>
+void uniform(const void* view, const void* matrices, const void* previous, void* bounds, int num, void* output) {
+    uniform_hook.unsafe_call<void>(view, matrices, previous, bounds, num, output);
+    remap_uniform<Slot>(view,output);
+}
+
+// UE4 passes FSceneRenderTargets before the two view matrices. Preserve
+// the real seven-argument ABI, including the stack-passed output.
+void uniform427(const void* view, void* targets, const void* matrices, const void* previous,
+                void* bounds, int num, void* output) {
+    uniform_hook.unsafe_call<void>(view, targets, matrices, previous, bounds, num, output);
+    remap_uniform<0xc5c>(view,output);
+}
+
 bool install(const EngineAdapter& adapter) {
     const auto image = adapter.image;
     Sites s{};
     switch (image) {
+    case Image::shipping427:
     case Image::shipping57: s = adapter.planar; break;
     case Image::shipping59: s = ship59; break;
     case Image::development59: s = dev59; break;
@@ -228,14 +259,15 @@ bool install(const EngineAdapter& adapter) {
     }
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
     const auto on_uniform = image == Image::shipping57 ? &uniform<0xddc> : &uniform<0xe1c>;
-    if (!matches(base,s,image)) { return false; }
+    if (!matches(base,s,adapter)) { return false; }
     const auto prepare = [&](auto& hook, uintptr_t rva, auto callback) {
         hook = safetyhook::create_inline(reinterpret_cast<void*>(base+rva), callback, safetyhook::InlineHook::StartDisabled);
         return bool(hook);
     };
     // Publish the producer last. A partial installation cannot authorize
     // anything; enabled consumers remain transparent without a producer.
-    return prepare(destroy_hook,s.destroy,&destroy) && prepare(uniform_hook,s.uniform,on_uniform) &&
+    return prepare(destroy_hook,s.destroy,&destroy) &&
+        (adapter.legacy_passes() ? prepare(uniform_hook,s.uniform,&uniform427) : prepare(uniform_hook,s.uniform,on_uniform)) &&
         prepare(visible_hook,s.visible,&visible) && prepare(construct_hook,s.construct,&construct) &&
         destroy_hook.enable() && uniform_hook.enable() && visible_hook.enable() && construct_hook.enable();
 }

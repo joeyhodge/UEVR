@@ -399,6 +399,16 @@ public:
     void observe_quad_direct_viewport(sdk::FRenderTarget* p) {
         quad_direct_viewport.store(p, std::memory_order_release);
     }
+    // UE4 creates an independent Slate texture in the stereo allocation
+    // callback. Do not accept a later provider or scene fallback as Slate.
+    void observe_quad_legacy_ui(FRHITexture2D* p) {
+        quad_legacy_ui.store(p, std::memory_order_release);
+    }
+    FRHITexture2D* quad_mirror_ui(bool legacy) {
+        if (!legacy) { return get_dedicated_ui_target(); }
+        auto* created = quad_legacy_ui.load(std::memory_order_acquire);
+        return created && !get_dedicated_ui_target() && created == get_fallback_ui_target_ref() ? created : nullptr;
+    }
 #endif
 
     sdk::FRenderTarget* get_view_family_render_target() const {
@@ -595,6 +605,7 @@ protected:
     std::atomic<sdk::FRenderTarget*> validated_view_family_render_target{};
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::atomic<sdk::FRenderTarget*> quad_direct_viewport{};
+    std::atomic<FRHITexture2D*> quad_legacy_ui{};
 #endif
     FRHITexture2D* ue58_pending_scene_target{nullptr};
     void* ue58_pending_native_resource{nullptr};
@@ -1785,6 +1796,9 @@ private:
     std::unique_ptr<PointerHook> m_get_view_pass_for_index_hook{};
     std::unique_ptr<PointerHook> m_update_viewport_rhi_hook{};
     std::unique_ptr<PointerHook> m_viewport_get_render_target_texture_hook{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    uintptr_t m_quad_ahud_slot{}; // Installed and checked on the viewport Draw thread.
+#endif
     std::unique_ptr<PointerHook> m_viewport_destructor_hook{};
     std::unique_ptr<PointerHook> m_mib_chase_draw_tile_hook{};
     std::unique_ptr<PointerHook> m_mib_chase_draw_hud_hook{};

@@ -179,6 +179,7 @@
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include <QuadDraw.hpp>
+#include <Quad427Storage.hpp>
 #endif
 #include <tracy/Tracy.hpp>
 
@@ -202,6 +203,12 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
     if (!sdk::FSceneViewFamily::validate_views(&family, views) || views->count != count) { return false; }
     const auto memory = sdk::discovery::process_memory();
     auto& histories = draw.histories;
+    if (fields.legacy_passes()) {
+        quad::LocalStates states{};
+        if (!memory.load(draw.player+0xa8, states) || !states.room_for_four() ||
+            states.data != draw.local_states.data || states.capacity != draw.local_states.capacity ||
+            states.count != (std::max)(count,draw.local_states.count)) { return false; }
+    }
     bool adaptation{};
     for (int i = 0; i < count; ++i) {
         const auto view = reinterpret_cast<uintptr_t>(views->data[i]);
@@ -211,9 +218,15 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
         if (!view || !memory.load(view + fields.family_offset, owner) || owner != reinterpret_cast<uintptr_t>(&family) ||
             !memory.load(view + fields.state_offset, histories[i]) || !histories[i] ||
             !memory.load(histories[i], state_vtable) || !state_vtable ||
-            !memory.load(view + fields.eye_offset, index) || index != i ||
-            !memory.load(view + fields.pass_offset, pass) ||
-            pass != (draw.building() || i == 0 ? fields.primary_pass : fields.secondary_pass)) { return false; }
+            !memory.load(view + fields.pass_offset, pass)) { return false; }
+        if (fields.legacy_passes()) {
+            uintptr_t local{};
+            index = draw.ordinal(pass);
+            if (index != i || !memory.load(draw.local_states.data+0x28*i+8,local) || local != histories[i]) {
+                return false;
+            }
+        } else if (!memory.load(view + fields.eye_offset, index) || index != i ||
+                   pass != (draw.building() || i == 0 ? fields.primary_pass : fields.secondary_pass)) { return false; }
         for (int j=0; j<i; ++j) { if (histories[j] == histories[i]) { return false; } }
         if (fields.exposure_offset) {
             uintptr_t exposure{};
@@ -231,13 +244,19 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             if (!memory.load(view + fields.unconstrained_offset, actual) || actual != expected ||
                 !memory.load(view + fields.constrained_offset, actual) || actual != expected) { return false; }
             quad::Matrix matrix{};
-            if (!memory.load(view + fields.projection_offset, matrix)) { return false; }
+            std::array<double,3> origin{};
+            if (fields.legacy_passes()) {
+                std::array<float,16> p{};
+                std::array<float,3> o{};
+                if (!memory.load(view+fields.projection_offset,p) || !memory.load(view+fields.origin_offset,o)) { return false; }
+                std::copy(p.begin(),p.end(),matrix.begin());
+                std::copy(o.begin(),o.end(),origin.begin());
+            } else if (!memory.load(view + fields.projection_offset, matrix) ||
+                       !memory.load(view + fields.origin_offset, origin)) { return false; }
             for (size_t cell = 0; cell < matrix.size(); ++cell) {
                 if (!std::isfinite(matrix[cell]) || !std::isfinite(draw.matrices[i][cell]) ||
                     std::abs(matrix[cell] - draw.matrices[i][cell]) > 0.00001) { return false; }
             }
-            std::array<double,3> origin{};
-            if (!memory.load(view + fields.origin_offset, origin)) { return false; }
             draw.readback[i] = {histories[i], draw.physical_eye(origin), uint64_t(index+1),
                 {uint32_t(actual[0]), uint32_t(actual[1]), uint32_t(actual[2]-actual[0]), uint32_t(actual[3]-actual[1])}};
         }
@@ -22870,6 +22889,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             if (render_target_texture_index) {
                 g_hook->m_viewport_get_render_target_texture_hook =
                     std::make_unique<PointerHook>(&vp_vtable[*render_target_texture_index], &viewport_get_render_target_texture_hook);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                g_hook->m_quad_ahud_slot = reinterpret_cast<uintptr_t>(&vp_vtable[*render_target_texture_index]);
+#endif
                 SPDLOG_INFO("Hooked FViewport::GetRenderTargetTexture at index {}!", *render_target_texture_index);
             } else {
                 SPDLOG_ERROR("Refusing FViewport::GetRenderTargetTexture hook because its vtable index was not validated");
@@ -23042,14 +23064,15 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             const auto* layout = sdk::FSceneViewFamily::get_layout_snapshot();
             if (!layout || !layout->has_offsets() || !layout->frame_count || !viewport ||
                 !g_hook->m_has_view_extensions_installed || !g_hook->m_get_desired_number_of_views_hook ||
-                !g_hook->m_get_view_pass_for_index_hook || g_hook->get_frame_delay_compensation() != 0 ||
-                !g_hook->has_double_precision() ||
+                g_hook->get_frame_delay_compensation() != 0 ||
+                (adapter->legacy_passes() == g_hook->has_double_precision()) ||
+                (adapter->legacy_passes() == bool(g_hook->m_get_view_pass_for_index_hook)) ||
                 (!adapter->viewport_getter && !sdk::FRenderTarget::get_render_target_texture_index()) ||
                 g_hook->m_skip_next_adjust_view_rect || g_hook->m_skip_next_adjust_view_rect_count > 0) {
                 return "Native: waiting for the exact view, pass, target and frame hooks";
             }
             bool shared{};
-            if (const auto* reason = quad::settings_blocker(session->shared_exposure, shared)) { return reason; }
+            if (const auto* reason = quad::settings_blocker(*adapter, shared)) { return reason; }
             if (shared != session->shared_exposure) { return "Native: exposure mode changed; restart the pilot"; }
             if (shared && (!adapter->local_view_return_rva || !adapter->exposure_offset ||
                 !g_hook->m_sceneview_data.constructor_hook.enabled() ||
@@ -23062,10 +23085,15 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
                 quad::ViewportHead57 head{};
                 uintptr_t slot{};
+                const auto address = base + adapter->viewport_vtable + adapter->viewport_slot() * sizeof(uintptr_t);
+                const auto* const ahud = g_hook->m_viewport_get_render_target_texture_hook.get();
                 if (!safe_read_value(reinterpret_cast<uintptr_t>(viewport), head) ||
                     head.table != base + adapter->viewport_vtable ||
-                    !safe_read_value(head.table + 2 * sizeof(uintptr_t), slot) || slot != base + adapter->viewport_getter) {
-                    return "Native: unverified UE5.7 viewport or texture getter";
+                    !safe_read_value(address, slot) ||
+                    !quad::verified_viewport_getter(address, slot, base + adapter->viewport_getter, g_hook->m_quad_ahud_slot,
+                        reinterpret_cast<uintptr_t>(&viewport_get_render_target_texture_hook),
+                        ahud ? ahud->get_original<uintptr_t>() : 0)) {
+                    return "Native: unverified viewport or texture getter";
                 }
                 // A switch can recreate the RHI viewport before Finalize publishes
                 // its replacement. Keep UE's original draw for that interval; do
@@ -23091,19 +23119,40 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                     reinterpret_cast<uintptr_t>(draw_dispatch_this)) { return "Native: unexpected viewport dispatch"; }
                 if (!ghosting_read_object_property(engine, L"GameInstance", property, instance, mode) ||
                     !ghosting_is_live_uobject(instance, mode)) { return "Native: unverified game instance"; }
-                if (!ghosting_read_array_header(reinterpret_cast<uintptr_t>(instance->get_property_data(L"LocalPlayers")), 1, 32, players) ||
-                    !safe_read_value(players.data, player) || !ghosting_is_live_uobject(player, mode)) {
+                const bool allow_dormant = adapter->legacy_passes() && adapter->legacy_calc_view_rva;
+                GhostingUObjectIdentity primary{};
+                if (!ghosting_read_array_header(reinterpret_cast<uintptr_t>(instance->get_property_data(L"LocalPlayers")),
+                        allow_dormant ? 2 : 1, 32, players) ||
+                    !safe_read_value(players.data, player) ||
+                    !ghosting_is_live_uobject(player, mode, nullptr, players.count == 2 ? &primary : nullptr)) {
                     return "Native: expected one verified local player";
+                }
+                if (players.count == 2) {
+                    sdk::UObject* second{};
+                    GhostingUObjectIdentity other{};
+                    quad::LegacyPlayerRect active{}, dormant{};
+                    uintptr_t calc{};
+                    if (!allow_dormant || !safe_read_value(players.data + sizeof(player), second) ||
+                        !second || second == player || !ghosting_is_live_uobject(second, mode, nullptr, &other) ||
+                        primary.vtable != other.vtable || primary.object_class != other.object_class ||
+                        !safe_read_value(primary.vtable + 0x280, calc) ||
+                        calc != reinterpret_cast<uintptr_t>(utility::get_executable()) + adapter->legacy_calc_view_rva ||
+                        !safe_read_value(reinterpret_cast<uintptr_t>(player) + 0x70, active) ||
+                        !safe_read_value(reinterpret_cast<uintptr_t>(second) + 0x70, dormant) ||
+                        !active.full_and_dormant(reinterpret_cast<uintptr_t>(client), dormant)) {
+                        return "Native: split screen or unverified secondary local player";
+                    }
+                    draw.dormant_player = true;
                 }
             } catch (...) { return "Native: could not verify the player"; }
             draw.adapter = adapter;
             draw.viewport = reinterpret_cast<uintptr_t>(viewport);
             draw.player = reinterpret_cast<uintptr_t>(player);
-            if (adapter->image == quad::Image::shipping57) {
-                // The allocation witness proves LocalPlayer::ViewStates at +0xd0.
+            if (adapter->image == quad::Image::shipping57 || adapter->legacy_passes()) {
                 // A map change can replace the player even within one XR session.
-                quad::LocalStates states{};
-                if (!sdk::discovery::process_memory().load(draw.player + 0xd0, states) || !states.room_for_four()) {
+                const auto offset = adapter->legacy_passes() ? 0xa8 : 0xd0;
+                if (!sdk::discovery::process_memory().load(draw.player + offset, draw.local_states) ||
+                    !draw.local_states.room_for_four()) {
                     return "Native: waiting for two initialized views and room for four view states";
                 }
             }
@@ -29646,7 +29695,9 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
             if (draw->family_seen) { draw->failed = true; }
             draw->family_seen = true;
             const auto prove = [&]() -> const char* {
-                if (!draw->counted || draw->failed) { return "Unverified or duplicate viewport family"; }
+                if (!draw->counted || draw->failed || draw->dormant_player != draw->dormant_counted) {
+                    return "Unverified or duplicate viewport family";
+                }
                 if (draw->building() && !draw->focus_source && quad::lighting57() != quad::Lighting57::disabled) {
                     return "Waiting for both linked stereo families";
                 }
@@ -29656,8 +29707,14 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     return "View identities, histories or rectangles did not match";
                 }
                 uevr::ue58_native::Interfaces interfaces{};
-                if (!safe_read_value(reinterpret_cast<uintptr_t>(&view_family) + draw->adapter->screen_percentage, interfaces) ||
-                    !interfaces[0] || !uevr::ue58_native::fresh_interfaces(interfaces)) {
+                const auto driver = reinterpret_cast<uintptr_t>(&view_family) + draw->adapter->screen_percentage;
+                if (draw->adapter->legacy_passes()) {
+                    // UE4 ends at SecondarySpatialUpscalerInterface, one pointer earlier.
+                    std::array<uintptr_t,4> legacy{};
+                    if (!safe_read_value(driver,legacy)) { return "UE4 screen percentage unavailable"; }
+                    std::copy(legacy.begin(),legacy.end(),interfaces.begin());
+                } else if (!safe_read_value(driver,interfaces)) { return "Screen percentage unavailable"; }
+                if (!interfaces[0] || !uevr::ue58_native::fresh_interfaces(interfaces)) {
                     return "Unverified screen percentage or upscaler interface";
                 }
                 auto* rtm = g_hook->get_render_target_manager();
@@ -29665,7 +29722,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 ID3D12Resource* resource{};
                 D3D12_RESOURCE_DESC desc{};
                 try {
-                    // UE5.7's verified FSceneViewport getter selects +8 here
+                    // The verified 4.27.2 and 5.7 FSceneViewport getters select +8 here
                     // on the game thread, not the render-thread reference.
                     auto* const texture_ref = draw->adapter->viewport_getter
                         ? reinterpret_cast<FRHITexture2D**>(draw->viewport + 8) : target->get_render_target_texture();
@@ -31161,6 +31218,31 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
     static const uintptr_t potential_hmd_device = (uintptr_t)engine + potential_hmd_device_offset;
     static const uintptr_t potential_view_extensions = (uintptr_t)engine + s_stereo_rendering_device_offset + (weak_ptr_size * 2); // 2 to skip over the XRSystem
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // UE also releases this TArray through FMemory after a failed layer
+    // attachment. Keep ownership separate from permission to draw four views.
+    const auto& quad_vr = VR::get();
+    const auto* quad_adapter = quad_vr->quad_observing() && g_framework->is_dx12() &&
+        quad_vr->get_openxr_runtime() && quad_vr->get_runtime() == quad_vr->get_openxr_runtime()
+        ? quad::verified_engine_adapter() : nullptr;
+    const bool legacy_quad = quad_adapter && quad_adapter->legacy_passes();
+    uintptr_t quad_extension_owner{};
+    if (legacy_quad) {
+        const auto base = reinterpret_cast<uintptr_t>(engine);
+        uintptr_t device{};
+        if (m_rendertarget_manager_embedded_in_stereo_device ||
+            !quad_adapter->owns_legacy_device(s_stereo_rendering_device_offset) ||
+            !safe_read_value(base + quad_adapter->legacy_device_offset,device) || device != *active_stereo_device ||
+            potential_view_extensions != base + quad_adapter->legacy_device_offset + 2 * weak_ptr_size ||
+            !safe_read_value(potential_view_extensions,quad_extension_owner) ||
+            !quad_extension_owner || quad_extension_owner % alignof(FSceneViewExtensions) ||
+            !is_writable_process_range(quad_extension_owner,sizeof(FSceneViewExtensions))) {
+            SPDLOG_WARN_ONCE("[QuadViews] UE4.27.2 view extension owner unavailable");
+            return false;
+        }
+    }
+#endif
+
     // This can happen if the game left a VR plugin in it
     // Usually this isn't an issue, but some games can leave a valid HMDDevice or XRSystem laying around for whatever reason
     // If this isn't cleaned up, the game will crash because it tries to gather view extensions from the existing device
@@ -31951,6 +32033,12 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
     TWeakPtr<FSceneViewExtensions>& view_extensions_tweakptr = 
         *(TWeakPtr<FSceneViewExtensions>*)potential_view_extensions;
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (legacy_quad && reinterpret_cast<uintptr_t>(view_extensions_tweakptr.reference) != quad_extension_owner) {
+        return false;
+    }
+#endif
+
     // This means it's an old version of UE
     // so the view extensions are a TArray and not a TWeakPtr<TArray>
     if (!m_rendertarget_manager_embedded_in_stereo_device) {
@@ -32037,6 +32125,29 @@ bool FFakeStereoRenderingHook::setup_view_extensions() try {
         }
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (legacy_quad) {
+        auto& exts = view_extensions.extensions;
+        if (exts.data && (exts.capacity <= 0 || exts.capacity > 4096 ||
+            !is_writable_process_range(reinterpret_cast<uintptr_t>(exts.data),sizeof(*exts.data)*exts.capacity))) {
+            return false;
+        }
+        if (!quad::shipping427::reserve_extension(exts.data, exts.count, exts.capacity, [](size_t bytes) -> void* {
+            auto* heap = sdk::FMalloc::get();
+            if (!heap || sdk::FMalloc::get_malloc_index() != 2 || sdk::FMalloc::get_free_index() != 6) {
+                return nullptr;
+            }
+            auto* storage = heap->malloc(bytes);
+            if (storage) { SPDLOG_INFO_ONCE("[QuadViews] UE4.27.2 extension storage allocated by engine"); }
+            return storage;
+        })) {
+            SPDLOG_WARN_ONCE("[QuadViews] No safe UE4.27.2 view extension storage");
+            return false;
+        }
+        exts.data[exts.count].allocate_naive(use_game_allocator);
+        ++exts.count;
+    } else
+#endif
     // Allocate a completely new array if the current one is null or empty
     if (view_extensions.extensions.data == nullptr || view_extensions.extensions.data[0].reference == nullptr || view_extensions.extensions.count == 0) {
         SPDLOG_INFO("Allocating new view extensions array...");
@@ -32845,8 +32956,13 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (auto* draw = quad::draw; draw && draw->building()) {
-        if (!draw->claim(draw->rects, index)) { return; }
-        const auto& rect = draw->scene.layout[index];
+        const auto slot = draw->ordinal(index);
+        if (!draw->claim(draw->rects, slot)) { return; }
+        if (draw->adapter->legacy_passes()) {
+            // The unmodified UE4 device supplies the pass to AdjustViewRect.
+            if (draw->passes != (1u << slot)-1 || !draw->claim(draw->passes,slot)) { draw->failed = true; return; }
+        }
+        const auto& rect = draw->scene.layout[slot];
         if (!x || !y || !w || !h || g_hook->m_skip_next_adjust_view_rect ||
             g_hook->m_skip_next_adjust_view_rect_count > 0) { draw->failed = true; return; }
         *x = int32_t(rect.x); *y = int32_t(rect.y);
@@ -32938,19 +33054,16 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     auto* const qdraw = quad::draw && quad::draw->building() ? quad::draw : nullptr;
     if (qdraw) {
-        if (!qdraw->claim(qdraw->offsets, view_index) || !view_rotation || !view_location) { qdraw->failed = true; return; }
-        std::array<double,6> input{};
-        std::memcpy(input.data(), view_rotation, 3*sizeof(double));
-        std::memcpy(input.data()+3, view_location, 3*sizeof(double));
-        if (view_index >= 2) {
-            const auto eye = view_index-2;
+        const auto slot = qdraw->ordinal(view_index);
+        if (!qdraw->claim(qdraw->offsets, slot) || !view_rotation || !view_location) { qdraw->failed = true; return; }
+        const auto input = qdraw->pose(view_rotation,view_location);
+        if (slot >= 2) {
+            const auto eye = slot-2;
             if (!(qdraw->offsets & (1u << eye)) || input != qdraw->before[eye]) { qdraw->failed = true; return; }
-            const auto& anchor = qdraw->after[eye];
-            std::memcpy(view_rotation, anchor.data(), 3*sizeof(double));
-            std::memcpy(view_location, anchor.data()+3, 3*sizeof(double));
+            qdraw->apply_pose(eye,view_rotation,view_location);
             return;
         }
-        qdraw->before[view_index] = input;
+        qdraw->before[slot] = input;
     }
 #endif
     static bool index_starts_from_one = true;
@@ -33309,9 +33422,8 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         if (qdraw) {
-            auto& anchor = qdraw->after[view_index];
-            std::memcpy(anchor.data(), view_rotation, 3*sizeof(double));
-            std::memcpy(anchor.data()+3, view_location, 3*sizeof(double));
+            auto& anchor = qdraw->after[qdraw->ordinal(view_index)];
+            anchor = qdraw->pose(view_rotation,view_location);
             if (!std::all_of(anchor.begin(), anchor.end(), [](double n) { return std::isfinite(n); })) { qdraw->failed = true; }
         }
 #endif
@@ -33354,13 +33466,13 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (auto* draw = quad::draw; draw && draw->building()) {
         if (!out) { draw->failed = true; return nullptr; }
-        const bool valid_index = draw->claim(draw->projections, view_index);
+        const auto slot = draw->ordinal(view_index);
+        const bool valid_index = draw->claim(draw->projections, slot);
         if (draw->near_plane == 0) { draw->near_plane = VR::get()->m_nearz; }
-        const auto matrix = valid_index ? quad::projection(draw->scene.sample.stage[view_index].fov, draw->near_plane) : std::nullopt;
+        const auto matrix = valid_index ? quad::projection(draw->scene.sample.stage[slot].fov, draw->near_plane) : std::nullopt;
         if (matrix) {
             static_assert(sizeof(Matrix4x4d) == sizeof(quad::Matrix));
-            draw->matrices[view_index] = *matrix;
-            std::memcpy(out, matrix->data(), sizeof(quad::Matrix));
+            draw->apply_projection(slot,*matrix,out);
             return out;
         }
         draw->failed = true;
@@ -33801,6 +33913,19 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (is_stereo_enabled && quad::draw && reinterpret_cast<uintptr_t>(_ReturnAddress()) ==
         reinterpret_cast<uintptr_t>(utility::get_executable()) + quad::draw->adapter->count_return_rva) {
+        if (quad::draw->adapter->legacy_passes()) {
+            const bool valid = quad::verified_legacy_device(reinterpret_cast<uintptr_t>(stereo));
+            if (valid && quad::draw->accept_dormant_count()) {
+                // The second iteration keeps its normal count; the engine's
+                // zero-area check returns before requesting any histories.
+                return 2;
+            }
+            if (!valid || quad::draw->counted) {
+                quad::draw->failed = true;
+                quad::draw->trial = false;
+                return 2;
+            }
+        }
         if (quad::draw->counted) { quad::draw->failed = true; }
         quad::draw->counted = true;
         if (quad::draw->trial) { return 4; }
@@ -42881,6 +43006,9 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         rtm->ui_target = out.texture;
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    rtm->observe_quad_legacy_ui(out.texture);
+#endif
     if (out.texture == nullptr) {
         SPDLOG_ERROR("Failed to create UI texture!");
     } else {
@@ -44172,6 +44300,9 @@ void VRRenderTargetManager_Base::invalidate_resolution_dependent_targets() {
     last_height = 0;
     wants_depth_reallocate = true;
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    observe_quad_legacy_ui(nullptr);
+#endif
     ui_target = nullptr;
     if (ue58_ui_initialization_enabled.load(std::memory_order_acquire)) {
         // OpenXR eye scale does not change Glory's window-sized Slate
