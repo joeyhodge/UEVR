@@ -7,6 +7,9 @@
 #include <spdlog/spdlog.h>
 #include <utility/Logging.hpp>
 #include <Windows.h>
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#include <intrin.h>
+#endif
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -36,6 +39,9 @@ struct State {
 State& state() { static auto* value=new State; return *value; }
 std::atomic<uint64_t> movie_revision{1};
 thread_local uintptr_t present_viewport{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+thread_local uintptr_t present_origin{};
+#endif
 uint64_t clock_ms() { return GetTickCount64(); }
 
 // Leaf guards contain no C++ objects requiring unwinding. A failed observation
@@ -198,8 +204,18 @@ void* draw_hook(void* self, void* out, void* graph, void* view, void* inputs) {
     return result;
 }
 int32_t present_hook(void* viewport, int32_t interval) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // Once installed, the hook stays in the call chain even when the option
+    // is turned off. Keep forwarding identity separate from movie permission.
+    struct Forward {
+        uintptr_t saved_viewport, saved_origin;
+        ~Forward() { present_viewport=saved_viewport; present_origin=saved_origin; }
+    } forward{present_viewport,present_origin};
+    present_origin=present_viewport ? 0 : reinterpret_cast<uintptr_t>(_ReturnAddress());
+#else
     if (!state().enabled.load(std::memory_order_acquire) || state().stopping.load()) { return state().present.unsafe_call<int32_t>(viewport,interval); }
     struct Restore { uintptr_t previous; ~Restore() { present_viewport=previous; } } restore{present_viewport};
+#endif
     present_viewport=reinterpret_cast<uintptr_t>(viewport);
     // The original Present may wait in the runtime; do not hold a hook mutex
     // across it. This hook's trampoline is never reset during the game.
@@ -253,6 +269,13 @@ bool install() {
     return true;
 }
 }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+uintptr_t engine_present_caller(IDXGISwapChain* swapchain) noexcept {
+    if (!present_origin || !present_viewport || !swapchain ||
+        load<IDXGISwapChain*>(present_viewport+0x60) != swapchain) { return 0; }
+    return present_origin;
+}
+#endif
 void update(Scope scope, sdk::UObject* world) {
     auto& s=state();
     std::scoped_lock control{s.control_mutex};

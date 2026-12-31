@@ -38,6 +38,9 @@
 #include "UE60TargetRecovery.hpp"
 
 class VR;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+namespace uevr::quadview { struct DesktopMirror; struct NativeCopy; }
+#endif
 namespace uevr::dispatch_movie { struct Frame; }
 namespace runtimes { struct OpenXR; }
 namespace render {
@@ -157,15 +160,38 @@ private:
         std::optional<DirectX::SpriteBatchPipelineStateDescription> pd = std::nullopt
     );
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    struct QuadDesktop {
+        const uevr::quadview::DesktopMirror& receipt;
+        uevr::desktop_spectator::Rect region;
+        unsigned eye;
+        bool composited{};
+    };
+#endif
     bool draw_spectator_view(
         d3d12::CommandContext& commands,
         bool is_right_eye_frame,
         d3d12::TextureContext& game_tex,
         uevr::desktop_spectator::Source scene,
         d3d12::TextureContext* ui_tex_override = nullptr,
-        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt);
+        std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        , QuadDesktop* desktop = nullptr
+#endif
+    );
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    struct QuadSlateCopy;
+    bool stage_quad_movie(d3d12::CommandContext& commands, const uevr::dispatch_movie::Frame& movie,
+        D3D12_RESOURCE_STATES source_state);
+    void draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror, uevr::desktop_spectator::Eye eye,
+        d3d12::TextureContext& empty_ui, D3D12_RESOURCE_STATES handoff, const QuadSlateCopy& slate);
+#endif
     void release_retired_spectator_capture_reads();
-    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source);
+    bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        , const d3d12::TextureContext* slate = nullptr, bool composite = false
+#endif
+    );
 
     void draw_spectator_view(
         ID3D12GraphicsCommandList* command_list,
@@ -278,10 +304,28 @@ private:
         ComPtr<ID3D12Fence> fence{};
         ComPtr<ID3D12Resource> source{};
         ComPtr<ID3D12DescriptorHeap> srv{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        ComPtr<ID3D12Resource> slate{};
+        ComPtr<ID3D12DescriptorHeap> slate_srv{}, source_rtv{};
+        ComPtr<ID3D12RootSignature> mirror_root{};
+        ComPtr<ID3D12PipelineState> mirror_pipeline{};
+#endif
         uint64_t completion{};
     };
     // Keep pending reads alive until after the command contexts are destroyed.
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // A Full movie mirror can have a Slate copy, a movie copy and a
+    // desktop read in flight on each presentation.
+    std::array<SpectatorCaptureRead, 12> m_spectator_capture_reads{};
+    d3d12::TextureContext m_quad_movie{};
+    ComPtr<ID3D12CommandQueue> m_quad_movie_queue{};
+    uint64_t m_quad_movie_extent{}, m_quad_movie_revision{};
+    d3d12::TextureContext m_quad_slate{};
+    ComPtr<ID3D12CommandQueue> m_quad_slate_queue{};
+    uint64_t m_quad_slate_extent{};
+#else
     std::array<SpectatorCaptureRead, 8> m_spectator_capture_reads{};
+#endif
     ComPtr<ID3D12Resource> m_prev_backbuffer{};
     std::array<d3d12::CommandContext, 3> m_generic_commands{};
     std::chrono::steady_clock::time_point m_last_on_frame{};
@@ -396,6 +440,11 @@ private:
 
     std::unique_ptr<DirectX::DX12::GraphicsMemory> m_graphics_memory{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_backbuffer_batch{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    ComPtr<ID3D12RootSignature> m_quad_mirror_root;
+    ComPtr<ID3D12PipelineState> m_quad_mirror_pipeline;
+    DXGI_FORMAT m_quad_mirror_format{DXGI_FORMAT_UNKNOWN};
+#endif
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_game_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_sw_zero_company_scene_conversion_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_ui_batch_alpha_invert{};
@@ -558,7 +607,14 @@ private:
         }
         std::atomic_bool m_retained_ui_gpu_unproven{};
         bool ensure_dispatch_movie(uint32_t width, uint32_t height, uint64_t epoch);
-        bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame);
+        bool copy_dispatch_movie(const uevr::dispatch_movie::Frame& frame
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            , D3D12Component* mirror = nullptr, uint64_t revision = 0
+#endif
+        );
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        bool copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state);
+#endif
         bool retire_dispatch_movie(bool drain);
         uint64_t dispatch_movie_failed_epoch{};
         void ensure_native_array(bool during_setup = false);
@@ -588,8 +644,13 @@ private:
             std::optional<std::function<void(d3d12::CommandContext&, ID3D12Resource*)>> post_copy_commands = std::nullopt,
             ID3D12Resource* retained_mono_source = nullptr,
             std::shared_ptr<uevr::stalker2_native::PairFrame> retained_stalker_pair = nullptr,
-            const NativeArraySources* retained_native_sources = nullptr,
-            uevr::ue60::GloryFrame* glory = nullptr);
+            const NativeArraySources* retained_native_sources = nullptr
+            , uevr::ue60::GloryFrame* glory = nullptr
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            , uevr::quadview::NativeCopy* native_copy = nullptr
+            , QuadSlateCopy* slate = nullptr
+#endif
+        );
 
         bool copy(uint32_t swapchain_idx, ID3D12Resource* src,
             D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_PRESENT, D3D12_BOX* src_box = nullptr)
@@ -632,6 +693,15 @@ private:
         void process_ui_alpha(uint32_t swapchain_idx, uint32_t texture_index);
 
         struct SwapchainContext {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            struct QuadImages {
+                uevr::dispatch_movie::ImageAccess access;
+                std::vector<ComPtr<ID3D12Resource>> retained;
+                bool used{};
+                bool fault{};
+            };
+            std::unique_ptr<QuadImages> quad;
+#endif
             uevr::dispatch_movie::ImageAccess movie_access;
             // Declared first so command contexts retire before these references are destroyed.
             std::vector<ComPtr<ID3D12Resource>> mono_sources{};

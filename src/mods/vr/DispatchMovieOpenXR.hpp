@@ -103,6 +103,11 @@ inline const XrCompositionLayerQuad* opaque_layer(std::span<XrCompositionLayerBa
 struct Submission {
     uint64_t epoch{}, revision{};
     bool allow_handoff{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // Only the verified UE4 direct-present path issues this session receipt.
+    uint64_t quad_epoch{};
+    const XrCompositionLayerQuad* quad_movie{}; // Borrowed only through this end_frame.
+#endif
 };
 // A value copy of the submitted quad, not a decoder resource or an acquired XR image.
 struct ReleasedMovie {

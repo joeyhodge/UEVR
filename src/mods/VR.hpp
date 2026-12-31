@@ -328,6 +328,42 @@ public:
     runtimes::OpenXR* get_openxr_runtime() const {
         return m_openxr.get();
     }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    bool quad_observing() const { return m_quad_check.load(std::memory_order_acquire); }
+    // A requested profile can be rejected before the layer ever attaches.
+    // Keep those games off the render-thread observer and its runtime lock.
+    bool quad_attached() const { return m_quad_attached.load(std::memory_order_acquire); }
+    // Render confirmation does not need an XR handle or permission to draw.
+    // This immutable owner is published once before m_quad_attached, never
+    // overwritten during live switches, and outlives late render callbacks.
+    std::shared_ptr<uevr::quadview::Session> quad_render_observer() const {
+        return quad_attached() ? m_quad_render_session : nullptr;
+    }
+    const char* quad_blocker() const;
+    void service_quad_switch();
+    void quad_status(const char* reason);
+    template<typename Handle>
+    Handle plugin_openxr_handle(Handle runtimes::OpenXR::*field) const {
+        std::unique_lock guard{m_reinitialize_mtx, std::try_to_lock};
+        if (!guard || !m_openxr) { return {}; }
+        auto& xr = *m_openxr;
+        if (!xr.quad) { return xr.*field; }
+        auto lease = xr.pilot_input();
+        if (!lease || !(xr.*field) || !xr.quad->lend_native_handle()) { return {}; }
+        return xr.*field;
+    }
+    bool quad_active() const { return m_openxr && m_openxr->quad_active(); }
+    // Callbacks retain only the pilot data, never an OpenXR runtime or an
+    // engine object. Don't wait on a restart or hold this lock across UE.
+    std::shared_ptr<uevr::quadview::Session> quad_snapshot(bool& ready, uint64_t* pair_ticket = nullptr) const {
+        std::unique_lock guard{m_reinitialize_mtx, std::try_to_lock};
+        ready = guard.owns_lock() && m_openxr && m_runtime == m_openxr &&
+            m_openxr->ready() && (m_openxr->prediction_scale == 0 ||
+            (m_openxr->quad && m_openxr->quad->native_return.ticket())) && !m_openxr->wants_reinitialize;
+        if (pair_ticket && ready && m_openxr->quad) { *pair_ticket = m_openxr->quad->verified_pair.ticket(); }
+        return ready ? m_openxr->quad : nullptr;
+    }
+#endif
 
     runtimes::OpenVR* get_openvr_runtime() const {
         return m_openvr.get();
@@ -1245,6 +1281,9 @@ private:
             m_d3d11.openxr().destroy_swapchains();
         }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        m_quad_attached.store(false, std::memory_order_release);
+#endif
         m_openxr.reset();
         m_runtime.reset();
         m_runtime = std::make_shared<VRRuntime>();
@@ -1669,6 +1708,13 @@ private:
     std::atomic<const char*> m_mono_status{"Not selected"};
     std::atomic<uint64_t> m_mono_ready_generation{};
     std::atomic<uint64_t> m_mono_main_view_token{}, m_mono_attachment_token{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("OpenXRQuadViewsV1"), false) };
+    const ModToggle::Ptr m_quad_linked_lighting{ ModToggle::create(generate_name("OpenXRQuadLinkedLighting57"), false) };
+    std::atomic<bool> m_quad_check{}, m_quad_attempted{}, m_quad_attached{};
+    std::shared_ptr<uevr::quadview::Session> m_quad_render_session;
+    std::atomic<const char*> m_quad_status{"Waiting for a verified Native stereo viewport"};
+#endif
     const ModCombo::Ptr m_synced_afr_method{ ModCombo::create(generate_name("SyncedSequentialMethod"), s_synced_afr_method_names, 1) };
     const ModToggle::Ptr m_extreme_compat_mode{ ModToggle::create(generate_name("ExtremeCompatibilityMode"), false, true) };
     const ModToggle::Ptr m_uncap_framerate{ ModToggle::create(generate_name("UncapFramerate"), true) };
@@ -2252,6 +2298,10 @@ public:
     VR() {
         m_options = {
             *m_rendering_method,
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            *m_quad_views,
+            *m_quad_linked_lighting,
+#endif
             *m_synced_afr_method,
             *m_extreme_compat_mode,
             *m_uncap_framerate,

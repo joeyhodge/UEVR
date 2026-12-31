@@ -390,6 +390,26 @@ public:
     sdk::FViewport* get_viewport() const {
         return last_viewport;
     }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    sdk::FRenderTarget* verified_quad_viewport() const {
+        if (auto* p = quad_direct_viewport.load(std::memory_order_acquire)) { return p; }
+        return validated_view_family_render_target.load(std::memory_order_acquire);
+    }
+    // Identity only. Never promote a pilot observation to the Native target manager.
+    void observe_quad_direct_viewport(sdk::FRenderTarget* p) {
+        quad_direct_viewport.store(p, std::memory_order_release);
+    }
+    // UE4 creates an independent Slate texture in the stereo allocation
+    // callback. Do not accept a later provider or scene fallback as Slate.
+    void observe_quad_legacy_ui(FRHITexture2D* p) {
+        quad_legacy_ui.store(p, std::memory_order_release);
+    }
+    FRHITexture2D* quad_mirror_ui(bool legacy) {
+        if (!legacy) { return get_dedicated_ui_target(); }
+        auto* created = quad_legacy_ui.load(std::memory_order_acquire);
+        return created && !get_dedicated_ui_target() && created == get_fallback_ui_target_ref() ? created : nullptr;
+    }
+#endif
 
     sdk::FRenderTarget* get_view_family_render_target() const {
         if (auto* const validated = validated_view_family_render_target.load(std::memory_order_acquire);
@@ -583,6 +603,10 @@ protected:
     uint64_t in_flight_dedicated_ui_generation{0};
     sdk::FViewport* last_viewport{nullptr};
     std::atomic<sdk::FRenderTarget*> validated_view_family_render_target{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<sdk::FRenderTarget*> quad_direct_viewport{};
+    std::atomic<FRHITexture2D*> quad_legacy_ui{};
+#endif
     FRHITexture2D* ue58_pending_scene_target{nullptr};
     void* ue58_pending_native_resource{nullptr};
     uint32_t ue58_pending_scene_target_observations{0};
@@ -1792,6 +1816,9 @@ private:
     std::unique_ptr<PointerHook> m_get_view_pass_for_index_hook{};
     std::unique_ptr<PointerHook> m_update_viewport_rhi_hook{};
     std::unique_ptr<PointerHook> m_viewport_get_render_target_texture_hook{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    uintptr_t m_quad_ahud_slot{}; // Installed and checked on the viewport Draw thread.
+#endif
     std::unique_ptr<PointerHook> m_viewport_destructor_hook{};
     std::unique_ptr<PointerHook> m_mib_chase_draw_tile_hook{};
     std::unique_ptr<PointerHook> m_mib_chase_draw_hud_hook{};
@@ -1948,6 +1975,9 @@ private:
     std::atomic<uint64_t> m_daysgone_bend_ui_restore_count{0};
     bool m_attempted_hook_update_viewport_rhi{false};
     bool m_attempted_hook_fsceneview_constructor{false};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<bool> m_quad_exposure_constructor{}; // published before enabling the pilot-only hook
+#endif
     bool m_attempted_hook_dead_island_ue425_compute_light_grid{false};
     bool m_attempted_hook_dead_island_ue425_hair_light_indices{false};
     bool m_attempted_hook_split_fiction_haze_view_builder{false};

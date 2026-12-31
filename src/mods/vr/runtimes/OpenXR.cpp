@@ -31,6 +31,9 @@
 #include "../SteamFrameBindings.hpp"
 #include "../DispatchMovie.hpp"
 #include "../DispatchMovieOpenXR.hpp"
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#include "QuadMedia.hpp"
+#endif
 
 using namespace nlohmann;
 
@@ -455,6 +458,110 @@ void emit_openxr_state_probes(OpenXR* openxr, const char* context) {
 }
 }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+void OpenXR::draw_quad_client() {
+    using namespace uevr::quadview;
+    if (!quad->submits.load() || !ImGui::TreeNode("Embedded Quad Views settings (preview)")) { return; }
+    auto& panel = quad_panel;
+    auto& views = quad->view_changes;
+    const auto epoch = quad->lifecycle.epoch();
+    const auto transact_once = [&](bool write) {
+        // The same order as the session transition. Never wait for Present,
+        // retain the mapping, or send changes for a previous generation.
+        std::unique_lock events{event_mtx, std::try_to_lock};
+        if (!events) { return LayerResult::busy; }
+        std::unique_lock input{quad->change.input_mutex, std::try_to_lock};
+        if (!input || !epoch || panel.epoch != quad->lifecycle.epoch() ||
+            !session_ready || !session || instance != quad->prepared_instance || system != quad->prepared_system ||
+            !quad_active() || quad->suspended.load() || quad->borrowed.load() ||
+            quad->change.phase() != Change::idle || views.pending.load()) { return LayerResult::busy; }
+        panel.last_update = views.updates.load();
+        return layer_settings(panel, write, views.enabled, quad->journal);
+    };
+    if (ImGui::Button("Reload layer settings") || panel.epoch != epoch) {
+        panel = {};
+        panel.epoch = epoch;
+        panel.result = transact_once(false);
+    }
+    if (panel.prior) {
+        ImGui::TextWrapped("Fixed focus. Changes last for this OpenXR instance. Rendered sizes are shown separately.");
+        auto& s = panel.edit;
+        ImGui::BeginDisabled(!views.enabled);
+        ImGui::SliderFloat("Wide density", &s.wide, .1f, 2.f, "%.2fx");
+        ImGui::SliderFloat("Focus density", &s.focus, .1f, 2.f, "%.2fx");
+        ImGui::SliderFloat("Focus width", &s.horizontal, .1f, .9f, "%.2f");
+        ImGui::SliderFloat("Focus height", &s.vertical, .1f, .9f, "%.2f");
+        ImGui::EndDisabled();
+        ImGui::SliderFloat("Focus Y offset", &s.offset, -.5f, .5f, "%.2f");
+        ImGui::SliderFloat("Focus sharpening", &s.sharpening, 0.f, 1.f, "%.2f");
+        ImGui::Checkbox("Tint focus region", &s.tint);
+        ImGui::BeginDisabled(views.pending.load() || !s.valid() || s == *panel.prior);
+        if (ImGui::Button("Apply layer settings")) { panel.result = transact_once(true); }
+        ImGui::EndDisabled();
+    }
+    switch (panel.result) {
+    case LayerResult::busy: ImGui::TextDisabled("Session busy. Retry when stable."); break;
+    case LayerResult::unavailable: ImGui::TextDisabled("Layer client not available. Reload to retry."); break;
+    case LayerResult::unsupported: ImGui::TextDisabled("Unsupported change. Reload to reset."); break;
+    case LayerResult::stale: ImGui::TextDisabled("Settings changed. Reload before editing."); break;
+    case LayerResult::no_space: ImGui::TextWrapped("Cannot fit these views in the current target. Try lower densities."); break;
+    case LayerResult::requested:
+        if (views.updates.load() == panel.last_update) { ImGui::TextDisabled("Requested. Waiting for a view change event."); }
+        break;
+    case LayerResult::sent: ImGui::TextDisabled("Sent to the layer."); break;
+    default: break;
+    }
+    ImGui::TreePop();
+}
+#endif
+
+void OpenXR::draw_quad_scales() {
+    using namespace uevr::quadview;
+    auto& views = quad->view_changes;
+#if defined(UEVR_QV_CLIENT_PREVIEW)
+    draw_quad_client();
+#endif
+    const bool pending = views.pending.load();
+    if (views.enabled) {
+        ImGui::TextWrapped("Live view sizes are supplied by the OpenXR layer.");
+    } else if (quad->submits.load()) {
+        const auto epoch = quad->lifecycle.epoch();
+        const auto current = views.applied.load();
+        if (quad_edit_epoch != epoch) {
+            quad_edit_epoch = epoch;
+            quad_edit_scale = current;
+        }
+        if (pending) { ImGui::TextDisabled("Waiting for a frame boundary to update the view sizes."); }
+        else { ImGui::TextWrapped("This session: wide %d%%, focus %d%%. Brief pauses possible.", current.wide, current.focus); }
+        ImGui::BeginDisabled(pending);
+        ImGui::SliderInt("Wide scale", &quad_edit_scale.wide, 50, 100, "%d%%");
+        ImGui::SliderInt("Focus scale", &quad_edit_scale.focus, 50, 100, "%d%%");
+        ImGui::BeginDisabled(!quad_edit_scale.valid() || quad_edit_scale == current);
+        if (ImGui::Button("Apply view scales")) { views.request(quad_edit_scale); }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Reset to 100%")) {
+            quad_edit_scale = {};
+            if (current != quad_edit_scale) { views.request(quad_edit_scale); }
+        }
+        ImGui::EndDisabled();
+    }
+    switch (views.result.load()) {
+    case ViewUpdate::no_space:
+        ImGui::TextWrapped("The new views do not fit. Previous sizes retained. Resize the full target in Native.");
+        break;
+    case ViewUpdate::invalid:
+        ImGui::TextWrapped("Could not verify all four sizes. Previous layout retained.");
+        break;
+    case ViewUpdate::busy:
+        ImGui::TextWrapped("Renderer busy. Previous layout retained.");
+        break;
+    default: break;
+    }
+}
+#endif
+
 void OpenXR::on_draw_ui() {
     ImGui::SetNextItemOpen(true, ImGuiCond_Once);
     if (ImGui::TreeNode("OpenXR Options")) {
@@ -464,11 +571,27 @@ void OpenXR::on_draw_ui() {
             this->last_applied_resolution_height = this->get_height();
         }
 
-        if (this->resolution_scale->draw("Resolution Scale")) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        const bool can_resize = !quad || quad->native_controls_available();
+        if (!can_resize) {
+            ImGui::TextDisabled("Resolution Scale: %.3f (full target)", this->last_applied_resolution_scale);
+            if (quad_active() && !quad->suspended.load() && !quad->borrowed.load() &&
+                quad->change.phase() == uevr::quadview::Change::idle) {
+                ImGui::TextWrapped("Resize the full target in Native, then switch back under VR > Unreal.");
+                if (ImGui::Button("Return to Native to resize")) { quad->change.request(false); }
+                else { draw_quad_scales(); }
+            } else {
+                ImGui::TextWrapped("Resolution Scale requires a stable Native session. See VR > Unreal.");
+            }
+        }
+#else
+        constexpr bool can_resize = true;
+#endif
+        if (can_resize && this->resolution_scale->draw("Resolution Scale")) {
             this->resolution_scale_reconfigure_pending = true;
         }
 
-        if (this->resolution_scale_reconfigure_pending && !ImGui::IsItemActive()) {
+        if (can_resize && this->resolution_scale_reconfigure_pending && !ImGui::IsItemActive()) {
             this->resolution_scale_reconfigure_pending = false;
 
             if (auto vr = VR::get(); vr != nullptr) {
@@ -605,6 +728,9 @@ void OpenXR::on_system_properties_acquired(const XrSystemProperties& system_prop
 
 void OpenXR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     for (IModValue& option : this->options) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (&option == resolution_scale.get() && quad && !quad->native_controls_available()) { continue; }
+#endif
         option.config_load(cfg, set_defaults);
     }
     this->guard_native_fix_stereo_submit.store(!set_defaults && cfg.get<bool>(NATIVE_FIX_SUBMIT_GUARD_KEY).value_or(false),
@@ -656,6 +782,15 @@ void OpenXR::on_pre_render_game_thread(uint32_t frame_count) {
         return;
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad_active()) {
+        std::scoped_lock lock{sync_assignment_mtx};
+        auto& pipeline = pipeline_states[frame_count % QUEUE_SIZE];
+        if (pipeline.quad_pose.frame != frame_count) { pipeline.quad_pose = {}; }
+        pipeline.frame_count = frame_count;
+        return;
+    }
+#endif
     this->pipeline_states[frame_count % OpenXR::QUEUE_SIZE].frame_count = frame_count;
 }
 
@@ -790,6 +925,9 @@ void OpenXR::clear_frame_synced(const char* reason) {
 }
 
 VRRuntime::Error OpenXR::refresh_stale_pose_before_submit(uint32_t frame_count, const char* caller) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad_active()) { return VRRuntime::Error::SUCCESS; } // Never relabel the rendered atlas.
+#endif
     ZoneScopedN("OpenXR/Pose refresh");
     if (this->is_everspace2_coherent_submit_active()) {
         SPDLOG_INFO_ONCE(
@@ -1501,6 +1639,12 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
 
         this->frame_state = local_frame_state;
         dune_mono_last_wait = local_frame_state;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (quad_active()) {
+            quad->clock.waited(quad->lifecycle.epoch(),
+                frame_count.value_or(this->last_submit_state.frame_count + 1), local_frame_state);
+        }
+#endif
 
         // Initialize all the existing frame states if they aren't already so we don't get some random error when calling xrEndFrame
         for (auto& pipeline_state : this->pipeline_states) {
@@ -1657,6 +1801,17 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     };
 
     auto& pipeline_state = this->pipeline_states[frame_count % OpenXR::QUEUE_SIZE];
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad_active()) {
+        pipeline_state.quad_pose = {};
+        quad->journal.invalidate_pose();
+        pipeline_state.frame_state = this->frame_state;
+        pipeline_state.frame_state.predictedDisplayTime = quad->clock.predict(quad->lifecycle.epoch(), frame_count);
+        if (pipeline_state.frame_state.predictedDisplayTime <= 1000) {
+            return finish_pose_update(VRRuntime::Error::SUCCESS);
+        }
+    }
+#endif
 
     if (vr->mono_frame_gate_required()) {
         mono_frames[frame_count % QUEUE_SIZE] = {};
@@ -1705,6 +1860,9 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     // before xrWaitFrame has finished on the previous frame
     // This is usually the case *most* of the time, but sometimes the game thread will
     // actually execute after xrWaitFrame has finished, so we don't need to adjust the frame state
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (!quad_active())
+#endif
     if (pipeline_state.prev_frame_count + 1 < frame_count) {
         // Update the main frame state's predicted display time because it's possible that
         // the game thread can run multiple times before xrWaitFrame has finished
@@ -1720,8 +1878,28 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     view_locate_info.displayTime = display_time;
     view_locate_info.space = this->view_space;
 
+    XrResult result{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::optional<uevr::quadview::Sample> quad_sample;
+    if (quad_active()) {
+        auto& sample = quad_sample.emplace();
+        const auto start = std::chrono::steady_clock::now();
+        if (this->views.size() != 2 || this->stage_views.size() != 2 || prediction_scale != 0 ||
+            !uevr::quadview::locate(uevr::quadview::loader(), session, view_space, stage_space, display_time,
+                sample, this->view_state, this->stage_view_state)) {
+            quad->journal.reset();
+            return finish_pose_update(VRRuntime::Error::SUCCESS);
+        }
+        view_locate_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - start}.count();
+        sample.frame = frame_count;
+        sample.epoch = quad->lifecycle.epoch();
+        pipeline_state.frame_count = frame_count;
+        std::copy_n(sample.relative.begin(), 2, this->views.begin());
+        std::copy_n(sample.stage.begin(), 2, this->stage_views.begin());
+    } else {
+#endif
     const auto view_locate_start = std::chrono::steady_clock::now();
-    auto result = UEVR_TRACY_CALL("OpenXR/xrLocateViews", xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data()));
+    result = UEVR_TRACY_CALL("OpenXR/xrLocateViews", xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data()));
     view_locate_ms = std::chrono::duration<double, std::milli>{std::chrono::steady_clock::now() - view_locate_start}.count();
 
     if (result != XR_SUCCESS) {
@@ -1742,6 +1920,9 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         spdlog::error("[VR] xrLocateViews for stage space failed: {}", this->get_result_string(result));
         return finish_pose_update((VRRuntime::Error)result);
     }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    }
+#endif
 
     if (!this->is_everspace2_coherent_submit_active()) {
         pipeline_state.stage_views = this->stage_views;
@@ -1876,6 +2057,17 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         );
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad_sample) {
+        constexpr auto required = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if ((this->view_space_location.locationFlags & required) == required && quad_active()) {
+            pipeline_state.quad_pose = {quad_sample->epoch, quad_sample->frame, quad_sample->time};
+            quad->journal.update(*quad_sample);
+        } else {
+            quad->journal.reset();
+        }
+    }
+#endif
     this->got_first_poses = true;
     this->needs_pose_update = false;
     this->last_successful_pose_update = std::chrono::steady_clock::now();
@@ -1965,6 +2157,12 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             callback(&edb);
         }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (quad && quad->view_changes.enabled && instance == quad->prepared_instance &&
+            system == quad->prepared_system && (quad_active() || quad->change.phase() != uevr::quadview::Change::idle)) {
+            quad->view_changes.observe(edb, system);
+        }
+#endif
         if (bh->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             this->frame_controller_profiles.invalidate();
         }
@@ -1972,6 +2170,13 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
         if (bh->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             std::scoped_lock frame_lock{sync_mtx};
             const auto ev = (XrEventDataSessionStateChanged*)&edb;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (quad && ev->session != session) {
+                edb = {XR_TYPE_EVENT_DATA_BUFFER};
+                result = xrPollEvent(instance, &edb);
+                continue;
+            }
+#endif
             uevr::dispatch_movie::invalidate_presentation();
             last_dispatch_movie={};
             ++native_async_session_generation;
@@ -1980,6 +2185,15 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
 
             spdlog::info("VR: XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {} ({})", (uint32_t)ev->state, this->get_session_state_string(ev->state));
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (quad && ev->state == XR_SESSION_STATE_READY &&
+                (quad->suspended.load() || quad->change.phase() == uevr::quadview::Change::failed)) {
+                // Never begin a partially created session (e.g. attachment failed).
+                edb = {XR_TYPE_EVENT_DATA_BUFFER};
+                result = xrPollEvent(instance, &edb);
+                continue;
+            }
+#endif
             if (ev->state == XR_SESSION_STATE_READY) {
                 spdlog::info("VR: XR_SESSION_STATE_READY");
                 
@@ -1987,9 +2201,29 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                 XrSessionBeginInfo session_begin_info{XR_TYPE_SESSION_BEGIN_INFO};
                 session_begin_info.primaryViewConfigurationType = this->view_config;
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                if (quad) {
+                    const bool arm = quad->candidate && !quad->suspended.load() &&
+                        !VR::get()->quad_blocker() && prediction_scale == 0;
+                    result = quad->lifecycle.begin(uevr::quadview::loader(), session, session_begin_info, arm);
+                    if (result == XR_SUCCESS && !quad_active() &&
+                        quad->change.phase() == uevr::quadview::Change::starting) {
+                        quad->native_return.arm();
+                    }
+                    quad->change.began(result == XR_SUCCESS);
+                    spdlog::info("[QuadViews] Session mode={} result={}", quad_active() ? "quad" : "native", int(result));
+                    if (!quad_active()) {
+                        quad->candidate = false;
+                        VR::get()->quad_status(arm ? "Native: four-view session not admitted" : "Native: checking viewport");
+                    }
+                } else
+#endif
                 result = xrBeginSession(this->session, &session_begin_info);
 
                 if (result != XR_SUCCESS) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                    if (quad) { quad->suspended.store(true); }
+#endif
                     this->error = std::string{"xrBeginSessionFailed: "} + this->get_result_string(result);
                     spdlog::error("VR: xrBeginSession failed: {}", this->get_result_string(result));
                 } else {
@@ -2016,12 +2250,25 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                     synchronize_frame(std::nullopt, SyncFrameCallsite::OpenXRSessionReady);
                 }
             } else if (ev->state == XR_SESSION_STATE_LOSS_PENDING) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                if (quad) { quad->change.fail(); quad->stop(); }
+#endif
                 spdlog::info("VR: XR_SESSION_STATE_LOSS_PENDING");
                 this->wants_reinitialize = true;
             } else if (ev->state == XR_SESSION_STATE_STOPPING) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                if (quad) { quad->stop(); }
+#endif
                 spdlog::info("VR: XR_SESSION_STATE_STOPPING");
 
                 if (this->ready()) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                    if (quad) {
+                        const auto ended = xrEndSession(session);
+                        quad->change.stopped(ended == XR_SUCCESS);
+                        if (ended != XR_SUCCESS) { quad->change.fail(); }
+                    } else
+#endif
                     xrEndSession(this->session);
                     this->session_ready = false;
                     this->clear_frame_synced("session_stopping");
@@ -2047,6 +2294,9 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
                 }
             }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (quad && ev->state == XR_SESSION_STATE_EXITING) { quad->change.exited(); }
+#endif
             if (ev->state == XR_SESSION_STATE_VISIBLE || ev->state == XR_SESSION_STATE_FOCUSED || ev->state == XR_SESSION_STATE_SYNCHRONIZED) {
                 spdlog::info(
                     "[OpenXR] Session transitioned to {}. session_ready={} frame_synced={} frame_began={} got_first_poses={} got_first_valid_poses={}",
@@ -2475,6 +2725,14 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
 
 VRRuntime::Error OpenXR::update_input() {
     std::scoped_lock _{this->event_mtx};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    // The runtime may drop focus immediately on xrRequestExitSession, before
+    // this thread receives the state change. Do not poll the retiring session.
+    if (quad && !quad->change.input_available()) {
+        this->frame_controller_profiles.invalidate();
+        return (VRRuntime::Error)XR_ERROR_SESSION_NOT_READY;
+    }
+#endif
 
     if (!this->ready() || this->session_state != XR_SESSION_STATE_FOCUSED) {
         this->frame_controller_profiles.invalidate();
@@ -2576,17 +2834,28 @@ void OpenXR::destroy() {
     ++native_async_session_generation;
     native_wait_only_handoff.reset();
     if (VR::get()->mono_generation() != 0) { reset_mono_projection_history(); }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad) { quad->stop(); }
+#endif
     if (m_stalker2_pair_pending.load(std::memory_order_acquire)) { set_stalker2_pair_submit(std::nullopt); }
 
     if (this->session != nullptr) {
-        if (this->session_ready) {
+        if (this->session_ready
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            && (!quad || session_state == XR_SESSION_STATE_STOPPING)
+#endif
+        ) {
             xrEndSession(this->session);
         }
 
         xrDestroySession(this->session);
     }
 
-    if (this->instance != nullptr && this->ever_submitted) {
+    if (this->instance != nullptr && (this->ever_submitted
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        || quad
+#endif
+        )) {
         xrDestroyInstance(this->instance);
         this->instance = nullptr;
     }
@@ -2626,6 +2895,9 @@ bool OpenXR::is_everspace2_snapshot_fresh(
 }
 
 bool OpenXR::capture_everspace2_submit_snapshot(uint32_t frame_count, PipelineState& snapshot) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (quad_active()) { return false; }
+#endif
     if (!this->is_everspace2_coherent_submit_active() ||
         this->session == XR_NULL_HANDLE ||
         this->stage_space == XR_NULL_HANDLE ||
@@ -3092,6 +3364,10 @@ std::string OpenXR::get_current_interaction_profile(VRRuntime::Hand hand) const 
 }
 
 XrPath OpenXR::get_current_interaction_profile_path(VRRuntime::Hand hand) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return {}; }
+#endif
     if (hand > VRRuntime::Hand::RIGHT || this->session == XR_NULL_HANDLE) { return XR_NULL_PATH; }
     XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
     if (xrGetCurrentInteractionProfile(this->session, this->hands[hand].path, &state) != XR_SUCCESS) {
@@ -3548,6 +3824,12 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
         }
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    return attach_session_actions();
+}
+
+std::optional<std::string> OpenXR::attach_session_actions() {
+#endif
     // Create the action spaces for each hand
     // Grip space
     for (auto i = 0; i < 2; ++i) {
@@ -3592,6 +3874,10 @@ std::optional<std::string> OpenXR::initialize_actions(const std::string& json_st
 }
 
 bool OpenXR::is_action_active(XrAction action, VRRuntime::Hand hand) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return {}; }
+#endif
     if (hand > VRRuntime::Hand::RIGHT) {
         return false;
     }
@@ -3632,6 +3918,10 @@ bool OpenXR::is_action_active(XrAction action, VRRuntime::Hand hand) const {
 }
 
 bool OpenXR::is_action_active(std::string_view action_name, VRRuntime::Hand hand) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return {}; }
+#endif
     if (!this->action_set.action_map.contains(action_name.data()) || hand > VRRuntime::Hand::RIGHT) {
         return false;
     }
@@ -3660,6 +3950,10 @@ bool OpenXR::is_action_active(std::string_view action_name, VRRuntime::Hand hand
 }
 
 bool OpenXR::is_action_active_once(std::string_view action_name, VRRuntime::Hand hand) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return {}; }
+#endif
     if (!this->action_set.action_map.contains(action_name.data()) || hand > VRRuntime::Hand::RIGHT) {
         return false;
     }
@@ -3688,6 +3982,10 @@ bool OpenXR::is_action_active_once(std::string_view action_name, VRRuntime::Hand
 }
 
 Vector2f OpenXR::get_action_axis(XrAction action, VRRuntime::Hand hand) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return Vector2f{0.0f, 0.0f}; }
+#endif
     XrActionStateGetInfo get_info{XR_TYPE_ACTION_STATE_GET_INFO};
     get_info.action = action;
     get_info.subactionPath = this->hands[hand].path;
@@ -3717,6 +4015,10 @@ std::string OpenXR::translate_openvr_action_name(std::string action_name) const 
 }
 
 Vector2f OpenXR::get_stick_axis(VRRuntime::Hand hand_idx) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return Vector2f{0.0f, 0.0f}; }
+#endif
     if (hand_idx != VRRuntime::Hand::LEFT && hand_idx != VRRuntime::Hand::RIGHT) {
         return Vector2f{};
     }
@@ -3780,6 +4082,10 @@ Vector2f OpenXR::get_right_stick_axis() const {
 }
 
 void OpenXR::trigger_haptic_vibration(float duration, float frequency, float amplitude, VRRuntime::Hand source) const {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    auto lease = pilot_input();
+    if (!lease) { return; }
+#endif
     if (!this->action_set.action_map.contains("haptic")) {
         return;
     }
@@ -4229,10 +4535,16 @@ bool OpenXR::can_bridge_glory(const uevr::ue60::GloryFrame& next) {
 }
 
 XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth,
-    uevr::ui_composition::Compositor* ui_composition, PackedStereoSubmission* packed_stereo,
-    uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene,
-    const uevr::ue60::GloryFrame* glory) {
+    uevr::ui_composition::Compositor* ui_composition, PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    , uevr::quadview::DesktopMirror* mirror, const uevr::quadview::NativeCopy* native_copy
+#endif
+    , const uevr::ue60::GloryFrame* glory
+) {
     ZoneScopedN("OpenXR/End frame and layers");
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (mirror) { *mirror = {}; }
+#endif
     std::scoped_lock _{sync_mtx};
     if (packed_stereo) { packed_stereo->submitted = false; }
     if (native_wait_only_handoff.faulted()) { last_dispatch_movie={}; return XR_ERROR_SESSION_NOT_READY; }
@@ -4259,7 +4571,20 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     auto vr = VR::get();
     const auto is_afr = vr->is_using_afr();
     const bool mono = vr->is_using_mono();
-    const bool movie_eligible=!omit_native_fix_scene &&
+    bool allow_movie = !omit_native_fix_scene;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    const bool use_quad = quad_active();
+    const auto quad_media_ready = [&] {
+        return use_quad && dispatch_movie.quad_epoch && uevr::quadview::media_session(
+            dispatch_movie.quad_epoch, quad->lifecycle.epoch(),
+            quad->submits.load() && quad->change.phase() == uevr::quadview::Change::idle,
+            frame_state.shouldRender == XR_TRUE && session_state == XR_SESSION_STATE_FOCUSED,
+            debug_submit_empty_frame->value() || packed_stereo || wants_reinitialize || wants_reset_origin ||
+            quad->suspended.load() || vr->quad_blocker());
+    };
+    if (use_quad) { allow_movie = (dispatch_movie.epoch || last_dispatch_movie.epoch) && quad_media_ready(); }
+#endif
+    const bool movie_eligible=allow_movie &&
         (dispatch_movie.epoch || (dispatch_movie.allow_handoff && last_dispatch_movie.epoch)) &&
         !is_afr && !mono && !vr->is_dibr_rendering_method_selected() &&
         !vr->is_stereo_emulation_enabled() && !vr->is_mono_transition_pending() &&
@@ -4272,8 +4597,19 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const auto movie=uevr::dispatch_movie::read();
         if (movie && movie->epoch == dispatch_movie.epoch && image != swapchains.end() &&
             image->second.width == movie->width && image->second.height == movie->height) {
-            fresh_movie=uevr::dispatch_movie::opaque_layer(quad_layers,stage_space,image->second.handle,
-                image->second.width,image->second.height);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (use_quad) {
+                const auto* candidate = dispatch_movie.quad_movie;
+                if (candidate && uevr::dispatch_movie::opaque_quad(*candidate,stage_space,image->second.handle,
+                        image->second.width,image->second.height)) {
+                    fresh_movie = candidate;
+                }
+            } else
+#endif
+            {
+                fresh_movie=uevr::dispatch_movie::opaque_layer(quad_layers,stage_space,image->second.handle,
+                    image->second.width,image->second.height);
+            }
         }
     }
     bool movie_override=fresh_movie != nullptr;
@@ -4328,6 +4664,15 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         has_depth = has_depth && this->swapchains.contains((uint32_t)OpenXR::SwapchainIndex::DEPTH);
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::optional<uint32_t> quad_frame;
+    if (use_quad) {
+        std::scoped_lock lock{sync_assignment_mtx};
+        if (has_render_frame_count) { quad_frame = internal_render_frame_count; }
+        omit_native_fix_scene = true;
+        has_depth = false;
+    }
+#endif
     const auto submit_state = this->get_submit_state();
     const auto& pipelined_stage_views = submit_state.stage_views;
     const auto& pipelined_frame_state = submit_state.frame_state;
@@ -4365,7 +4710,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     const bool keep_glory_pair = bridge_requested && glory_route && can_bridge_glory(*glory);
     if (bridge_requested && !keep_glory_pair) { omit_native_fix_scene = true; }
     if (glory_receipt.wait) { glory_receipt = {}; }
-    const bool keep_independent_ui = omit_native_fix_scene && !debug_submit_empty &&
+    const bool keep_independent_ui =
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        !use_quad &&
+#endif
+        omit_native_fix_scene && !debug_submit_empty &&
         pipelined_frame_state.shouldRender == XR_TRUE && pipelined_stage_views.size() == 2;
 
     if (pipelined_stage_views.empty()) {
@@ -4422,6 +4771,16 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             pipelined_stage_views.size() != 2) { return false; }
         const auto scene = swapchains.find((uint32_t)SwapchainIndex::DOUBLE_WIDE);
         return scene != swapchains.end() && scene->second.handle == packed_stereo->color_swapchain;
+    };
+    const auto can_hold_movie = [&] {
+        if (!movie_eligible || !dispatch_movie.allow_handoff || dispatch_movie.epoch ||
+            session_state != XR_SESSION_STATE_FOCUSED || wants_reinitialize || wants_reset_origin) { return false; }
+        const auto image=swapchains.find(movie_index);
+        const auto revision=uevr::dispatch_movie::presentation_revision();
+        return image != swapchains.end() && last_dispatch_movie.matches(session,stage_space,image->second.handle,
+            image->second.width,image->second.height,revision) &&
+            uevr::dispatch_movie::handoff_current(last_dispatch_movie.epoch,last_dispatch_movie.submitted_ms) &&
+            revision == uevr::dispatch_movie::presentation_revision();
     };
     if (!omit_native_fix_scene && packed_scene_matches() && !debug_submit_empty && (!stalker_pair || stalker_pair->scene_available) && pipelined_frame_state.shouldRender == XR_TRUE && !pipelined_stage_views.empty() &&
         (!mono || (mono_projection && mono_crops[0] && mono_crops[1]))) {
@@ -4524,19 +4883,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         layer.views = projection_layer_views.data();
         layer.layerFlags = 0;
 
-        if (movie_eligible && dispatch_movie.allow_handoff && !dispatch_movie.epoch &&
-            session_state == XR_SESSION_STATE_FOCUSED && !wants_reinitialize && !wants_reset_origin) {
-            const auto image=swapchains.find(movie_index);
-            const auto revision=uevr::dispatch_movie::presentation_revision();
-            if (image != swapchains.end() && last_dispatch_movie.matches(session,stage_space,image->second.handle,
-                    image->second.width,image->second.height,revision) &&
-                uevr::dispatch_movie::handoff_current(last_dispatch_movie.epoch,last_dispatch_movie.submitted_ms) &&
-                revision == uevr::dispatch_movie::presentation_revision()) {
-                // OpenXR uses the last released image. No acquire, wait or game texture is needed here.
-                layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_dispatch_movie.quad));
-                ui_composition=nullptr;
-                movie_override=held_movie=true;
-            }
+        if (can_hold_movie()) {
+            // OpenXR uses the last released image. No acquire, wait or game texture is needed here.
+            layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_dispatch_movie.quad));
+            ui_composition=nullptr;
+            movie_override=held_movie=true;
         }
 
         if (should_push_dummy && !movie_override) {
@@ -4592,6 +4943,69 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     XrFrameEndInfo frame_end_info{XR_TYPE_FRAME_END_INFO};
     frame_end_info.displayTime = pipelined_frame_state.predictedDisplayTime != 0 ? pipelined_frame_state.predictedDisplayTime : this->frame_state.predictedDisplayTime;
     frame_end_info.environmentBlendMode = this->blend_mode;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::optional<uevr::quadview::Projection> quad_projection;
+    bool startup_echo{}, planar_echo{};
+    bool sent_projection{};
+    XrTime quad_confirmed_at{};
+    if (use_quad) {
+        layers.clear();
+        const auto it = swapchains.find(uint32_t(SwapchainIndex::DOUBLE_WIDE));
+        const auto handle = it == swapchains.end() ? XR_NULL_HANDLE : it->second.handle;
+        const auto& stamp = submit_state.quad_pose;
+        using Route = uevr::quadview::PoseStamp::Route;
+        const auto route = quad_frame && *quad_frame == submit_state.frame_count
+            ? stamp.route(quad->lifecycle.epoch(), *quad_frame, frame_state) : Route::reject;
+        if (route == Route::locate_again) { quad_confirmed_at = frame_state.predictedDisplayTime; }
+        const bool can_draw = !debug_submit_empty && !vr->quad_blocker() && !quad->suspended.load() &&
+            !packed_stereo && pipelined_frame_state.shouldRender == XR_TRUE && frame_state.shouldRender == XR_TRUE;
+        const bool drawable = route != Route::reject && can_draw;
+        const bool check_startup = !quad->recovery.startup_complete && quad_frame &&
+            *quad_frame == submit_state.frame_count;
+        const bool projected = quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
+                submit_state.frame_count, stamp.time, stage_space, handle, drawable, mirror,
+                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at);
+        // Retire the scene ticket even for a movie. Never submit the game's
+        // post-process projection behind the same opaque movie a second time.
+        const auto movie = movie_eligible ? swapchains.find(movie_index) : swapchains.end();
+        const auto reserved = movie != swapchains.end() ? movie->second.handle : XR_NULL_HANDLE;
+        const bool media_ready = can_draw && movie_eligible && reserved && quad_media_ready();
+        held_movie = media_ready && can_hold_movie();
+        if (!media_ready || !fresh_movie || fresh_movie->subImage.swapchain != reserved ||
+            dispatch_movie.revision != uevr::dispatch_movie::presentation_revision()) {
+            fresh_movie = nullptr;
+        }
+        movie_override = held_movie || fresh_movie;
+        sent_projection = projected && !movie_override;
+        uevr::quadview::compose(layers, quad_layers, projected ? &quad_projection->layer : nullptr,
+            reserved, held_movie ? &last_dispatch_movie.quad : fresh_movie);
+        if (movie_override) {
+            frame_end_info.displayTime = frame_state.predictedDisplayTime;
+            if (mirror) {
+                *mirror = {};
+                if (quad_frame && *quad_frame == submit_state.frame_count) {
+                    mirror->epoch = dispatch_movie.quad_epoch;
+                    mirror->frame = *quad_frame;
+                    mirror->movie_revision = held_movie ? last_dispatch_movie.revision : dispatch_movie.revision;
+                }
+            }
+        } else if (projected) {
+            frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
+        } else {
+            // A late display prediction can withhold a valid UE4 frame from
+            // the headset. Mirror only this frame's complete render echo.
+            if (mirror && can_draw && route != Route::original && quad_frame && *quad_frame == submit_state.frame_count &&
+                dispatch_movie.quad_epoch && dispatch_movie.quad_epoch == quad->lifecycle.epoch()) {
+                *mirror = quad->journal.desktop_only(dispatch_movie.quad_epoch, *quad_frame, stamp.time, stage_space);
+            }
+            ++quad->withheld;
+            SPDLOG_INFO_EVERY_N_SEC(1,"[QuadViews] Withheld projection: submitted={} withheld={} render={} frame={} drawable={} age={} period={}",
+                quad->submits.load(), quad->withheld.load(), quad_frame.value_or(0), submit_state.frame_count, drawable,
+                frame_state.predictedDisplayTime - stamp.time, frame_state.predictedDisplayPeriod);
+            frame_end_info.displayTime = frame_state.predictedDisplayTime;
+        }
+    }
+#endif
     frame_end_info.layerCount = (uint32_t)layers.size();
     frame_end_info.layers = layers.data();
 
@@ -4641,6 +5055,31 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         SPDLOG_INFO_EVERY_N_SEC(2, "[UE6][Glory] Kept the last complete stereo projection across a Native Fix switch");
     }
     if (dimmed) { projection_layer_cache.front().next=nullptr; }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (use_quad) {
+        const bool submitted = sent_projection && result == XR_SUCCESS;
+        const bool sent_movie = movie_override && !layers.empty() && result == XR_SUCCESS;
+        if (result != XR_SUCCESS && mirror) { *mirror = {}; }
+        if (sent_movie) { ++quad->movies; }
+        if (submitted && quad_confirmed_at) {
+            ++quad->reconfirmed;
+            SPDLOG_INFO_EVERY_N_SEC(4,"[QuadViews] Reconfirmed all four views at display time: count={}",
+                quad->reconfirmed.load());
+        }
+        if (submitted && ++quad->submits == 1) {
+            SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
+        }
+        const bool timed_out = quad->recovery.failed(!sent_movie && frame_state.shouldRender == XR_TRUE, submitted,
+            frame_state.predictedDisplayTime, startup_echo, planar_echo);
+        if (timed_out || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
+            if (quad->change.request(false)) {
+                quad->missed_deadline.store(timed_out);
+                SPDLOG_WARN("[QuadViews] Ending trial: submitted={} withheld={} result={}",
+                    quad->submits.load(), quad->withheld.load(), int(result));
+            }
+        }
+    }
+#endif
     pacing_end.finish(static_cast<int32_t>(result));
     if (keep_independent_ui && result == XR_SUCCESS) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4658,6 +5097,14 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         }
     }
     uevr::dispatch_movie::note_submission(movie_override,movie_presented);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (native_copy && quad && !quad_active() && projection_layer_cache.size() == 1 &&
+        projection_layer_views.size() == 2 && projection_layer_cache.front().views == projection_layer_views.data()) {
+        if (native_copy->confirm(quad->verified_pair, result, projection_layer_cache.front(), layers)) {
+            vr->quad_status("Native stereo submission verified. Ready to switch to Quad.");
+        }
+    }
+#endif
     if (packed_stereo) {
         packed_stereo->submitted = result == XR_SUCCESS && !projection_layer_cache.empty() &&
             projection_layer_views.size() == 2 &&

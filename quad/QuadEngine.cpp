@@ -1,0 +1,202 @@
+#include <Windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+
+#include <sdk/DiscoveryMemory.hpp>
+#include <sdk/CVar.hpp>
+#include <sdk/UE59ViewLayout.hpp>
+#include <sdk/Utility.hpp>
+#include <utility/Module.hpp>
+
+#include "QuadEngine.hpp"
+#include "mods/vr/UE584Development.hpp"
+#include "QuadImage.hpp"
+#include "Quad57.hpp"
+#include "Quad427.hpp"
+
+namespace uevr::quadview {
+bool install_planar_adapter(const EngineAdapter& adapter);
+bool prepare_linked57(const EngineAdapter& adapter);
+namespace {
+
+constexpr EngineAdapter stock_development{
+    .image = Image::development58,
+    .count_return_rva = 0x54d19d4,
+    .view_constructor_rva = 0x5e36770,
+    .viewport_subobject = 0x28,
+    .screen_percentage = 0x178,
+    .family_offset = 0x8,
+    .state_offset = 0x10,
+    .eye_offset = ue58_native::eye_index_offset,
+    .pass_offset = ue58_native::pass_offset,
+    .unconstrained_offset = ue58_native::unconstrained_offset,
+    .constrained_offset = ue58_native::constrained_offset,
+    .projection_offset = 0xdb0,
+    // FViewMatrices::ViewOrigin, not the unshifted FSceneView::ViewLocation.
+    .origin_offset = 0x3c0 + 0x898,
+    .primary_pass = 1,
+    .secondary_pass = 2,
+};
+
+constexpr EngineAdapter development59{
+    .image = Image::development59,
+    .count_return_rva = 0x5341454,
+    .view_constructor_rva = 0x5bed470,
+    .viewport_subobject = 0x28,
+    .screen_percentage = 0x178,
+    .family_offset = 0x8,
+    .state_offset = 0x10,
+    .eye_offset = sdk::ue59::view_layout.eye,
+    .pass_offset = sdk::ue59::view_layout.pass,
+    .unconstrained_offset = sdk::ue59::view_layout.unconstrained,
+    .constrained_offset = sdk::ue59::view_layout.constrained,
+    .projection_offset = 0xdc0,
+    .origin_offset = 0x3d0 + 0x898,
+    .primary_pass = 1,
+    .secondary_pass = 2,
+};
+
+constexpr auto shipping59 = [] {
+    auto adapter = development59;
+    adapter.image = Image::shipping59;
+    adapter.count_return_rva = 0x2af6d3e;
+    adapter.view_constructor_rva = 0x2f6b5b0;
+    adapter.screen_percentage = 0x168;
+    return adapter;
+}();
+
+const EngineAdapter* reviewed_image() {
+    static const auto file = sdk::get_file_version_info();
+    static const auto* const reviewed = []() -> const EngineAdapter* {
+        const auto image = reinterpret_cast<uintptr_t>(utility::get_executable());
+        const auto memory = sdk::discovery::process_memory();
+        const auto read = [&](uintptr_t address, auto& value) { return memory.load(address, value); };
+        const bool product = shipping427::product_metadata(HIWORD(file.dwFileVersionMS));
+        if (product || version_matches(Image::shipping427,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping427::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); },
+                product ? unwind::Sections::primary_image : unwind::Sections::standard);
+            return result ? &*result : nullptr;
+        }
+        if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                            HIWORD(file.dwFileVersionLS))) {
+            // Cold opt-in discovery only. Never enumerate code or unwind records in Draw or Present.
+            static const auto result = shipping57::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
+            return result ? &*result : nullptr;
+        }
+        if (image_contract::matches_shipping59(image,read)) {
+            return image_contract::shipping_draw59(image,read) ? &shipping59 : nullptr;
+        }
+        const bool newer = image_contract::matches59(image, read);
+        if (!newer && !ue584_development::matches_development_image(image, read)) { return nullptr; }
+        const auto* adapter = newer ? &development59 : &stock_development;
+        // CalcSceneViewInitOptions grows (index + 1 - Num) before indexing
+        // the LocalPlayer view states. Do not borrow a legacy PostInit ABI.
+        constexpr std::array<uint8_t, 32> lazy_growth{
+            0x41, 0x83, 0xff, 0xff, 0x48, 0x8d, 0x96, 0xd8, 0x00, 0x00, 0x00, 0x45, 0x8b, 0xe5,
+            0x48, 0x8d, 0xbe, 0xd0, 0x00, 0x00, 0x00, 0x45, 0x0f, 0x45, 0xe7, 0x41, 0x8b, 0xcc,
+            0x2b, 0x0a, 0xff, 0xc1};
+        std::array<uint8_t, lazy_growth.size()> growth{};
+        constexpr std::array<uint8_t, 10> count_call{0x40, 0x0f, 0xb6, 0xd7, 0x48, 0x8b, 0x01, 0xff, 0x50, 0x20};
+        std::array<uint8_t, count_call.size()> call{};
+        // The Draw anchor can be found before the SDK resolves its secondary
+        // vtable. This binary calls the owner through [this-0x28] in Draw.
+        constexpr std::array<uint8_t,14> dispatch_owner{
+            0x48,0x8b,0x46,0xd8,0x48,0x8d,0x4e,0xd8,0xff,0x90,0x70,0x01,0x00,0x00};
+        std::array<uint8_t,dispatch_owner.size()> owner{};
+        // Both store the driver at +178h. The stack base changed by 16 in 5.9.
+        const bool wide = newer ?
+            image_contract::witness(read,image+0x53408e4,{0x48,0x8d,0x8d,0x50,5,0,0}) &&
+            image_contract::witness(read,image+0x5342393,{0x48,0x89,0x9d,0xc8,6,0,0}) :
+            image_contract::witness(read,image+0x54d0e04,{0x48,0x8d,0x8d,0x40,5,0,0}) &&
+            image_contract::witness(read,image+0x54d290f,{0x48,0x89,0x9d,0xb8,6,0,0});
+        return wide && read(image + (newer ? 0x5340815 : 0x54d0d35), owner) && owner == dispatch_owner &&
+            read(image + (newer ? 0x560d56e : 0x57879ee), growth) && growth == lazy_growth &&
+            read(image + adapter->count_return_rva - count_call.size(), call) && call == count_call ? adapter : nullptr;
+    }();
+    if (!reviewed) { return nullptr; }
+    // Both legacy routes completed their own version and layout proof in
+    // discover(). Product metadata must never authorize any other adapter.
+    if (reviewed->legacy_passes()) { return reviewed; }
+    return version_matches(reviewed->image, HIWORD(file.dwFileVersionMS), LOWORD(file.dwFileVersionMS),
+        HIWORD(file.dwFileVersionLS)) ? reviewed : nullptr;
+}
+
+} // namespace
+
+bool verified_legacy_device(uintptr_t device) {
+    // UEVR shadows the device vtable. Verify the actual, unhooked pass
+    // mapping slots on the device used by this Draw, not a table by name.
+    const auto memory = sdk::discovery::process_memory();
+    uintptr_t table{};
+    shipping427::Mapping live{};
+    if (!memory.load(device,table) || !table || table > UINTPTR_MAX - 80 ||
+        !memory.load(table+5*sizeof(uintptr_t),live)) { return false; }
+    static const auto reviewed = [&]() -> std::optional<shipping427::Mapping> {
+        const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+        const auto size = utility::get_module_size(utility::get_executable()).value_or(0);
+        if (!shipping427::mapping(live,[&](uintptr_t address, auto& bytes) {
+            return address >= base && size >= sizeof(bytes) && address-base <= size-sizeof(bytes) &&
+                sdk::discovery::executable_image(nullptr,address,sizeof(bytes)) && memory.load(address,bytes);
+        })) { return {}; }
+        return live;
+    }();
+    return reviewed && live == *reviewed;
+}
+
+const char* project_blocker(bool request_linked) {
+    // Read-only shader setting. Never change it or infer that an actor is present.
+    const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
+    // Lumen does not require the global clip plane. Only the planar
+    // remapper needs that project's visibility and uniform hooks.
+    const auto* adapter = verified_engine_adapter();
+    if (auto reason = planar_blocker(clip, clip == 1 && adapter && install_planar_adapter(*adapter))) {
+        return reason;
+    }
+    if (request_linked && (!adapter || adapter->image != Image::shipping57 || !prepare_linked57(*adapter))) {
+        return "Native: linked lighting requires a verified UE5.7 Shipping renderer. Disable it and restart.";
+    }
+    return nullptr;
+}
+
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure) {
+    using S = PreviewSetting;
+    const auto check = preview_setting_blocker;
+    if (adapter.legacy_passes()) {
+        if (check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.DefaultFeature.AntiAliasing"))) {
+            return "Native: UE4.27 requires r.DefaultFeature.AntiAliasing=0 or 1";
+        }
+    } else if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
+    if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
+    if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
+    if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
+    const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
+    shared_exposure = adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
+    if (!shared_exposure) {
+        if (auto p = check(S::eye_adaptation, quality)) { return p; }
+    }
+    return check(S::screen_percentage, sdk::get_cvar_float(L"Engine", L"r.ScreenPercentage"));
+}
+
+const EngineAdapter* verified_engine_adapter() {
+    const auto* adapter = reviewed_image();
+    if (!adapter) { return nullptr; }
+    if (adapter->legacy_passes()) { return adapter; }
+    const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+    const auto ctor = base + adapter->view_constructor_rva;
+    const auto memory = sdk::discovery::process_memory();
+    if (adapter->direct.dxgi_return) {
+        return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+            adapter : nullptr;
+    }
+    const bool valid = adapter != &stock_development ?
+        image_contract::constructor59(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) :
+        ue584_development::view_layout(memory, ctor);
+    return valid ? adapter : nullptr;
+}
+
+} // namespace uevr::quadview

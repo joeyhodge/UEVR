@@ -334,8 +334,14 @@ int test_native_frame_adapters() {
             pos = 0;
             while ((pos = code.find(needle, pos)) != std::string::npos) {
                 const auto before = code.substr(pos > 250 ? pos - 250 : 0, pos > 250 ? 250 : pos);
-                const auto after = code.substr(pos, 500);
-                expect(before.find("Stage::submit_attempt") != std::string::npos && after.find("Stage::submit_result") != std::string::npos,
+                // The combined Mono/Quad end_frame call is longer than the stereo-only call.
+                // Inspect the result after the call, never a subsequent attempt's observation.
+                const auto end = code.find(';', pos);
+                const auto after = end == std::string::npos ? std::string{} : code.substr(end + 1, 240);
+                const auto result = after.find("Stage::submit_result");
+                expect(before.find("Stage::submit_attempt") != std::string::npos &&
+                    result != std::string::npos && result < after.find("Stage::submit_attempt") &&
+                    result < after.find(needle),
                     "existing submission calls retain attempt and actual result observations");
                 ++pos; ++submits;
             }
@@ -498,9 +504,12 @@ int test_native_openxr_submit_guard() {
     // follow, not replace, the independent stale-packet omission argument.
     auto call = submit < submit_end && submit_end < retry ? dx12.substr(submit, submit_end - submit) : std::string{};
     std::erase_if(call, [](char c) { return c == ' ' || c == '\r' || c == '\n' || c == '\t'; });
-    const auto guarded_call = call.ends_with(
-        ",nullptr,dispatch_movie,omit_native_fix_scene"
-        ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr");
+    const auto guarded_call = dx12.find("const bool submit_scene_depth = !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&",
+        guard_end) < submit &&
+        call == "vr->m_openxr->end_frame(quad_layers,submit_scene_depth,"
+            "(ui_composition_request&1)?&m_openxr.ui_composition:nullptr,nullptr,dispatch_movie,omit_native_fix_scene"
+            "#ifdefined(UEVR_ENABLE_QUAD_VIEWS),request_mirror?&mirror:nullptr,native_copy.color?&native_copy:nullptr#endif"
+            ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr";
     expect(guard_start != std::string::npos && guard_end != std::string::npos &&
         dx12.find("if (!omit_native_fix_scene) {", guard_start) < guard_end &&
         dx12.find("m_last_native_fix_guarded_serial = stale_native_capture.serial;", guard_start) < guard_end &&
