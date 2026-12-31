@@ -9185,8 +9185,8 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         if (quad_attached()) {
-            ImGui::TextWrapped("Quad Views mirrors one wide eye (Auto: right). Full adds the current game UI when verified. "
-                "The sharper focus region is headset-only.");
+            ImGui::TextWrapped("Quad Views mirrors one eye (Auto: right) with matching focus detail when available. "
+                "Full adds the current game UI when verified.");
         }
 #endif
         }

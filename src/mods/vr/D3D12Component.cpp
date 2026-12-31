@@ -23,6 +23,7 @@
 #include "../VR.hpp"
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include <QuadEngine.hpp>
+#include <QuadMirrorD3D12.hpp>
 #endif
 
 #include <sdk/Utility.hpp>
@@ -6563,7 +6564,7 @@ void D3D12Component::release_retired_spectator_capture_reads() {
 
 bool D3D12Component::retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    , const d3d12::TextureContext* slate
+    , const d3d12::TextureContext* slate, bool composite
 #endif
 ) {
     if (!commands.ready() || commands.waiting_for_fence || commands.fence_value >= UINT64_MAX - 1 ||
@@ -6577,6 +6578,10 @@ bool D3D12Component::retain_spectator_capture_read(const d3d12::CommandContext& 
             read.source = source.texture;
             read.srv = source.srv_heap->Heap();
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+            if (composite) {
+                read.mirror_root = m_quad_mirror_root;
+                read.mirror_pipeline = m_quad_mirror_pipeline;
+            }
             if (slate) {
                 read.slate = slate->texture;
                 read.slate_srv = slate->srv_heap->Heap();
@@ -6632,12 +6637,13 @@ void D3D12Component::draw_quad_spectator(const uevr::quadview::DesktopMirror& mi
     for (auto& commands : m_generic_commands) {
         if (!commands.ready() || !commands.references_retired() || !commands.try_wait() || commands.has_commands) { continue; }
         const auto before = commands.fence_value;
+        QuadDesktop desktop{mirror,region,index};
         if (!draw_spectator_view(commands, true, m_game_tex, spectator::Source::whole, ui,
-                handoff, &region)) { return; }
+                handoff, &desktop)) { return; }
         commands.execute(m_openxr.binding.queue);
         if (uevr::native_array::copy_enqueued(true, commands.ready(), commands.waiting_for_fence, before, commands.fence_value)) {
-            SPDLOG_INFO_EVERY_N_SEC(3, "[QuadViews] Desktop wide eye={} frame={} region=({},{}) {}x{} slate={}",
-                index, mirror.frame, r->x, r->y, r->w, r->h, ui == &m_quad_slate);
+            SPDLOG_INFO_EVERY_N_SEC(3, "[QuadViews] Desktop wide eye={} frame={} region=({},{}) {}x{} slate={} focus={}",
+                index, mirror.frame, r->x, r->y, r->w, r->h, ui == &m_quad_slate, desktop.composited);
         }
         return;
     }
@@ -6652,7 +6658,7 @@ bool D3D12Component::draw_spectator_view(
     d3d12::TextureContext* ui_tex_override,
     std::optional<D3D12_RESOURCE_STATES> scene_state
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    , const uevr::desktop_spectator::Rect* wide_eye
+    , QuadDesktop* desktop
 #endif
 )
 {
@@ -6739,13 +6745,13 @@ bool D3D12Component::draw_spectator_view(
     auto eye = spectator::source_rect(game_desc.Width, game_desc.Height, scene);
     bool retain_read = scene == spectator::Source::native_fix_right;
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    if (wide_eye) {
+    if (desktop) {
         if (!eye || scene != spectator::Source::whole ||
             (scene_state != D3D12_RESOURCE_STATE_PRESENT && scene_state != ENGINE_SRC_COLOR) ||
-            wide_eye->right > eye->right || wide_eye->bottom > eye->bottom ||
+            desktop->region.right > eye->right || desktop->region.bottom > eye->bottom ||
             (has_ui_tex && (&ui_tex != &m_quad_slate || ui_tex.texture.Get() == backbuffer.Get())) ||
             vr->is_using_afr() || !is_right_eye_frame) { return false; }
-        eye = *wide_eye;
+        eye = desktop->region;
         retain_read = true;
     }
 #endif
@@ -6814,10 +6820,18 @@ bool D3D12Component::draw_spectator_view(
         }
     }
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::optional<uevr::quadview::MirrorBlend> blend;
+    if (desktop && m_quad_mirror_root && m_quad_mirror_pipeline && desc.Format == m_quad_mirror_format &&
+        desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == 1 && desc.MipLevels == 1) {
+        blend = desktop->receipt.blend(desktop->eye,
+            {crop->left,crop->top,crop->right-crop->left,crop->bottom-crop->top});
+    }
+#endif
     auto& batch = m_backbuffer_batch;
     if (batch == nullptr || (retain_read && !retain_spectator_capture_read(commands, game_tex
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-        , wide_eye && has_ui_tex ? &ui_tex : nullptr
+        , desktop && has_ui_tex ? &ui_tex : nullptr, blend.has_value()
 #endif
     ))) {
         return false;
@@ -6859,7 +6873,12 @@ bool D3D12Component::draw_spectator_view(
     command_list->RSSetViewports(1, &viewport);
     command_list->RSSetScissorRects(1, &scissor_rect);
 
-    batch->Begin(command_list, DirectX::DX12::SpriteSortMode::SpriteSortMode_Immediate);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (!blend)
+#endif
+    {
+        batch->Begin(command_list, DirectX::DX12::SpriteSortMode::SpriteSortMode_Immediate);
+    }
 
     RECT dest_rect{ 0, 0, (LONG)desc.Width, (LONG)desc.Height };
     const RECT source_rect{(LONG)crop->left, (LONG)crop->top, (LONG)crop->right, (LONG)crop->bottom};
@@ -6885,11 +6904,22 @@ bool D3D12Component::draw_spectator_view(
     render::D3D12Diagnostics::get().record_descriptor_heaps_set("VR::D3D12Component::draw_spectator_view/GameSRV", 1, game_heaps);
     command_list->SetDescriptorHeaps(1, game_heaps);
 
-    batch->Draw(game_tex.get_srv_gpu(),
-        DirectX::XMUINT2{ static_cast<uint32_t>(game_desc.Width), game_desc.Height },
-        dest_rect,
-        &source_rect, 
-        DirectX::Colors::White);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (blend) {
+        uevr::quadview::desktop::record(command_list, m_quad_mirror_root.Get(), m_quad_mirror_pipeline.Get(),
+            game_tex.get_srv_gpu(), *blend);
+        desktop->composited = true;
+        // Restore SpriteBatch state for the independent Slate draw.
+        batch->Begin(command_list, DirectX::DX12::SpriteSortMode::SpriteSortMode_Immediate);
+    } else
+#endif
+    {
+        batch->Draw(game_tex.get_srv_gpu(),
+            DirectX::XMUINT2{ static_cast<uint32_t>(game_desc.Width), game_desc.Height },
+            dest_rect,
+            &source_rect,
+            DirectX::Colors::White);
+    }
 
     bool has_separate_ue58_ui = false;
 
@@ -7241,6 +7271,11 @@ void D3D12Component::on_reset(VR* vr) {
     m_skip_spectator_view_for_volatile_external_rt = false;
     m_shf_scene_mode = ShfSceneMode::Unknown;
     m_backbuffer_batch.reset();
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    m_quad_mirror_root.Reset();
+    m_quad_mirror_pipeline.Reset();
+    m_quad_mirror_format = DXGI_FORMAT_UNKNOWN;
+#endif
     m_game_batch.reset();
     m_sw_zero_company_scene_conversion_batch.reset();
     m_ui_batch_alpha_invert.reset();
@@ -7521,6 +7556,12 @@ bool D3D12Component::setup() {
     m_backbuffer_size[1] = backbuffer_desc.Height;
 
     m_backbuffer_batch = setup_sprite_batch_pso(real_backbuffer_desc.Format);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (vr->quad_attached() && uevr::quadview::desktop::prepare(device,real_backbuffer_desc.Format,
+            m_quad_mirror_root,m_quad_mirror_pipeline)) {
+        m_quad_mirror_format = real_backbuffer_desc.Format;
+    }
+#endif
     m_game_batch = setup_sprite_batch_pso(backbuffer_desc.Format);
 
     if (sdk::get_engine_version().is_validated_ue6() &&

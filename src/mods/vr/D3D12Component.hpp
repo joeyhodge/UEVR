@@ -126,6 +126,14 @@ private:
         std::optional<DirectX::SpriteBatchPipelineStateDescription> pd = std::nullopt
     );
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    struct QuadDesktop {
+        const uevr::quadview::DesktopMirror& receipt;
+        uevr::desktop_spectator::Rect region;
+        unsigned eye;
+        bool composited{};
+    };
+#endif
     bool draw_spectator_view(
         d3d12::CommandContext& commands,
         bool is_right_eye_frame,
@@ -134,7 +142,7 @@ private:
         d3d12::TextureContext* ui_tex_override = nullptr,
         std::optional<D3D12_RESOURCE_STATES> scene_state = std::nullopt
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-        , const uevr::desktop_spectator::Rect* wide_eye = nullptr
+        , QuadDesktop* desktop = nullptr
 #endif
     );
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
@@ -145,7 +153,7 @@ private:
     void release_retired_spectator_capture_reads();
     bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-        , const d3d12::TextureContext* slate = nullptr
+        , const d3d12::TextureContext* slate = nullptr, bool composite = false
 #endif
     );
     bool carry_forward_spectator_backbuffer();
@@ -228,6 +236,8 @@ private:
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         ComPtr<ID3D12Resource> slate{};
         ComPtr<ID3D12DescriptorHeap> slate_srv{}, source_rtv{};
+        ComPtr<ID3D12RootSignature> mirror_root{};
+        ComPtr<ID3D12PipelineState> mirror_pipeline{};
 #endif
         uint64_t completion{};
     };
@@ -321,6 +331,11 @@ private:
 
     std::unique_ptr<DirectX::DX12::GraphicsMemory> m_graphics_memory{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_backbuffer_batch{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    ComPtr<ID3D12RootSignature> m_quad_mirror_root;
+    ComPtr<ID3D12PipelineState> m_quad_mirror_pipeline;
+    DXGI_FORMAT m_quad_mirror_format{DXGI_FORMAT_UNKNOWN};
+#endif
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_game_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_sw_zero_company_scene_conversion_batch{};
     std::unique_ptr<DirectX::DX12::SpriteBatch> m_ui_batch_alpha_invert{};

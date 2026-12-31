@@ -1,6 +1,7 @@
 #pragma once
 
 #include "QuadLayer.hpp"
+#include "QuadMirror.hpp"
 #include "QuadSwitch.hpp"
 #include <algorithm>
 #include <chrono>
@@ -137,6 +138,13 @@ struct DesktopMirror {
     uint64_t epoch{};
     uint32_t frame{};
     std::array<Rect, 2> wide{};
+    std::array<Rect, 2> focus{};
+    std::array<XrFovf, 4> fovs{};
+
+    std::optional<MirrorBlend> blend(unsigned index, Rect crop) const {
+        if (!epoch || !owner.eligible()) { return {}; }
+        return mirror_blend({wide[0],wide[1],focus[0],focus[1]}, fovs, index, crop, owner.width, owner.height);
+    }
 
     std::optional<Rect> eye(uint64_t session, const Target& source, unsigned index) const noexcept {
         if (!epoch || epoch != session || !source.eligible() || source != owner || index >= wide.size() ||
@@ -460,7 +468,9 @@ public:
         if (!assemble(out, scene.sample, scene.packet, scene.observed, ready->proof, chain, consumed)) { return false; }
         if (mirror) {
             const auto& views = scene.packet.expected;
-            *mirror = DesktopMirror{scene.target, epoch, frame, {views[0].rect, views[1].rect}};
+            *mirror = DesktopMirror{scene.target, epoch, frame, {views[0].rect, views[1].rect},
+                                    {views[2].rect, views[3].rect}};
+            for (unsigned i=0;i<4;++i) { mirror->fovs[i] = scene.sample.stage[i].fov; }
         }
         m_last_sample = predicted;
         m_last_time = display;

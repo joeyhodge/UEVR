@@ -985,6 +985,40 @@ void frame_journal() {
     REQUIRE((mirror.eye(s.epoch,target,1) == Rect{769,1,766,708}));
     REQUIRE(!mirror.eye(s.epoch,target,2) && !mirror.eye(s.epoch,target,3));
     REQUIRE(!mirror.eye(s.epoch+1,target,0));
+    // The wide crop is in atlas pixels. Project asymmetric signed tangents
+    // independently of the production matrix calculation, for both eyes.
+    for (unsigned i=0;i<2;++i) {
+        const auto w = mirror.wide[i], f = mirror.focus[i];
+        const Rect crop{w.x+64,w.y+175,640,360};
+        const auto b = mirror.blend(i,crop);
+        REQUIRE(b && f == expected.expected[i+2].rect);
+        REQUIRE(std::abs(b->focus[0]*target.width-f.x)<.001 && std::abs(b->focus[1]*target.height-f.y)<.001);
+        REQUIRE(std::abs(b->wide[0]*target.width-crop.x)<.001 && std::abs(b->wide[1]*target.height-crop.y)<.001);
+        REQUIRE(b->guard[0]*f.w>1 && b->guard[1]*f.h>1 && (1-b->guard[2])*f.w>1 && (1-b->guard[3])*f.h>1);
+        for (double uv : {0.,.2,.5,.8,1.}) {
+            const auto x = std::lerp(std::tan(-.9),std::tan(.8),(64+uv*crop.w)/w.w);
+            const auto y = std::lerp(std::tan(.7),std::tan(-.8),(175+uv*crop.h)/w.h);
+            const auto tx = (x-std::tan(-.2))/(std::tan(.3)-std::tan(-.2));
+            const auto ty = (std::tan(.2)-y)/(std::tan(.2)-std::tan(-.3));
+            REQUIRE(std::abs(tx-(b->transform[0]+uv*b->transform[2]))<1e-5);
+            REQUIRE(std::abs(ty-(b->transform[1]+uv*b->transform[3]))<1e-5);
+        }
+        auto changed = mirror;
+        changed.fovs[i+2] = {.01f,.5f,.4f,-.1f};
+        REQUIRE(changed.blend(i,crop) && changed.blend(i,crop)->transform != b->transform);
+        changed.fovs[i+2].angleRight = std::numeric_limits<float>::quiet_NaN();
+        REQUIRE(!changed.blend(i,crop));
+        changed = mirror;
+        changed.focus[i] = {f.x,f.y,64,64};
+        REQUIRE(!changed.blend(i,crop)); // Lower pixel density than the wide view.
+        changed.focus[i] = mirror.wide[1-i];
+        REQUIRE(!changed.blend(i,crop) && changed.eye(s.epoch,target,i));
+        changed.focus[i] = mirror.focus[1-i];
+        REQUIRE(!changed.blend(i,crop));
+        changed.focus[i] = {UINT32_MAX,0,100,100};
+        REQUIRE(!changed.blend(i,crop));
+        REQUIRE(!mirror.blend(2,crop) && !mirror.blend(i,w) && !mirror.blend(1-i,crop));
+    }
     {
         XrCompositionLayerQuad ui{XR_TYPE_COMPOSITION_LAYER_QUAD};
         ui.eyeVisibility = XR_EYE_VISIBILITY_BOTH;

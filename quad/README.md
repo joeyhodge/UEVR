@@ -69,9 +69,10 @@ actor filters or LOD edits.
   Changing pixel count can briefly stall the engine. It does not change field of view,
   the full target, sharpening, gaze, exposure or the underlying OpenXR session.
 - **Desktop Spectator View** can stay enabled. During Quad, **Desktop Spectator Eye** chooses
-  the left or right wide view (Auto: right), center-cropped to the desktop aspect ratio. This is
-  not the layer's final focus composite. A low wide density can make the desktop softer
-  than the headset. Full overlays a private copy of the matching dedicated Slate image
+  the left or right eye (Auto: right), center-cropped to the desktop aspect ratio. On
+  supported 8-bit or RGB10A2 UNORM backbuffers the same frame's higher-density focus is feathered into
+  that eye. The periphery and fallback use the wide view. This is not a capture of the
+  layer's final output. Full overlays a private copy of the matching dedicated Slate image
   (single BGRA surface up to 16 megapixels). Unverified UI falls back to the scene.
   Scene Only and Off skip that copy. A switch, missing projection, changed source or busy command
   slot can leave the desktop without a mirror for a frame; never fall back to half an atlas.
@@ -248,10 +249,12 @@ submit one four-view projection. No stale, partial, wrapped or repurposed stereo
 The target size stays unchanged; per-view recommendations are fitted into one single-slice atlas.
 This is a correctness experiment, **not a performance claim**.
 
-The desktop mirror uses the frame's accepted wide rectangles on the engine scene, after
-successful submission. It never reads back an XR swapchain image. The desktop read retains
-the engine texture and SRV heap until its own fence retires on the bound queue. It uses the
-existing spectator draw and nonblocking command slots rather than a fifth Unreal view.
+The desktop mirror uses the frame's accepted rectangles and asymmetric FOVs on the engine
+scene after successful submission. The wide crop is mapped through the matching focus
+projection in one scene draw. Missing evidence, lower focus density, unsupported formats
+or an unavailable PSO keep the existing wide-only path. It never reads an XR swapchain
+image after release. The desktop read retains the engine texture, SRV heap and composite
+PSO/root until its own fence retires. No fifth view, readback, additional copy or wait.
 
 Render callbacks confirm a published frame against the session epoch, frame number, viewport,
 scene and target generation. The callback only records that observation; it does not access
