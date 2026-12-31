@@ -46,6 +46,10 @@ actor filters or LOD edits.
   This writes a separate `VR_OpenXRQuadViewsV1` preference. **Do not change**
   `VR_RenderingMethod` to a new number: Native stays 0 for compatibility with earlier builds.
   Other methods, DIBR and Mono never select this pilot.
+- **Linked lighting (UE5.7 Shipping, restart required)** is a separate, default-off
+  preference (`VR_OpenXRQuadLinkedLighting57`). Enable before saving the Native profile if
+  four-view lighting differs from Native. This can improve color and reflections at a
+  substantial GPU cost. If the extra checks fail, disable it and restart for ordinary Quad.
 - Injection starts in ordinary Native. After a verified two-eye draw **and a submitted scene**, use **Switch to Quad Views**
   or **Return to Native** without closing the game or reinjecting. Each direction starts a new
   OpenXR session; expect a brief pause, not a seamless frame. Preparation persists, the live
@@ -187,7 +191,7 @@ offsets there. For 4.27.2, a self-resolve alone is not evidence of SRV access.
 On the verified 5.7 layout, with nonzero eye adaptation, verify the original
 Native pair first. For each Quad family, pass the first wide view's exposure owner
 through Unreal's dedicated InitOptions field during the other three local-view
-constructors. Restore the caller's field immediately. Each view remains primary
+constructors. Restore the caller's field immediately. Each view is constructed as primary
 with a separate temporal state. Reject an existing override, unexpected caller,
 out-of-order view, mismatched family, duplicate state or divergent final owner.
 Other adapters retain the manual exposure requirement. Compare both eyes before,
@@ -197,8 +201,20 @@ does not guarantee matching local exposure, screen-space effects or translucency
 **Lighting:** UE5.7 can disable Lumen in a four-view family. In a comparison scene,
 disabling Lumen in Native reproduced the cooler lighting seen with Quad. The pilot
 does not raise the engine's two-view Lumen limit or change lighting settings.
-Return to Native if the difference is distracting. The desktop mirror shows a
-scaled wide view, not the layer's final high-detail focus composite.
+The optional linked path requires separate evidence for the Shipping renderer
+builder, family copy/destruction, and fork of the fixed 100% screen-percentage
+driver. Observe a real Native pair first. Only during synchronous renderer
+construction, group the four verified views into wide and focus stereo families.
+Each has a primary and secondary eye so UE can share view-dependent shadows
+within that pair. The second family preserves the first one's atlas contents.
+Restore original view ownership, indices, passes and count before returning
+to UE. Only the temporary base family is destroyed; it never owns the views.
+
+Check both renderer-owned copies and require both render callbacks, in order,
+on the same scene, target, generation and frame. Never submit half a pair, issue
+a second pose update, or retry a builder that has already run. The two-view
+families use the normal local planar slots 0 and 1, not the four-view remap below.
+This is not a guarantee that a project uses Lumen or that lighting will be identical.
 
 ### Planar reflections
 
@@ -223,7 +239,7 @@ these overrides or guarantee a seamless composite.
 
 ## Submission contract
 
-Four non-instanced, independent primary views in order: left/right wide, then left/right focus.
+Construct four non-instanced, independent primary views in order: left/right wide, then left/right focus.
 Each uses its own state and projection. The focus pair reuses the physical eye transforms, not
 a second pose update. The viewport must verify identity, rectangles, origins and matrices before
 a frame can be published. A render-thread confirmation, matching resource generation, successful

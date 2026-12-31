@@ -39,6 +39,17 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     return "Native: unknown engine layout";
 }
 
+// The reviewed UE5.7 getter selects the first reference (+8) on the game
+// thread. This is an identity check, not ownership of the pointed-to object.
+struct ViewportHead57 {
+    uintptr_t table{}, texture{};
+
+    constexpr bool ready(uintptr_t scene) const noexcept {
+        return table && texture && texture == scene;
+    }
+};
+static_assert(sizeof(ViewportHead57) == 16);
+
 // These Shipping builds call DXGI directly under FD3D12Viewport::Present
 // after WaitForSubmission, rather than the later dynamic-RHI scheduling gate.
 struct DirectPresent {
@@ -99,7 +110,9 @@ constexpr bool shader_read_handoff(uint32_t access, uint8_t pipelines) {
 // live constructor layout proof. Unknown images must keep the native pair.
 const EngineAdapter* verified_engine_adapter();
 const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure);
-const char* project_blocker();
+enum class Lighting57 { disabled, observing, ready, rejected };
+Lighting57 lighting57() noexcept;
+const char* project_blocker(bool request_linked);
 bool planar_enabled() noexcept;
 bool planar_ready() noexcept;
 bool planar_conflict() noexcept;

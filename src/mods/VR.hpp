@@ -1517,6 +1517,7 @@ private:
     const ModCombo::Ptr m_rendering_method{ ModCombo::create(generate_name("RenderingMethod"), s_rendering_method_names) };
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("OpenXRQuadViewsV1"), false) };
+    const ModToggle::Ptr m_quad_linked_lighting{ ModToggle::create(generate_name("OpenXRQuadLinkedLighting57"), false) };
     std::atomic<bool> m_quad_check{}, m_quad_attempted{}, m_quad_attached{};
     std::shared_ptr<uevr::quadview::Session> m_quad_render_session;
     std::atomic<const char*> m_quad_status{"Waiting for a verified Native stereo viewport"};
@@ -1887,6 +1888,7 @@ public:
             *m_rendering_method,
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
             *m_quad_views,
+            *m_quad_linked_lighting,
 #endif
             *m_synced_afr_method,
             *m_extreme_compat_mode,

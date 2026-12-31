@@ -4,6 +4,7 @@
 #include <cmath>
 #include <memory>
 
+namespace sdk { class FSceneViewFamily; }
 namespace uevr::quadview {
 
 // One ULocalPlayer Draw only. Native is observation-only; a subsequent
@@ -51,6 +52,9 @@ struct Draw {
     ExposureInputs exposure{};
     std::array<uintptr_t,4> source_views{};
     uintptr_t planar_family{};
+    // Game-thread only, valid for a single CreateLinkedSceneRenderers call.
+    uintptr_t wide_source{}, focus_source{};
+    bool focus_seen{};
     bool renderer_verified{};
     std::array<Slot,4> readback{};
     bool trial{}, counted{}, failed{}, family_seen{}, verified{};
@@ -87,7 +91,7 @@ struct Draw {
     }
 };
 
-// Targets are not cast back into objects. This only proves that a late
-// callback still refers to the same draw. No view arrays are ever rewritten.
+bool verify_source_views(sdk::FSceneViewFamily& family, Draw& draw);
+// The renderer only gets the Draw during synchronous game-thread construction.
 inline thread_local Draw* draw{};
 } // namespace uevr::quadview

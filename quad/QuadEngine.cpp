@@ -17,6 +17,7 @@
 
 namespace uevr::quadview {
 bool install_planar_adapter(const EngineAdapter& adapter);
+bool prepare_linked57(const EngineAdapter& adapter);
 namespace {
 
 constexpr EngineAdapter stock_development{
@@ -115,13 +116,19 @@ const EngineAdapter* reviewed_image() {
 
 } // namespace
 
-const char* project_blocker() {
+const char* project_blocker(bool request_linked) {
     // Read-only shader setting. Never change it or infer that an actor is present.
     const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
-    if (clip != 1) { return planar_blocker(clip); }
+    // Lumen does not require the global clip plane. Only the planar
+    // remapper needs that project's visibility and uniform hooks.
     const auto* adapter = verified_engine_adapter();
-    if (!adapter) { return planar_blocker(clip); }
-    return planar_blocker(clip, install_planar_adapter(*adapter));
+    if (auto reason = planar_blocker(clip, clip == 1 && adapter && install_planar_adapter(*adapter))) {
+        return reason;
+    }
+    if (request_linked && (!adapter || adapter->image != Image::shipping57 || !prepare_linked57(*adapter))) {
+        return "Native: linked lighting requires a verified UE5.7 Shipping renderer. Disable it and restart.";
+    }
+    return nullptr;
 }
 
 const char* settings_blocker(bool allow_shared_exposure, bool& shared_exposure) {

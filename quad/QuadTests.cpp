@@ -4,6 +4,7 @@
 #include "QuadDraw.hpp"
 #include "QuadImage.hpp"
 #include "Quad57.hpp"
+#include "QuadLink57.hpp"
 #include "QuadPlanar.hpp"
 #if defined(UEVR_QV_CLIENT_PREVIEW)
 #include "QuadClient.hpp"
@@ -108,6 +109,25 @@ void unwind_contracts() {
 }
 
 void renderer_contracts() {
+    // A Native -> Quad transition can replace the viewport texture first.
+    // Neither an empty target nor the previous RHI reference is a match.
+    ViewportHead57 viewport{0x1000,0x2000};
+    REQUIRE(viewport.ready(0x2000));
+    viewport.texture = 0x3000;
+    REQUIRE(!viewport.ready(0x2000));
+    REQUIRE(!viewport.ready(0));
+    REQUIRE(viewport.ready(0x3000));
+    viewport.texture = 0;
+    REQUIRE(!viewport.ready(0));
+    REQUIRE(!viewport.ready(0x3000));
+    REQUIRE(!(ViewportHead57{0,0x3000}.ready(0x3000)));
+    for (int32_t i=0; i<4; ++i) {
+        const auto original = linked57::independent(i);
+        const auto local = linked57::stereo(i);
+        REQUIRE(original.pass == 1 && original.index == i && original.primary == i);
+        REQUIRE(local.pass == (i%2 ? 2 : 1) && local.index == i%2 && local.primary == 0);
+        REQUIRE(linked57::independent(i) == original);
+    }
     unwind_contracts();
     constexpr uintptr_t base = 0x140000000;
     IMAGE_DOS_HEADER dos{};
@@ -1105,6 +1125,57 @@ void frame_journal() {
     REQUIRE(!progress_only(s.epoch+1) && !planar_progress);
     release(true);
     REQUIRE(!echo() && !consume());
+    // Linked UE5.7: a single target / frame does not make two identical
+    // echoes a stereo pair. Only the two actual renderer copies qualify.
+    {
+        constexpr uintptr_t wide = 0x12340, focus = 0x45670;
+        bool extra{};
+        const auto paired = [&](uintptr_t family, uint64_t generation=0) {
+            return journal.render(s.epoch,s.frame,target.viewport,generation,source.render_scene,family,&extra);
+        };
+        const auto fresh = [&] {
+            ++s.frame; ++s.time;
+            source.linked = {{wide,focus},false,s.frame};
+            source.planar_copies = true;
+            REQUIRE(publish());
+        };
+        ++s.frame; ++s.time;
+        source.linked = {{wide,focus},false,s.frame};
+        REQUIRE(!publish());
+        source.planar_copies = true;
+        source.linked = {{wide,wide},false,s.frame};
+        REQUIRE(!publish());
+        source.linked = {{0,focus},false,s.frame};
+        REQUIRE(!publish());
+        source.linked = {{wide,focus},true,s.frame};
+        REQUIRE(!publish());
+        // A world restart can have two valid copies for frame 1 and only
+        // an old pose. Reject the entire packet, then require a fresh pair.
+        source.linked = {{wide,focus},false,1};
+        REQUIRE(source.linked.valid() && !source.linked.matches(s.frame));
+        REQUIRE(!publish() && !paired(wide) && !paired(focus) && !claim());
+        journal.reset();
+        fresh();
+        REQUIRE(!paired(wide) && !extra && !claim());
+        fresh();
+        REQUIRE(!paired(focus) && extra && !paired(wide) && !claim());
+        fresh();
+        REQUIRE(!paired(wide) && !paired(wide) && !paired(focus) && !claim());
+        fresh();
+        REQUIRE(!paired(wide) && !paired(focus,1) && !claim());
+        fresh();
+        REQUIRE(!paired(wide) && !paired(wide+1) && !paired(focus) && !claim());
+        fresh();
+        REQUIRE(!paired(wide) && !extra && paired(focus) && extra);
+        release(true);
+        REQUIRE(!paired(focus) && !consume());
+        fresh();
+        REQUIRE(!paired(wide) && !progress_only(s.epoch) && paired(focus) && progress_only(s.epoch));
+        release(true);
+        REQUIRE(consume() && mirror.frame == s.frame);
+        source.linked = {};
+        source.planar_copies = false;
+    }
     ++s.frame; ++s.time;
     REQUIRE(publish() && !publish() && !claim());
     // A recommendation change can reuse the same image dimensions and

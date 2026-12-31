@@ -100,31 +100,45 @@ template<class T> T field(uintptr_t p) {
 
 // Only called synchronously on the object just returned from its real
 // constructor. Never follow a game-thread pointer saved by an earlier frame.
-bool identify(const Draw& d, Family& f) {
+bool identify(const Draw& d, Family& f, uintptr_t owner, int offset) {
     const auto& a = *d.adapter;
     const auto family = f.renderer + (a.direct.dxgi_return ? 0xb8 : 0xc0);
-    const int count = f.pair ? 2 : 4;
+    const bool linked = d.focus_source != 0;
+    const int count = f.pair || linked ? 2 : 4;
     __try {
         // Views, AllViews, ViewMode, RenderTarget, RenderTargetDepth, Scene.
         // Both families must still describe the verified main viewport.
-        const auto source = field<uintptr_t>(d.planar_family+8);
+        const auto source = field<uintptr_t>(owner+8);
         const auto data = field<uintptr_t>(family+8);
         if (!source || !data || source == data || !d.viewport || !d.scene.render_scene ||
-            field<int>(d.planar_family+16) != count || field<int>(d.planar_family+20) < count ||
+            field<int>(owner+16) != count || field<int>(owner+20) < count ||
             field<int>(family+16) != count || field<int>(family+20) < count ||
-            field<uintptr_t>(d.planar_family+0x30) != d.viewport || field<uintptr_t>(family+0x30) != d.viewport ||
-            field<uintptr_t>(d.planar_family+0x40) != d.scene.render_scene ||
+            field<uintptr_t>(owner+0x30) != d.viewport || field<uintptr_t>(family+0x30) != d.viewport ||
+            field<uintptr_t>(owner+0x40) != d.scene.render_scene ||
             field<uintptr_t>(family+0x40) != d.scene.render_scene) { return false; }
+        if (linked && (field<uint8_t>(family+0xb0) != (offset ? 1 : 0) ||
+            field<uintptr_t>(family+0x160) == field<uintptr_t>(owner+0x160) ||
+            !field<uintptr_t>(family+0x160))) { return false; }
         for (int i=0; i<count; ++i) {
             const auto view = field<uintptr_t>(data+i*sizeof(uintptr_t));
-            if (!view || field<uintptr_t>(source+i*sizeof(uintptr_t)) != d.source_views[i] ||
+            const auto logical = offset+i;
+            if (!view || field<uintptr_t>(source+i*sizeof(uintptr_t)) != d.source_views[logical] ||
                 field<uintptr_t>(view+a.family_offset) != family ||
-                field<uintptr_t>(view+a.state_offset) != d.histories[i] ||
+                field<uintptr_t>(view+a.state_offset) != d.histories[logical] ||
                 field<int>(view+a.eye_offset) != i ||
-                field<int>(view+a.pass_offset) != (f.pair && i ? a.secondary_pass : a.primary_pass)) {
+                field<int>(view+a.pass_offset) != ((f.pair || linked) && i ? a.secondary_pass : a.primary_pass)) {
                 return false;
             }
             for (auto original : d.source_views) { if (view == original) { return false; } }
+            if (linked) {
+                const auto& r = d.scene.layout[logical];
+                const std::array<int32_t,4> rect{int32_t(r.x),int32_t(r.y),int32_t(r.x+r.w),int32_t(r.y+r.h)};
+                if (field<int>(view+0xdd8) != 0 ||
+                    field<std::array<int32_t,4>>(view+a.unconstrained_offset) != rect ||
+                    field<std::array<int32_t,4>>(view+a.constrained_offset) != rect ||
+                    (d.session->shared_exposure && field<uintptr_t>(view+a.exposure_offset) != d.histories[0]) ||
+                    d.physical_eye(field<std::array<double,3>>(view+a.origin_offset)) != uint64_t(i+1)) { return false; }
+            }
             f.views[i] = view;
         }
         return true;
@@ -134,12 +148,12 @@ bool identify(const Draw& d, Family& f) {
 void* construct(void* self, const void* family, void* hit_proxy) {
     auto* result = construct_hook.unsafe_call<void*>(self, family, hit_proxy);
     auto* d = draw;
-    if (!d || !d->verified || d->failed || d->renderer_verified || !d->planar_family ||
+    if (!d || d->focus_source || !d->verified || d->failed || d->renderer_verified || !d->planar_family ||
         d->planar_family != reinterpret_cast<uintptr_t>(family) || !self || result != self || hit_proxy) {
         return result;
     }
     Family f{.renderer=reinterpret_cast<uintptr_t>(self), .pair=!d->building()};
-    if (!identify(*d, f)) { return result; }
+    if (!identify(*d, f, d->planar_family,0)) { return result; }
     if (!f.pair || !observed_pair.load()) {
         std::lock_guard guard(table_mutex);
         if (!owners.add(f)) { return result; }
@@ -226,6 +240,14 @@ bool install(const EngineAdapter& adapter) {
         destroy_hook.enable() && uniform_hook.enable() && visible_hook.enable() && construct_hook.enable();
 }
 } // namespace
+
+// A linked pair uses shader slots 0/1 directly. Prove renderer-owned
+// copies in output order without registering either for slot remapping.
+bool verify_builder_copy(const Draw& d, uintptr_t renderer, uintptr_t source, int offset) {
+    Family f{.renderer=renderer, .pair=!d.building()};
+    return renderer && source && d.adapter && d.adapter->image == Image::shipping57 &&
+        (offset == 0 || offset == 2) && identify(d,f,source,offset);
+}
 
 bool install_planar_adapter(const EngineAdapter& adapter) {
     static const bool ok = install(adapter);

@@ -185,6 +185,21 @@ struct DesktopSlate {
     }
 };
 
+// Render-thread identities only. No engine pointer is retained for dereference.
+struct LinkedEcho {
+    std::array<uintptr_t,2> families{};
+    bool wide_seen{};
+    uint32_t family_frame{};
+
+    bool enabled() const { return families[0] || families[1]; }
+    bool valid() const {
+        return !wide_seen && (!enabled() || (families[0] && families[1] && families[0] != families[1]));
+    }
+    bool matches(uint32_t pose_frame) const {
+        return valid() && (!enabled() || family_frame == pose_frame);
+    }
+};
+
 struct Scene {
     uintptr_t render_scene{};
     Sample sample{};
@@ -195,6 +210,7 @@ struct Scene {
     uint64_t storage{};
     bool rendered{};
     bool planar_copies{};
+    LinkedEcho linked{};
     XrTime confirmed_at{}; // Set only on the claimed copy, never by a draw.
 };
 
@@ -320,6 +336,7 @@ public:
             s.epoch != m_current.epoch || s.time != m_current.time || s.space != m_current.space ||
             s.view_space != m_current.view_space ||
             !scene.render_scene || scene.observed.bad || scene.observed.mask != 15 || !scene.target.eligible() ||
+            !scene.linked.matches(s.frame) || (scene.linked.enabled() && !scene.planar_copies) ||
             scene.packet.key.resource != scene.target.resource || scene.packet.width != scene.target.width ||
             scene.packet.height != scene.target.height || scene.packet.key.session != s.epoch ||
             scene.packet.key.sequence != s.serial || scene.packet.key.display_time != s.time ||
@@ -345,15 +362,23 @@ public:
         return true;
     }
 
-    bool render(uint64_t epoch, uint32_t frame, uintptr_t viewport, uint64_t generation, uintptr_t render_scene) {
+    bool render(uint64_t epoch, uint32_t frame, uintptr_t viewport, uint64_t generation, uintptr_t render_scene,
+                uintptr_t family = 0, bool* focus = nullptr) {
+        if (focus) { *focus = false; }
         std::scoped_lock lock{m_lock};
         auto& scene = m_frames[frame % m_frames.size()];
         if (!epoch || epoch != scene.sample.epoch || scene.storage != m_storage ||
             !viewport || scene.sample.frame != frame || scene.target.viewport != viewport) { return false; }
-        if (scene.rendered || generation != scene.target.generation || !render_scene || scene.render_scene != render_scene) {
+        auto& pair = scene.linked;
+        if (focus && pair.enabled()) { *focus = family == pair.families[1]; }
+        if (scene.rendered || generation != scene.target.generation || !render_scene || scene.render_scene != render_scene ||
+            (pair.enabled() && pair.families[pair.wide_seen ? 1 : 0] != family)) {
             scene.observed.bad = true;
             if (m_pending && m_pending->sample.serial == scene.sample.serial) { m_pending = {}; }
             if (m_ready && m_ready->scene.sample.serial == scene.sample.serial) { m_ready = {}; }
+        } else if (pair.enabled() && !pair.wide_seen) {
+            pair.wide_seen = true;
+            return false; // Not eligible to submit until the focus renderer echoes too.
         }
         scene.rendered = true;
         return !scene.observed.bad;
