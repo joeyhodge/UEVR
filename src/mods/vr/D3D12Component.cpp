@@ -6058,12 +6058,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 vr->m_desktop_fix->value() && ue59_present_scene && !is_actually_afr && !use_2d_screen &&
                 scene_source_state == D3D12_RESOURCE_STATE_PRESENT && backbuffer.Get() == m_game_tex.texture.Get();
 #endif
+            const bool submit_scene_depth = !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
+                !native_stereo_array_submit_active && !dead_island_2_afr_depth_disabled;
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_attempt);
-            auto result = vr->m_openxr->end_frame(
-                quad_layers,
-                !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
-                    !native_stereo_array_submit_active &&
-                !dead_island_2_afr_depth_disabled, nullptr, dispatch_movie, omit_native_fix_scene
+            auto result = vr->m_openxr->end_frame(quad_layers, submit_scene_depth, nullptr, dispatch_movie, omit_native_fix_scene
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
                 , request_mirror ? &mirror : nullptr
 #endif
