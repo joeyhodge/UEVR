@@ -14,7 +14,7 @@ actor filters or LOD edits.
 
 ## Build and run
 
-- On the `quad` branch, download **uevr-quad-experimental** from the Dev Release workflow.
+- On `ebaseballquad`, download **uevr-ebaseball-quad-experimental** from the Dev Release workflow.
   The separate **uevr** artifact is the ordinary control, compiled without Quad Views.
   The experimental build includes the layer but does not opt any profile in automatically.
 - The CMake switch `UEVR_ENABLE_QUAD_VIEWS` defaults to OFF. Use a separate x64 Release build directory.
@@ -243,7 +243,9 @@ registered, but this screen had no movie. Episode playback, its pause menu
 and physical headset output still need separate checks.
 
 **eBaseball 2.4.0 (combined branch only):** On the verified D3D12 build,
-keep AHUD on. In **ProSpi Telephoto Performance**, enable **Per-view crowd**
+keep AHUD on and use Raw horizontal and vertical projection without rectangle
+growth for Quad. The Symmetrical horizontal setting used for the ordinary
+Native comparison is not required here. In **ProSpi Telephoto Performance**, enable **Per-view crowd**
 and then **Quad: Align strike zone, pitch cursor and crowd** before entering
 Quad. Both are experimental and default off. The first option submits the
 crowd to visible views, but cannot expand a GPU visibility list computed
@@ -254,6 +256,10 @@ mirror use each view's own crop. This compatibility mode trades away
 the center's higher pixel density, can cost GPU time and applies any live
 resolution reduction to all four grids. It does not change the swapchain size,
 the camera controls, or Native Fix/Synced rendering.
+
+The simulator showed the crowd, a single strike zone and the pitch cursor in
+both eyes on this build. This is not a physical headset test or a guarantee
+of a steady frame rate. Return to Native before changing the two options.
 
 The 5.7 live checks still require a direct DXGI call chain, single GPU, and the separated
 viewport texture in graphics SRV access with the expected native owner. The local

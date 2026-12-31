@@ -8,8 +8,11 @@ jobs:
   dev-release:
     runs-on: windows-2022
     strategy:
+      fail-fast: false
       matrix:
         target: [uevr]
+        # Keep an ordinary DIBR/Mono build and package the pilot separately.
+        quad: ${{ fromJSON(github.ref == 'refs/heads/ebaseballquad' && '[false,true]' || '[false]') }}
     steps:
       - name: Checkout backend
         uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
@@ -20,7 +23,19 @@ jobs:
           fetch-depth: 0
 
       - name: Configure CMake
-        run: cmake -S ${{github.workspace}} -B ${{github.workspace}}/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=OFF -DUEVR_BUILD_COMPATIBILITY_TESTS=ON -DUESDK_BUILD_DISCOVERY_TESTS=ON
+        run: |
+          $options = @()
+          if ('${{ matrix.quad }}' -eq 'true') {
+            $archive = Join-Path $env:RUNNER_TEMP 'OpenXR-Quad-Views-Foveated-Embed-2.0.1.zip'
+            # quad/CMakeLists.txt verifies the pinned SHA256 before extracting anything.
+            Invoke-WebRequest -Uri 'https://github.com/mbucchia/Quad-Views-Foveated/releases/download/2.0.1/OpenXR-Quad-Views-Foveated-Embed-2.0.1.zip' -OutFile $archive -MaximumRetryCount 2
+            $options += "-DUEVR_QV_EMBED_ZIP:FILEPATH=$archive"
+          }
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUEVR_ENABLE_TRACY=OFF -DUEVR_BUILD_COMPATIBILITY_TESTS=ON -DUESDK_BUILD_DISCOVERY_TESTS=ON -DUEVR_ENABLE_QUAD_VIEWS:BOOL=${{ matrix.quad }} @options
+
+      - name: Build Quad Views offline tests
+        if: matrix.quad
+        run: cmake --build build --config ${{env.BUILD_TYPE}} --target quad-contract-tests
 
       - name: Build offline tests
         run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --target tracy-profiling-tests ue6-source-profile-tests ue6-discovery-tests discovery-validation-tests compatibility-policy-tests steam-frame-input-tests stock-frame-migration-tests gamepad-recovery-tests kananlib-decode-window-tests diagnostic-safety-tests prospi-camera-trace-tests prospi-camera-framing-tests prospi-celebration-framing-tests prospi-roof-visibility-tests hifi-hook-memory-tests gears-eday-aim-tests nascar-hook-compatibility-tests input-hook-installation-tests mono-d3d11-tests mono-d3d12-tests native-openxr-array-tests openvr-parity-tests galactic-racer-letterboxing-tests ui-alpha-tests ui-alpha-lifecycle-tests ui-composition-tests lua-fname-binding-tests lua-context-dispatch-tests lua-controller-input-tests stalker2-native-policy-tests stalker2-native-d3d12-tests
@@ -56,10 +71,14 @@ jobs:
       - name: Build frontend
         run: dotnet publish '${{github.workspace}}/frontend' --output '${{github.workspace}}/build/bin/${{matrix.target}}' --configuration Release
 
+      - name: Verify packaged Quad Views layer, notices and guide
+        if: matrix.quad
+        run: ctest --test-dir build -C ${{env.BUILD_TYPE}} -R '^quad-package-tests$' --output-on-failure --no-tests=error
+
       - name: Upload artifacts
         uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8
         with:
-          name: ${{matrix.target}}
+          name: ${{ matrix.quad && 'uevr-ebaseball-quad-experimental' || matrix.target }}
           path: |
             ${{github.workspace}}/build/bin/${{matrix.target}}/*
             ${{github.workspace}}/build/bin/vr-plugin-nullifier/UEVRPluginNullifier.dll
