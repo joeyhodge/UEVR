@@ -2021,6 +2021,8 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             }
         } else if (bh->type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             uevr::dispatch_movie::invalidate_presentation();
+            std::scoped_lock frame_lock{sync_mtx};
+            glory_receipt = {};
             this->wants_reset_origin = true;
         }
 
@@ -4153,9 +4155,35 @@ void OpenXR::note_native_array_copy(bool success) {
         std::memory_order_release);
 }
 
+bool OpenXR::can_bridge_glory(const uevr::ue60::GloryFrame& next) {
+    std::unique_lock lock{sync_mtx, std::try_to_lock};
+    if (!lock || !frame_synced || !frame_began || frame_state.shouldRender != XR_TRUE ||
+        session_state != XR_SESSION_STATE_FOCUSED || wants_reset_origin || wants_reinitialize) { return false; }
+    const auto chain = swapchains.find(uint32_t(SwapchainIndex::DOUBLE_WIDE));
+    if (chain == swapchains.end() || chain->second.width <= 0 || chain->second.height <= 0 ||
+        !glory_receipt.permits(next, native_async_session_generation,
+            last_wait_trace_sequence, frame_state.predictedDisplayTime, reinterpret_cast<uintptr_t>(stage_space),
+            reinterpret_cast<uintptr_t>(chain->second.handle))) { return false; }
+    const auto& views = end_frame_data.projection_layer_views;
+    if (views.size() != 2 || end_frame_data.projection_layer_cache.size() != 1) { return false; }
+    const auto& layer = end_frame_data.projection_layer_cache.front();
+    if (layer.space != stage_space || layer.views != views.data() || layer.viewCount != 2) { return false; }
+    for (int eye = 0; eye != 2; ++eye) {
+        const auto& image = views[eye].subImage;
+        const auto& rect = image.imageRect;
+        const int half = chain->second.width / 2;
+        if (views[eye].next || image.swapchain != chain->second.handle || image.imageArrayIndex ||
+            rect.extent.width <= 0 || rect.extent.height <= 0 || rect.offset.x < eye * half || rect.offset.y < 0 ||
+            rect.offset.x > (eye + 1) * half - rect.extent.width ||
+            rect.offset.y > chain->second.height - rect.extent.height) { return false; }
+    }
+    return true;
+}
+
 XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth,
     uevr::ui_composition::Compositor* ui_composition, PackedStereoSubmission* packed_stereo,
-    uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene) {
+    uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene,
+    const uevr::ue60::GloryFrame* glory) {
     ZoneScopedN("OpenXR/End frame and layers");
     std::scoped_lock _{sync_mtx};
     if (packed_stereo) { packed_stereo->submitted = false; }
@@ -4277,6 +4305,18 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         }
     }
     const auto debug_submit_empty = this->debug_submit_empty_frame->value();
+    const bool glory_route = glory && !mono && !vr->is_dibr_rendering_method_selected() &&
+        !vr->is_mono_transition_pending() && !has_depth && !is_afr && !packed_stereo && !has_native_stereo_array &&
+        !omit_native_fix_scene && !movie_override && !stalker_pair && !debug_submit_empty &&
+        pipelined_stage_views.size() == 2 && pipelined_frame_state.shouldRender == XR_TRUE &&
+        session_state == XR_SESSION_STATE_FOCUSED && !wants_reset_origin && !wants_reinitialize;
+    // The game can switch sources one Present ahead of the GPU. OpenXR uses
+    // the last released image, so preserve its exact two poses, FOVs and rects
+    // for this single switch. Never pair the old image with this frame's poses.
+    const bool bridge_requested = glory && glory->bridge;
+    const bool keep_glory_pair = bridge_requested && glory_route && can_bridge_glory(*glory);
+    if (bridge_requested && !keep_glory_pair) { omit_native_fix_scene = true; }
+    if (glory_receipt.wait) { glory_receipt = {}; }
     const bool keep_independent_ui = omit_native_fix_scene && !debug_submit_empty &&
         pipelined_frame_state.shouldRender == XR_TRUE && pipelined_stage_views.size() == 2;
 
@@ -4286,7 +4326,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
 
     // Reset size of end frame data containers to 0.
-    this->end_frame_data.clear();
+    this->end_frame_data.clear(keep_glory_pair);
 
     auto& projection_layer_cache = this->end_frame_data.projection_layer_cache;
     auto& projection_layer_views = this->end_frame_data.projection_layer_views;
@@ -4340,7 +4380,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
 
-        for (auto i = 0; i < projection_layer_views.size(); ++i) {            
+        for (auto i = 0; !keep_glory_pair && i < projection_layer_views.size(); ++i) {
             Swapchain* swapchain = nullptr;
 
             if (has_native_stereo_array) {
@@ -4527,6 +4567,17 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     pacing_end.data().wait_sequence = last_wait_trace_sequence;
     pacing_end.data().display_time = frame_end_info.displayTime;
     auto result = UEVR_TRACY_CALL("OpenXR/xrEndFrame", xrEndFrame(this->session, &frame_end_info));
+    if (glory_route && !bridge_requested && result == XR_SUCCESS && glory->released_color &&
+        projection_layer_cache.size() == 1 && projection_layer_views.size() == 2 &&
+        !layers.empty() && layers[0] == reinterpret_cast<XrCompositionLayerBaseHeader*>(&projection_layer_cache.front()) &&
+        reinterpret_cast<uintptr_t>(projection_layer_views[0].subImage.swapchain) == glory->released_color &&
+        projection_layer_views[1].subImage.swapchain == projection_layer_views[0].subImage.swapchain) {
+        glory_receipt = {*glory, native_async_session_generation, last_wait_trace_sequence,
+            frame_state.predictedDisplayTime, reinterpret_cast<uintptr_t>(stage_space)};
+    }
+    if (keep_glory_pair && result == XR_SUCCESS) {
+        SPDLOG_INFO_EVERY_N_SEC(2, "[UE6][Glory] Kept the last complete stereo projection across a Native Fix switch");
+    }
     pacing_end.finish(static_cast<int32_t>(result));
     if (keep_independent_ui && result == XR_SUCCESS) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;

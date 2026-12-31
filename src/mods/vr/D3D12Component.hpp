@@ -34,6 +34,7 @@
 #include "NativeOpenXRArrayPolicy.hpp"
 #include "DuneMonoMenu.hpp"
 #include "GalacticRacerOpenVRUI.hpp"
+#include "UE60TargetRecovery.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -288,6 +289,7 @@ private:
     uint64_t m_stalker2_openvr_established_epoch{};
 
     d3d12::TextureContext m_game_ui_tex{};
+    uevr::ue60::GlorySlateWarmup m_glory_slate_warmup{};
     static constexpr uint32_t UE58_CONVERTED_UI_SLOT_COUNT = 3;
     // Slate can rotate native D3D12 resources between frames. Keep each source
     // SRV alive until the conversion command list that binds it has completed.
@@ -567,7 +569,8 @@ private:
             std::optional<std::function<void(d3d12::CommandContext&, ID3D12Resource*)>> post_copy_commands = std::nullopt,
             ID3D12Resource* retained_mono_source = nullptr,
             std::shared_ptr<uevr::stalker2_native::PairFrame> retained_stalker_pair = nullptr,
-            const NativeArraySources* retained_native_sources = nullptr);
+            const NativeArraySources* retained_native_sources = nullptr,
+            uevr::ue60::GloryFrame* glory = nullptr);
 
         bool copy(uint32_t swapchain_idx, ID3D12Resource* src,
             D3D12_RESOURCE_STATES src_state = D3D12_RESOURCE_STATE_PRESENT, D3D12_BOX* src_box = nullptr)
