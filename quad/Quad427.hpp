@@ -250,6 +250,15 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read,
                   witness(code,reject,{0x32,0xc0,0x48,0x8b,0x5c,0x24,0x60}))) { return 0; }
         return calc;
     }();
+    // Optional: prove the resolved AA, temporal upsampling and both
+    // EyeAdaptationViewState assignments separately from the basic ABI.
+    const auto aa = ctor + (padded ? 0xf17u : compact ? 0xf07u : f ? 0xf2bu : 0xf13u);
+    const bool optics =
+        witness(code,aa,{0x83,0xbb,0xf0,0x15,0,0,2}) &&
+        witness(code,aa+0x41,{0xc7,0x83,0xf4,0x15,0,0,1,0,0,0}) &&
+        witness(code,aa+0x5f,{0x48,0x8b,0x43,8,0x48,0x8b,0xcb,0x48,0x89,0x83,0x68,0x16,0,0}) &&
+        (f ? witness(code,aa+0x8b,{0x48,0x8b,0x47,8,0x48,0x89,0x83,0x68,0x16,0,0})
+           : witness(code,aa+0x8e,{0x48,0x8b,0x4f,8,0x48,0x89,0x8b,0x68,0x16,0,0}));
     return EngineAdapter{
         .image=Image::shipping427, .count_return_rva=count, .view_constructor_rva=ctor,
         .viewport_subobject=0x28, .screen_percentage=0xb0,
@@ -260,7 +269,8 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read,
         .direct={dxgi+5, f ? 0u : dispatch+5, s.end+0xa8, gpu, f},
         .viewport_vtable=table, .viewport_getter=s.getter,
         .planar=planar.resolve(f,compact,padded,relative(count-(f ? 21 : 20)),*image,code,relative),
-        .legacy_device_offset=padded ? 0xb28u : 0xaf8u, .legacy_calc_view_rva=calc_view
+        .legacy_device_offset=padded ? 0xb28u : 0xaf8u, .legacy_calc_view_rva=calc_view,
+        .legacy_optics=optics
     };
 }
 

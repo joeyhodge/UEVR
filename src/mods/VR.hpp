@@ -340,6 +340,7 @@ public:
         return quad_attached() ? m_quad_render_session : nullptr;
     }
     const char* quad_blocker() const;
+    bool prospi_quad_alignment(uintptr_t viewport) const;
     void service_quad_switch();
     void quad_status(const char* reason);
     template<typename Handle>
@@ -1711,6 +1712,7 @@ private:
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("OpenXRQuadViewsV1"), false) };
     const ModToggle::Ptr m_quad_linked_lighting{ ModToggle::create(generate_name("OpenXRQuadLinkedLighting57"), false) };
+    const ModToggle::Ptr m_prospi_quad_alignment{ ModToggle::create(generate_name("ProSpiQuadAlignment"), false) };
     std::atomic<bool> m_quad_check{}, m_quad_attempted{}, m_quad_attached{};
     std::shared_ptr<uevr::quadview::Session> m_quad_render_session;
     std::atomic<const char*> m_quad_status{"Waiting for a verified Native stereo viewport"};
@@ -2303,6 +2305,7 @@ public:
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
             *m_quad_views,
             *m_quad_linked_lighting,
+            *m_prospi_quad_alignment,
 #endif
             *m_synced_afr_method,
             *m_extreme_compat_mode,

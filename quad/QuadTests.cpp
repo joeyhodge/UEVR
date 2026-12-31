@@ -35,7 +35,29 @@ constexpr auto good_start = Start{
     .verified_count_pass_history_path=true
 };
 
+void legacy_optics_contracts() {
+    using namespace shipping427;
+    REQUIRE(allow_aa(0,false,{}) && allow_aa(1,false,1));
+    REQUIRE(allow_aa(2,true,0));
+    REQUIRE(!allow_aa(2,false,0) && !allow_aa(2,true,{}) && !allow_aa(2,true,1));
+    REQUIRE(!allow_aa({},true,0) && !allow_aa(-1,true,0) && !allow_aa(3,true,0));
+    constexpr Resolve temporal{2,0}, downgraded{1,0}, upscale{2,1}, msaa{3,0};
+    REQUIRE(temporal.accepts(2) && downgraded.accepts(2) && !temporal.accepts(1));
+    REQUIRE(!upscale.accepts(2) && !msaa.accepts(2) && temporal != downgraded);
+    constexpr std::array<uintptr_t,4> states{10,20,30,40};
+    REQUIRE(exposure_plan(2, states, {10,10}) == Exposure::unchanged);
+    REQUIRE(exposure_plan(4, states, {10,10,30,10}) == Exposure::pair_focus);
+    REQUIRE(exposure_plan(4, states, {10,10,30,30}) == Exposure::unchanged);
+    REQUIRE(exposure_plan(3, states, {10,10,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,10,10,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,20,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, states, {10,10,30,40}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, {10,20,30,10}, {10,10,30,10}) == Exposure::reject);
+    REQUIRE(exposure_plan(4, {10,20,0,40}, {10,10,0,10}) == Exposure::reject);
+}
+
 void legacy_contracts() {
+    legacy_optics_contracts();
     constexpr LegacyPlayerRect full{1,0,0,0x3f800000u,0x3f800000u}, hidden{1};
     REQUIRE(full.full_and_dormant(1, hidden));
     REQUIRE(!full.full_and_dormant(2, hidden));
@@ -775,6 +797,176 @@ XrResult XRAPI_CALL locate_mock(XrSession, const XrViewLocateInfo* info, XrViewS
         views[i].fov = i < 2 ? XrFovf{-.9f,.8f,.7f,-.8f} : XrFovf{-.2f,.3f,.2f,-.3f};
     }
     return XR_SUCCESS;
+}
+
+void baseball_alignment() {
+    mock = {};
+    const Runtime api{configs, sizes, begin_mock, locate_mock};
+    auto cfg = query(api,handle<XrInstance>(1),1);
+    REQUIRE(cfg);
+    Sample sample{};
+    XrViewState a{}, b{};
+    REQUIRE(locate(api,handle<XrSession>(1),handle<XrSpace>(1),handle<XrSpace>(2),
+                   expected.key.display_time,sample,a,b));
+    sample.epoch = expected.key.session;
+    sample.frame = 91;
+    // Asymmetric simulator wide pair, with offset focus windows.
+    constexpr uint32_t w=2560, h=1400;
+    for (unsigned i=0; i<4; ++i) {
+        auto& c=(*cfg)[i];
+        c.recommendedImageRectWidth = i<2 ? 512 : 704;
+        c.recommendedImageRectHeight = i<2 ? 560 : 768;
+        const float l = i&1 ? -.69813168f : -.94247776f;
+        const float r = i&1 ? .94247776f : .69813168f;
+        sample.relative[i].fov = sample.stage[i].fov = i<2 ? XrFovf{l,r,.76759577f,-.94719017f}
+            : XrFovf{-.48f,.50f,.41f,-.58f};
+    }
+    const auto raw = pack(*cfg,w,h);
+    REQUIRE(raw);
+    const auto plan = baseball::make_plan(sample.stage,*raw,*raw,w,h);
+    REQUIRE(plan && plan->matches(sample.stage));
+    const auto& frame = plan->windows;
+    REQUIRE(frame.common.angleRight == sample.stage[1].fov.angleRight);
+    REQUIRE(frame.common.angleLeft == sample.stage[0].fov.angleLeft);
+    REQUIRE(frame.visible[0].x == 0 && frame.visible[1].x > plan->raster[1].x);
+    REQUIRE(frame.visible[1].x+frame.visible[1].w == plan->raster[1].x+plan->raster[1].w);
+    REQUIRE(frame.visible[0].w >= 1020 && frame.visible[1].w == frame.visible[0].w);
+    // The old 640x560/1280x840 layout placed a second edge at 2x, 1.5y.
+    // A normalized marker and an integer texel must have the same local
+    // center in *every* view, not just between the two wide views.
+    const auto pixel_grid = [](const baseball::Plan& test) {
+        const auto base = test.raster[0];
+        for (const auto& r : test.raster) {
+            REQUIRE(r.w == base.w && r.h == base.h);
+            REQUIRE((r.w % 8) == 0 && (r.h % 8) == 0);
+            for (auto uv : {.18,.425,.63,.91}) {
+                REQUIRE(int(uv*r.w) == int(uv*base.w));
+                REQUIRE(int(uv*r.h) == int(uv*base.h));
+            }
+        }
+    };
+    pixel_grid(*plan);
+    REQUIRE(plan->raster[0].w == w/2 && plan->raster[0].h == 696);
+    auto reduced = *raw;
+    reduced[2].w /= 2;
+    reduced[3].h /= 2;
+    auto half = baseball::make_plan(sample.stage,*raw,reduced,w,h);
+    REQUIRE(half && half->raster[0].w == 640 && half->raster[0].h == 344);
+    pixel_grid(*half);
+    const auto odd = baseball::make_plan(sample.stage,*raw,*raw,w+7,h+5);
+    REQUIRE(odd && odd->raster[3].inside(w+7,h+5));
+    pixel_grid(*odd);
+    auto moved = sample.stage;
+    moved[2].fov.angleLeft += .1f;
+    const auto shifted = baseball::make_plan(moved,*raw,*raw,w,h);
+    REQUIRE(shifted && shifted->raster == plan->raster &&
+        shifted->windows.visible[2] != frame.visible[2] && !plan->matches(moved));
+    // A shared marker at a given ray has to land on that ray through
+    // *both* crops. Check corners, the focus seam, and the optical axis.
+    const auto& f = frame.common;
+    const auto u = [&](double t) { return (t-std::tan(double(f.angleLeft))) /
+        (std::tan(double(f.angleRight))-std::tan(double(f.angleLeft))); };
+    const auto v = [&](double t) { return (std::tan(double(f.angleUp))-t) /
+        (std::tan(double(f.angleUp))-std::tan(double(f.angleDown))); };
+    for (unsigned i=0;i<4;++i) {
+        const auto r = plan->raster[i], c = frame.visible[i];
+        REQUIRE(r.inside(w,h) && c.x>=r.x && c.y>=r.y && c.x+c.w<=r.x+r.w && c.y+c.h<=r.y+r.h);
+        for (unsigned j=0;j<i;++j) { REQUIRE(!r.overlaps(plan->raster[j])); }
+        const auto& q = sample.stage[i].fov;
+        const auto& focus = sample.stage[2+(i&1)].fov;
+        const double x0=std::tan(double(q.angleLeft)), x1=std::tan(double(q.angleRight));
+        const double y0=std::tan(double(q.angleUp)), y1=std::tan(double(q.angleDown));
+        for (auto angle : {q.angleLeft,0.f,q.angleRight,focus.angleLeft,focus.angleRight}) {
+            const double t = std::tan(double(angle));
+            REQUIRE(std::abs(c.x+c.w*(t-x0)/(x1-x0)-(r.x+r.w*u(t))) <= .501);
+        }
+        for (auto angle : {q.angleUp,0.f,q.angleDown,focus.angleUp,focus.angleDown}) {
+            const double t = std::tan(double(angle));
+            REQUIRE(std::abs(c.y+c.h*(t-y0)/(y1-y0)-(r.y+r.h*v(t))) <= .501);
+        }
+    }
+    auto bad = sample.stage;
+    bad[1].pose.orientation = bad[3].pose.orientation = {.01f,0,0,.99995f};
+    REQUIRE(!baseball::make_plan(bad,*raw,*raw,w,h));
+    bad = sample.stage;
+    bad[2].fov.angleRight = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(!baseball::make_plan(bad,*raw,*raw,w,h));
+    bad = sample.stage;
+    bad[3].fov.angleRight = bad[3].fov.angleLeft+.002f;
+    REQUIRE(!baseball::make_plan(bad,*raw,*raw,w,h));
+    REQUIRE(!baseball::make_plan(sample.stage,*raw,*raw,0,h));
+
+    Journal j;
+    j.configure(*cfg);
+    j.update(sample);
+    Scene s{};
+    REQUIRE(j.prepare(sample.epoch,w,h,s) && !s.baseball_windows && s.layout == *raw);
+    REQUIRE(baseball::equal(s.render_fov(1),sample.stage[1].fov));
+    REQUIRE(j.prepare(sample.epoch,w,h,s,true) && s.baseball_windows && s.layout == plan->raster);
+    REQUIRE(j.layout() == frame.visible);
+    s.render_scene=99;
+    s.target={400,expected.key.resource,0,w,h};
+    s.packet=expected;
+    s.packet.key.sequence=s.sample.serial;
+    s.packet.key.image_ticket=0;
+    s.packet.width=w; s.packet.height=h;
+    for (unsigned i=0; i<4; ++i) {
+        REQUIRE(baseball::equal(s.render_fov(i),frame.common));
+        s.packet.expected[i].rect=s.layout[i];
+    }
+    s.observed=observe(s.packet);
+    auto mixed=s;
+    mixed.baseball_windows->visible[0]=frame.visible[1];
+    REQUIRE(!j.publish(mixed));
+    mixed=s;
+    mixed.baseball_windows.reset();
+    REQUIRE(!j.publish(mixed));
+    mixed=s;
+    mixed.packet.expected[2].rect=frame.visible[2];
+    REQUIRE(!j.publish(mixed));
+    mixed=s;
+    mixed.sample.stage[2].fov.angleRight+=.01f;
+    REQUIRE(!j.publish(mixed));
+    REQUIRE(j.publish(s) && j.render(sample.epoch,sample.frame,400,0,99));
+
+    // An old, already rendered frame must not adopt a newer crop.
+    auto later=sample;
+    ++later.frame; ++later.time;
+    REQUIRE(j.resize(w,h,nullptr,{90,85}) == ViewUpdate::applied);
+    j.update(later);
+    Scene next{};
+    REQUIRE(j.prepare(later.epoch,w,h,next,true));
+    REQUIRE(next.display_rect(0).w<frame.visible[0].w && next.display_rect(2).h<frame.visible[2].h);
+    for (const auto& r : next.layout) { REQUIRE(r.w == next.layout[0].w && r.h == next.layout[0].h); }
+    const auto chain=handle<XrSwapchain>(5);
+    const auto claim=j.claim(sample.epoch,sample.frame,s.target,sample.time);
+    REQUIRE(claim);
+    const auto token=j.bind(*claim,chain,1);
+    REQUIRE(token);
+    auto proof=receipt_ok;
+    proof.key=*token; proof.width=w; proof.height=h;
+    REQUIRE(j.release(proof,chain,1));
+    Projection p;
+    DesktopMirror desktop{};
+    REQUIRE(j.consume(p,sample.epoch,sample.frame,sample.time,sample.space,chain,true,&desktop));
+    for (unsigned i=0;i<4;++i) {
+        const auto& rect=p.views[i].subImage.imageRect;
+        const auto& c=frame.visible[i];
+        REQUIRE(rect.offset.x==int32_t(c.x) && rect.offset.y==int32_t(c.y) &&
+                rect.extent.width==int32_t(c.w) && rect.extent.height==int32_t(c.h));
+        REQUIRE(baseball::equal(p.views[i].fov,sample.stage[i].fov));
+        REQUIRE(p.views[i].pose.position.x==sample.stage[i].pose.position.x);
+        if (i<2) {
+            const auto eye=desktop.eye(sample.epoch,s.target,i);
+            REQUIRE(c==desktop.wide[i] && eye && eye->w+2 == c.w && eye->h+2 == c.h);
+            REQUIRE(desktop.focus[i] == Rect{} && !desktop.blend(i,*eye));
+        }
+    }
+    REQUIRE(!j.consume(p,sample.epoch,sample.frame,sample.time,sample.space,chain,true));
+    REQUIRE(j.prepare(later.epoch,w,h,next) && !next.baseball_windows);
+    REQUIRE(baseball::equal(next.render_fov(2),later.stage[2].fov));
+    j.reset();
+    REQUIRE(!j.prepare(later.epoch,w,h,next,true));
 }
 
 void protocol() {
@@ -1931,6 +2123,7 @@ int main(int argc, char** argv) {
     startup();
     frames();
     protocol();
+    baseball_alignment();
     view_changes();
     forecast_cadence();
     frame_journal();

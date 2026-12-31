@@ -4516,7 +4516,7 @@ std::optional<std::string> VR::initialize_openxr() {
             if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
                 layer.reset();
                 quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
-            } else if (const auto* reason = uevr::quadview::project_blocker(m_quad_linked_lighting->value())) {
+            } else if (const auto* reason = uevr::quadview::project_blocker(m_quad_linked_lighting->value(), quad_shared_exposure)) {
                 layer.reset();
                 quad_status(reason);
             }
@@ -6372,7 +6372,10 @@ struct CrowdProxy {
     safetyhook::InlineHook gather;
     uintptr_t table{};
     std::atomic<uintptr_t> viewport{};
-    std::atomic<bool> four{};
+    std::atomic<uint64_t> quad_epoch{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<uintptr_t> aligned_viewport{};
+#endif
     std::atomic<unsigned> observed{};
     bool attempted{}, available{};
 };
@@ -6402,8 +6405,8 @@ void gather_crowd(uintptr_t proxy, uintptr_t views, uintptr_t family, uint32_t v
         original();
         return;
     }
-    auto extra = crowd::destinations(read_prospi_player_bytes,viewport,family,views,collector,visibility,
-        hook.four.load(std::memory_order_relaxed));
+    const auto epoch = hook.quad_epoch.load(std::memory_order_acquire);
+    const auto extra = crowd::destinations(read_prospi_player_bytes,viewport,family,views,collector,visibility,epoch != 0);
     if (!extra) { original(); return; }
 
     // A collector mutates MeshIdInPrimitive and the dynamic primitive-data
@@ -6413,18 +6416,22 @@ void gather_crowd(uintptr_t proxy, uintptr_t views, uintptr_t family, uint32_t v
     crowd_call = &call;
     original();
     const auto original_batches = call.batches;
-    if (!original_batches || hook.viewport.load(std::memory_order_acquire) != viewport) { return; }
+    if (!original_batches) { return; }
     unsigned observed = 1;
     for (unsigned i=1; i<4; ++i) {
         if (!(extra & (1u<<i))) { continue; }
+        if (hook.viewport.load(std::memory_order_acquire) != viewport ||
+            hook.quad_epoch.load(std::memory_order_acquire) != epoch) { break; }
         call.index = i;
         call.batches = 0;
         original();
         if (call.batches != original_batches) { break; }
         observed |= 1u<<i;
     }
-    if (observed & ~hook.observed.load(std::memory_order_relaxed)) {
-        hook.observed.fetch_or(observed,std::memory_order_relaxed);
+    // Only report a full mask if one collector actually received every batch.
+    const auto bit = 1u << observed;
+    if (!(hook.observed.load(std::memory_order_relaxed) & bit)) {
+        hook.observed.fetch_or(bit,std::memory_order_relaxed);
     }
 }
 
@@ -6451,11 +6458,19 @@ bool install_crowd_proxy() {
 }
 } // namespace
 
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+bool VR::prospi_quad_alignment(uintptr_t viewport) const {
+    // Only the verified eBaseball 2.4.0 proxy publishes a main viewport.
+    return viewport && viewport == crowd_proxy.aligned_viewport.load(std::memory_order_acquire) &&
+        viewport == crowd_proxy.viewport.load(std::memory_order_acquire);
+}
+#endif
+
 void VR::publish_prospi_world_cull_settings() {
     if (m_prospi_per_view_crowd->value() || crowd_proxy.attempted) {
         auto& hook = crowd_proxy;
         uintptr_t viewport{};
-        bool four{};
+        uint64_t epoch{};
         if (m_prospi_per_view_crowd->value() && is_prospi_executable() && is_ebaseball_pro_spirit_variant() &&
             g_framework->is_dx12() && is_hmd_active() && is_using_native_stereo() && !is_native_stereo_fix_enabled() &&
             !is_using_2d_screen() && !is_stereo_emulation_enabled() && !is_splitscreen_compatibility_enabled() &&
@@ -6469,17 +6484,40 @@ void VR::publish_prospi_world_cull_settings() {
                 if (auto* rtm = m_fake_stereo_hook->get_render_target_manager()) {
                     viewport = reinterpret_cast<uintptr_t>(rtm->get_viewport());
                 }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                // Preparing the layer does not authorize a four-view gather.
+                // Match the draw's live session and native-pair proof, then
+                // re-validate the actual view family inside the callback.
+                if (viewport && quad_attached()) {
+                    const auto& session = m_quad_render_session;
+                    if (session && !session->suspended.load() &&
+                        session->change.phase() == uevr::quadview::Change::idle &&
+                        session->verified_pair.load()) {
+                        epoch = session->lifecycle.epoch();
+                    }
+                }
+#endif
             }
         }
-        if (hook.viewport.load(std::memory_order_relaxed) != viewport || hook.four.load() != four) {
-            hook.four.store(four,std::memory_order_relaxed);
+        if (hook.viewport.load(std::memory_order_relaxed) != viewport || hook.quad_epoch.load(std::memory_order_relaxed) != epoch) {
+            hook.quad_epoch.store(epoch,std::memory_order_release);
             hook.viewport.store(viewport,std::memory_order_release);
         }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        const auto aligned = viewport && quad_attached() && m_prospi_quad_alignment->value() ? viewport : uintptr_t{};
+        if (hook.aligned_viewport.load(std::memory_order_relaxed) != aligned) {
+            hook.aligned_viewport.store(aligned,std::memory_order_release);
+        }
+#endif
         static unsigned reported{};
         const auto now = hook.observed.load(std::memory_order_relaxed);
         if (now != reported) {
+            for (unsigned mask = 1; mask < 16; ++mask) {
+                if ((now & ~reported) & (1u << mask)) {
+                    SPDLOG_INFO("[ProSpi][Crowd] Observed mesh submission mask=0x{:x}",mask);
+                }
+            }
             reported = now;
-            SPDLOG_INFO("[ProSpi][Crowd] Observed mesh submission mask=0x{:x}",now);
         }
     }
     using uevr::prospi::bookkeeping::WorldCullValues;
@@ -8157,6 +8195,9 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     if (m_prospi_tick_timing->value() && is_prospi_executable()) {
         int mode = m_rendering_method->value();
         if (is_native_stereo_fix_enabled()) { mode = 100; }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        if (quad_attached() && m_quad_render_session && m_quad_render_session->active()) { mode = 101; }
+#endif
         if (auto w = timing.sample(now,mode,delta)) {
             SPDLOG_INFO("[ProSpi][Tick] mode={} ticks={} elapsed={:.4f} engine={:.4f} rate={:.2f} ratio={:.4f}",
                 w->mode,w->ticks,w->real,w->engine,w->ticks/w->real,w->engine/w->real);
@@ -17891,11 +17932,29 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     ImGui::CollapsingHeader("ProSpi Telephoto Performance", ImGuiTreeNodeFlags_DefaultOpen)) {
                     m_prospi_tick_timing->draw("Log engine tick timing (Diagnostic)");
                     if (is_ebaseball_pro_spirit_variant()) {
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                        const bool lock_grid = get_runtime()->is_openxr() && m_openxr->quad_active();
+                        if (lock_grid) { ImGui::BeginDisabled(); }
+#endif
                         m_prospi_per_view_crowd->draw("Per-view crowd (Experimental)");
                         if (m_prospi_per_view_crowd->value()) {
-                            ImGui::TextWrapped("eBaseball 2.4.0, D3D12 Native only. Rebuild crowd meshes for missing visible eyes. Leaves Native Fix and Synced unchanged.");
-                            ImGui::Text("Observed crowd view mask: 0x%x",crowd_proxy.observed.load());
+                            ImGui::TextWrapped("eBaseball 2.4.0, D3D12 Native. Submit crowd meshes to each visible view, including verified Quad views. Leaves Native Fix and Synced unchanged.");
+                            const auto seen = crowd_proxy.observed.load(std::memory_order_relaxed);
+                            ImGui::Text("Crowd submitted to both Native views this run: %s", (seen & (1u << 3)) ? "yes" : "not yet");
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                            if (m_quad_views->value()) {
+                                ImGui::Text("Crowd submitted to all four views this run: %s", (seen & (1u << 15)) ? "yes" : "not yet");
+                                m_prospi_quad_alignment->draw("Quad: Align strike zone, pitch cursor and crowd (Experimental)");
+                                ImGui::TextWrapped("Uses equal pixel density for all four views. Removes the focus resolution advantage and may cost GPU time. Only for the verified eBaseball Quad viewport.");
+                            }
+#endif
                         }
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+                        if (lock_grid) {
+                            ImGui::EndDisabled();
+                            ImGui::TextDisabled("Return to Native to change crowd or Quad alignment.");
+                        }
+#endif
                         using ShadowStatus = uevr::prospi::slow_shots::Status;
                         m_prospi_slow_shot_shadows->draw("Slow Shot Shadow Relief (Experimental)");
                         const auto status = m_prospi_shadow_status.load(std::memory_order_relaxed);

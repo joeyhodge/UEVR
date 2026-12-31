@@ -56,7 +56,16 @@ template<class Expect> void run(const Expect& expect) {
     c={{},uintptr_t(copy.data()),4,4};
     family.count=family.capacity=4;
     expect(!run(15) && run(15,true)==14 && run(5,true)==4 && run(9,true)==8,"Verified four views and selective visibility");
+    for (unsigned mask=0; mask<32; ++mask) {
+        expect(run(mask,true)==(mask<16 ? mask & 14u : 0u) && run(mask,false)==0,
+            "Only the enabled four-view family may add visible wide or focus views");
+    }
     reject(c.external,0); reject(copy[2],src[1]); reject(v[3].capture,0x100);
+    reject(family.count,3); reject(c.capacity,2); reject(v[3].owner,0);
+    reject(v[3].state,v[1].state); reject(v[2].pass,1); reject(v[2].shadow,0);
+    blocked=src[3]+8;
+    expect(!run(15,true),"Reject the entire extension if the final history cannot be read");
+    blocked=0;
     Binding call{123,456,3};
     expect(call.accepts(123,456,0,111,111) && !call.accepts(222,456,0,111,111) &&
         !call.accepts(123,455,0,111,111) && !call.accepts(123,456,1,111,111) &&

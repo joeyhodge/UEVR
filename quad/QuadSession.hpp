@@ -1,6 +1,7 @@
 #pragma once
 
 #include "QuadLayer.hpp"
+#include "QuadBaseball.hpp"
 #include "QuadMirror.hpp"
 #include "QuadSwitch.hpp"
 #include <algorithm>
@@ -221,6 +222,14 @@ struct Scene {
     bool planar_copies{};
     LinkedEcho linked{};
     XrTime confirmed_at{}; // Set only on the claimed copy, never by a draw.
+    std::optional<baseball::Windows> baseball_windows;
+
+    const XrFovf& render_fov(unsigned i) const {
+        return baseball_windows ? baseball_windows->common : sample.stage[i].fov;
+    }
+    Rect display_rect(unsigned i) const {
+        return baseball_windows ? baseball_windows->visible[i] : packet.expected[i].rect;
+    }
 };
 
 struct Ready {
@@ -249,7 +258,9 @@ public:
 
     std::optional<Atlas> layout() const {
         std::unique_lock lock{m_lock, std::try_to_lock};
-        return lock ? m_layout : std::nullopt;
+        if (!lock) { return {}; }
+        if (m_baseball) { return m_baseball->windows.visible; }
+        return m_layout;
     }
 
 #if defined(UEVR_QV_CLIENT_PREVIEW)
@@ -304,6 +315,7 @@ public:
         if (m_next_layout) {
             m_layout = m_next_layout;
             m_next_layout.reset();
+            m_baseball.reset();
         }
         sample.serial = ++m_sequence;
         m_current = sample;
@@ -315,18 +327,33 @@ public:
         return m_current;
     }
 
-    bool prepare(uint64_t epoch, uint32_t width, uint32_t height, Scene& scene) {
+    bool prepare(uint64_t epoch, uint32_t width, uint32_t height, Scene& scene, bool baseball_alignment = false) {
         std::scoped_lock lock{m_lock};
         if (!epoch || epoch != m_current.epoch || !m_current.serial) { return false; }
         if (width != m_width || height != m_height) {
+            m_baseball.reset();
             m_layout = pack(m_config, width, height, m_changed ? &*m_changed : nullptr);
             m_next_layout.reset();
             m_width = width;
             m_height = height;
         }
         if (!m_layout) { return false; }
+        scene.baseball_windows.reset();
+        if (baseball_alignment) {
+            const auto& views = m_current.stage;
+            if (!baseball::parallel(views)) { return false; }
+            if (!m_baseball || !m_baseball->matches(views)) {
+                const auto original = pack(m_config,width,height);
+                if (!original) { return false; }
+                m_baseball = baseball::make_plan(views,*original,*m_layout,width,height);
+                if (!m_baseball) { return false; }
+            }
+            scene.baseball_windows = m_baseball->windows;
+        } else {
+            m_baseball.reset();
+        }
         scene.sample = m_current;
-        scene.layout = *m_layout;
+        scene.layout = m_baseball ? m_baseball->raster : *m_layout;
         return true;
     }
 
@@ -350,10 +377,17 @@ public:
             scene.packet.height != scene.target.height || scene.packet.key.session != s.epoch ||
             scene.packet.key.sequence != s.serial || scene.packet.key.display_time != s.time ||
             scene.packet.key.image_ticket) { return false; }
+        // Authorize the complete raster against the current prepared plan.
+        // Its windows travel with this draw, not the next XR pose or resize.
+        if (bool(scene.baseball_windows) != bool(m_baseball)) { return false; }
+        if (m_baseball && (!m_layout || !m_baseball->matches(s.stage) ||
+            !m_baseball->accepts(*scene.baseball_windows) || scene.linked.enabled() ||
+            scene.layout != m_baseball->raster)) { return false; }
         if (m_layout) {
             if (m_width != scene.target.width || m_height != scene.target.height) { return false; }
+            const auto& raster = m_baseball ? m_baseball->raster : *m_layout;
             for (size_t i = 0; i < m_layout->size(); ++i) {
-                if (scene.packet.expected[i].rect != (*m_layout)[i]) { return false; }
+                if (scene.packet.expected[i].rect != raster[i]) { return false; }
             }
         }
         if (m_scene != scene.render_scene || m_player != scene.packet.key.owner || m_target != scene.target) {
@@ -467,6 +501,12 @@ public:
             scene.sample.serial != m_claimed) { return false; }
         bool consumed{};
         if (!assemble(out, scene.sample, scene.packet, scene.observed, ready->proof, chain, consumed)) { return false; }
+        if (scene.baseball_windows) {
+            for (unsigned i=0; i<4; ++i) {
+                const auto r = scene.display_rect(i);
+                out.views[i].subImage.imageRect = {{int32_t(r.x),int32_t(r.y)}, {int32_t(r.w),int32_t(r.h)}};
+            }
+        }
         if (mirror) { *mirror = desktop(scene); }
         m_last_sample = predicted;
         m_last_time = display;
@@ -489,14 +529,17 @@ public:
     }
 private:
     static DesktopMirror desktop(const Scene& scene) {
-        const auto& views = scene.packet.expected;
         DesktopMirror result{scene.target, scene.sample.epoch, scene.sample.frame,
-            {views[0].rect, views[1].rect}, {views[2].rect, views[3].rect}};
+            {scene.display_rect(0), scene.display_rect(1)}, {scene.display_rect(2), scene.display_rect(3)}};
+        // The aligned grid has no additional center density. Do not let
+        // one-pixel crop rounding turn desktop blending on and off with gaze.
+        if (scene.baseball_windows) { result.focus = {}; }
         for (unsigned i=0;i<4;++i) { result.fovs[i] = scene.sample.stage[i].fov; }
         return result;
     }
     void invalidate_locked() {
         ++m_storage;
+        m_baseball.reset();
         m_current = {};
         m_ready = {};
         m_pending = {};
@@ -505,6 +548,7 @@ private:
     Config m_config{};
     std::optional<Config> m_changed{};
     std::optional<Atlas> m_layout{}, m_next_layout{};
+    std::optional<baseball::Plan> m_baseball;
     uint32_t m_width{}, m_height{};
     mutable std::mutex m_lock;
     std::array<Scene,4> m_frames{};

@@ -110,6 +110,7 @@ struct EngineAdapter {
     PlanarSites planar{};
     uintptr_t legacy_device_offset{};
     uintptr_t legacy_calc_view_rva{};
+    bool legacy_optics{};
     constexpr bool legacy_passes() const { return image == Image::shipping427; }
     constexpr bool owns_legacy_device(uintptr_t offset) const {
         return legacy_passes() && legacy_device_offset && legacy_device_offset == offset;
@@ -146,10 +147,10 @@ constexpr bool shader_read_handoff(uint32_t access, uint8_t pipelines) {
 // live constructor layout proof. Unknown images must keep the native pair.
 const EngineAdapter* verified_engine_adapter();
 bool verified_legacy_device(uintptr_t device);
-const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure);
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* legacy_aa = nullptr);
 enum class Lighting57 { disabled, observing, ready, rejected };
 Lighting57 lighting57() noexcept;
-const char* project_blocker(bool request_linked);
+const char* project_blocker(bool request_linked, bool automatic_exposure);
 bool planar_enabled() noexcept;
 bool planar_ready() noexcept;
 bool planar_conflict() noexcept;

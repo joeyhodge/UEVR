@@ -162,6 +162,28 @@ bool identify(const Draw& d, Family& f, uintptr_t owner, int offset) {
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// This is inside the game-thread constructor, after UE has copied its
+// views and before it queues the renderer. Never edit the LocalPlayer's
+// originals, the wide pair, or State (temporal history).
+bool match_legacy_exposure(const Draw& d, const Family& f) {
+    using namespace shipping427;
+    const int n = f.pair ? 2 : 4;
+    const auto plan = exposure_plan(n, d.histories, d.legacy_owners);
+    if (plan == Exposure::reject || !d.adapter->legacy_optics) { return false; }
+    __try {
+        for (int i=0; i<n; ++i) {
+            if (field<Resolve>(f.views[i]+aa_offset) != d.resolved ||
+                field<uintptr_t>(f.views[i]+exposure_owner) != d.legacy_owners[i]) { return false; }
+        }
+        if (plan == Exposure::pair_focus) {
+            auto* reader = reinterpret_cast<uintptr_t*>(f.views[3]+exposure_owner);
+            if (uintptr_t(reader) % alignof(uintptr_t)) { return false; }
+            *reader = d.histories[2];
+        }
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 void* construct(void* self, const void* family, void* hit_proxy) {
     auto* result = construct_hook.unsafe_call<void*>(self, family, hit_proxy);
     auto* d = draw;
@@ -171,12 +193,15 @@ void* construct(void* self, const void* family, void* hit_proxy) {
     }
     Family f{.renderer=reinterpret_cast<uintptr_t>(self), .pair=!d->building()};
     if (!identify(*d, f, d->planar_family,0)) { return result; }
-    if (!f.pair || !observed_pair.load()) {
+    if (d->adapter->legacy_passes() && d->session->shared_exposure &&
+        !match_legacy_exposure(*d, f)) { return result; }
+    const bool planar = installed.load();
+    if (planar && (!f.pair || !observed_pair.load())) {
         std::lock_guard guard(table_mutex);
         if (!owners.add(f)) { return result; }
         registered.fetch_add(1, std::memory_order_release);
     }
-    d->scene.planar_copies = !f.pair;
+    d->scene.planar_copies = planar && !f.pair;
     d->renderer_verified = f.pair || d->session->journal.publish(d->scene);
     return result;
 }
@@ -246,7 +271,7 @@ void uniform427(const void* view, void* targets, const void* matrices, const voi
     remap_uniform<0xc5c>(view,output);
 }
 
-bool install(const EngineAdapter& adapter) {
+bool install(const EngineAdapter& adapter, bool planar) {
     const auto image = adapter.image;
     Sites s{};
     switch (image) {
@@ -264,6 +289,10 @@ bool install(const EngineAdapter& adapter) {
         hook = safetyhook::create_inline(reinterpret_cast<void*>(base+rva), callback, safetyhook::InlineHook::StartDisabled);
         return bool(hook);
     };
+    if (!planar) {
+        return adapter.legacy_passes() && adapter.legacy_optics &&
+            prepare(construct_hook,s.construct,&construct) && construct_hook.enable();
+    }
     // Publish the producer last. A partial installation cannot authorize
     // anything; enabled consumers remain transparent without a producer.
     return prepare(destroy_hook,s.destroy,&destroy) &&
@@ -281,10 +310,14 @@ bool verify_builder_copy(const Draw& d, uintptr_t renderer, uintptr_t source, in
         (offset == 0 || offset == 2) && identify(d,f,source,offset);
 }
 
-bool install_planar_adapter(const EngineAdapter& adapter) {
-    static const bool ok = install(adapter);
-    installed.store(ok);
-    return ok;
+bool install_renderer_adapter(const EngineAdapter& adapter, bool planar) {
+    // Global clip plane support is a read-only project setting. A later
+    // session cannot upgrade a constructor-only hook to a full planar hook.
+    static const bool with_planar = planar;
+    static const bool ok = install(adapter, with_planar);
+    if (!ok || with_planar != planar) { return false; }
+    installed.store(with_planar);
+    return true;
 }
 bool planar_enabled() noexcept { return installed.load(); }
 bool planar_ready() noexcept { return observed_pair.load(); }
