@@ -33508,15 +33508,22 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
             g_framework != nullptr &&
             g_framework->is_dx12();
         const auto bootstrap_failed = g_hook->m_native_stereo_localplayer_bootstrap_failed.load(std::memory_order_acquire);
-        const auto unavailable_view_count = ue59_dx11_fix ? 2u :
-            uevr::stellar_blade::warming_view_count(stellar_blade_ue426_dx12_runtime(),
+        const auto unavailable_view_count = [&] {
+            // Glory presents the original packed scene until the first accepted
+            // split. Rendering a singleton here leaves its right half black.
+            if (ue59_dx11_fix ||
+                uevr::ue60::glory::keep_warming_pair(g_hook->ue6_native_fix_supported(), bootstrap_failed)) {
+                return 2u;
+            }
+            return uevr::stellar_blade::warming_view_count(stellar_blade_ue426_dx12_runtime(),
                 hellblade_preserve_native_pair_while_warming || swgr_ue574_dx12_runtime(), bootstrap_failed);
+        };
 
         if (bootstrap_failed) {
             g_hook->invalidate_native_stereo_frame_packet(
                 NativeStereoFixState::FailedClosed,
                 "source-validated LocalPlayer ViewStates bootstrap failed");
-            return unavailable_view_count;
+            return unavailable_view_count();
         }
 
         auto rtm = g_hook->get_render_target_manager();
@@ -33553,7 +33560,7 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
             if (stellar_blade_ue426_dx12_runtime()) {
                 SPDLOG_INFO_ONCE("[StellarBlade][NativeStereoFix] Preserving both native views until renderer hooks and capture ownership are ready");
             }
-            return unavailable_view_count;
+            return unavailable_view_count();
         }
 
         if (!scene_capture_rt_ready) {
@@ -33562,7 +33569,7 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
                 "capture target is initializing");
             rtm->create_scene_capture();
 
-            return unavailable_view_count;
+            return unavailable_view_count();
         }
 
         // The linked renderer owns the status on this path. Do not overwrite a
@@ -43142,6 +43149,33 @@ void VRRenderTargetManager_Base::destroy_scene_capture() {
     }
 }
 
+namespace {
+bool glory_ui_change_root(const sdk::object_liveness::Identity& owner, bool acquire) {
+    namespace proof = uevr::ue60::glory;
+    if (!GameThreadWorker::get().is_same_thread() || !glory_ue60_image() ||
+        sdk::UObjectBase::get_internal_index_offset() != 0xc) { return false; }
+
+    const auto ops = proof::reviewed_ui_roots(sdk::discovery::process_memory(), glory_ue60_runtime());
+    auto* const array = sdk::FUObjectArray::get();
+    if (!array || reinterpret_cast<uintptr_t>(array) != ops.objects) { return false; }
+
+    int32_t index{};
+    const auto current = sdk::observe_uobject(reinterpret_cast<const sdk::UObjectBase*>(owner.object));
+    if (!current || !safe_read_value(owner.object + 0xc, index) ||
+        !proof::can_change_ui_root(owner, *current, index, acquire)) { return false; }
+    auto* const item = array->get_object(index);
+    if (!item || !is_writable_process_range(reinterpret_cast<uintptr_t>(item), sizeof(uint64_t)) ||
+        reinterpret_cast<uintptr_t>(item->get_object()) != owner.object) { return false; }
+
+    using RootFlags = bool (*)(sdk::FUObjectItem*, uint32_t);
+    const auto change = reinterpret_cast<RootFlags>(acquire ? ops.set : ops.clear);
+    if (!change(item, proof::ui_root_flag)) { return false; }
+    // Retain the acquisition receipt even if the post-check fails. Retirement
+    // revalidates the original identity on the game thread before clearing it.
+    return acquire || (sdk::is_current_object(owner) && !(item->get_flags() & proof::ui_root_flag));
+}
+}
+
 struct VRRenderTargetManager_Base::UE58UITextureOwner {
     inline static std::atomic_bool servicing_enabled{};
     sdk::UObjectReference<sdk::UTexture> texture{nullptr};
@@ -43152,6 +43186,7 @@ struct VRRenderTargetManager_Base::UE58UITextureOwner {
     Microsoft::WRL::ComPtr<ID3D12Resource> glory_native;
     ID3D12Device* glory_device{};
     UE58UITextureOwner* next_retired{};
+    std::optional<sdk::object_liveness::Identity> glory_root;
     std::optional<sdk::object_liveness::Identity> mib_root;
     uevr::ue58_owned_ui::Resource mib_hud_resource{};
     uintptr_t mib_hud_native{};
@@ -43188,7 +43223,11 @@ struct VRRenderTargetManager_Base::UE58UITextureOwner {
             std::unique_ptr<UE58UITextureOwner> owner{head};
             head = owner->next_retired;
             try {
-                if (owner->mib_root) {
+                if (owner->glory_root) {
+                    if (!glory_ui_change_root(*owner->glory_root, false)) {
+                        SPDLOG_WARN("[UE6][Glory][SlateUI] Retired UI root could not be verified; no raw flag fallback");
+                    }
+                } else if (owner->mib_root) {
                     if (!mib_hud_set_native_root(*owner->mib_root, false)) {
                         SPDLOG_WARN("[MIBChase][HUD] Retired UI root did not validate; leaving it untouched");
                     }
@@ -43344,7 +43383,22 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
         }
         auto* world_context = static_cast<sdk::UObject*>(world);
         const bool mib = mib_hud_image_base() != 0;
-        if (pbz_ue574_dx12_runtime() || mib) {
+        const bool glory = glory_ue60_image() && glory_ue60_runtime().build;
+        if (glory) {
+            // Kismet uses the context as Outer. A registered root must not
+            // keep the old UWorld alive across level travel.
+            const auto property = engine->get_property_data(L"GameInstance");
+            if (!property || !safe_read_value(reinterpret_cast<uintptr_t>(property), world_context) ||
+                !world_context || world_context == world) {
+                fail("Glory persistent GameInstance is not ready");
+                return;
+            }
+            const auto instance = sdk::observe_uobject(world_context);
+            if (!instance || !sdk::is_current_object(instance->identity)) {
+                fail("Glory GameInstance did not validate");
+                return;
+            }
+        } else if (pbz_ue574_dx12_runtime() || mib) {
             world_context = engine->get_property<sdk::UObject*>(L"GameInstance");
             if (world_context == nullptr) {
                 fail("persistent GameInstance is not ready");
@@ -43353,8 +43407,6 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
         }
         auto owner = std::shared_ptr<UE58UITextureOwner>{new UE58UITextureOwner{}, &UE58UITextureOwner::retire};
         const float clear_color[4]{};
-        // Use a persistent context for PBZ and MIB across map changes; retain other titles'
-        // existing Outer, format and flags.
         // This engine call can flush rendering, so no lifecycle/worker lock is held.
         auto* texture = kismet->create_render_target_2d(
             reinterpret_cast<sdk::UWorld*>(world_context), ticket->width, ticket->height, 2, clear_color, false);
@@ -43362,7 +43414,24 @@ void VRRenderTargetManager_Base::service_ue58_ui_game_thread() {
             fail("CreateRenderTarget2D returned no texture");
             return;
         }
-        if (mib) {
+        if (glory) {
+            const auto observed = sdk::observe_uobject(texture);
+            sdk::UObject* outer{};
+            if (!observed ||
+                !safe_read_value(observed->identity.object + sdk::UObjectBase::get_outer_private_offset(), outer) ||
+                outer != world_context || !glory_ui_change_root(observed->identity, true)) {
+                fail("Glory native UI root was not established");
+                return;
+            }
+            owner->glory_root = observed->identity;
+            const auto registered = sdk::observe_uobject(texture);
+            if (!registered || !uevr::ue60::glory::can_change_ui_root(
+                *owner->glory_root, *registered, observed->identity.index, false)) {
+                fail("Glory native UI root did not validate after registration");
+                return;
+            }
+            SPDLOG_INFO("[UE6][Glory][SlateUI] Registered UI owner with native GC for generation {}", ticket->generation);
+        } else if (mib) {
             const auto observed = sdk::observe_uobject(texture);
             if (!observed || !mib_hud_set_native_root(observed->identity, true)) {
                 fail("MIB native UI root was not established");
