@@ -4,7 +4,7 @@
 #include <span>
 #include "QuadIndexed.hpp"
 namespace uevr::quadview {
-enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427, shipping52, shipping532 };
+enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427, shipping52, shipping532, shipping544 };
 enum class Shape57 : uint8_t { contiguous, chained_classic_draw, chained_extended_draw };
 
 constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint32_t patch) noexcept {
@@ -13,6 +13,7 @@ constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint
     switch (image) {
     case Image::shipping52: return minor == 2 && patch <= 1;
     case Image::shipping532: return minor == 3 && patch == 2;
+    case Image::shipping544: return minor == 4 && patch == 4;
     case Image::shipping57: return minor == 7 && patch <= 4;
     case Image::development58: return minor == 8 && patch == 4;
     case Image::development59:
@@ -42,7 +43,8 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     }
     if (major == 5) {
         if (version_matches(Image::shipping52, major, minor, patch) ||
-            version_matches(Image::shipping532, major, minor, patch)) { return nullptr; }
+            version_matches(Image::shipping532, major, minor, patch) ||
+            version_matches(Image::shipping544, major, minor, patch)) { return nullptr; }
         if (version_matches(Image::shipping57, major, minor, patch) ||
             version_matches(Image::development58, major, minor, patch) ||
             version_matches(Image::development59, major, minor, patch)) { return nullptr; }
@@ -53,7 +55,7 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     return "Native: unknown engine layout";
 }
 
-// The reviewed UE4.27.2, UE5.2, UE5.3.2 and UE5.7 getters select the first reference (+8) on the game
+// The reviewed Shipping getters select the first reference (+8) on the game
 // thread. This is an identity check, not ownership of the pointed-to object.
 struct ViewportHead57 {
     uintptr_t table{}, texture{};
@@ -137,12 +139,18 @@ struct EngineAdapter {
         switch (image) {
         case Image::shipping52:  return {0x2d8,0xc8,0x23e0};
         case Image::shipping532: return {0x2e0,0xe0,0x24f0};
+        case Image::shipping544: return {0x2e0,0xf0,0x2530};
         default: return {};
         }
     }
     constexpr bool indexed_pairs() const { return pair_layout().init_slot != 0; }
+    constexpr bool indexed_all_views() const { return image == Image::shipping544; }
+    constexpr bool deferred_settings() const { return image == Image::shipping544; }
+    constexpr bool direct_bootstrap() const { return image == Image::shipping532 || image == Image::shipping544; }
     constexpr bool legacy_passes() const { return image == Image::shipping427; }
     constexpr bool allocation_slate() const { return legacy_passes() || indexed_pairs(); }
+    // These layouts can Present a separate, verifiable UI layer during LoadMap.
+    constexpr bool loading_slate() const { return image == Image::shipping544 || image == Image::shipping57; }
     constexpr bool owns_legacy_device(uintptr_t offset) const {
         return legacy_passes() && legacy_device_offset && legacy_device_offset == offset;
     }
