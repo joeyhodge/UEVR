@@ -27,11 +27,17 @@ bool history(const LocalStates& states, unsigned index, uintptr_t expected, Read
         read(states.data+index*0x38+8,actual) && actual == expected;
 }
 
-// The two indexed builds expose the same spatial AA and method fields,
+// The two indexed builds expose the same resolved AA and method fields,
 // at different locations in FSceneView.
 struct Resolve {
     uint32_t aa{}, method{};
     constexpr bool spatial() const { return aa <= 1 && method == 0; }
+    constexpr bool matches(int temporal) const {
+        // Standard TAA at 1:1, not TAAU. UE selects TemporalUpscale for
+        // TSR even with both resolution fractions exactly 1.0.
+        return temporal == 0 ? spatial() : temporal == 2 ? aa == 2 && method == 0 :
+               temporal == 4 && aa == 4 && method == 1;
+    }
 };
 static_assert(sizeof(Resolve) == 8);
 

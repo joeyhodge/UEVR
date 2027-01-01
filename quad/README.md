@@ -43,14 +43,24 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
   Only use manual exposure (`0`) if the Native image looks correct with it.
   Some Shipping builds ignore console overrides.
-  On UE5.2 and UE5.3.2, use Off or FXAA, dynamic resolution off and the game's normal
-  `r.EyeAdaptationQuality=2` or manual exposure (0). Keep `r.ScreenPercentage=100`.
+- **UE5.2 and UE5.3.2:** Off and FXAA remain available. With a matching
+  **TAA/TSR constructor** in `quad-preflight`, try built-in TAA
+  (`r.AntiAliasingMethod=2`, `r.TemporalAA.Upsampling=0`) or built-in TSR
+  (`r.AntiAliasingMethod=4`). Choose before injection and restart to change
+  temporal method. This is **native-resolution AA**, not a resolution upscaler.
+  Use `r.DynamicRes.OperationMode=0`, `r.ScreenPercentage=100` and the game's
+  normal `r.EyeAdaptationQuality=2` or manual exposure (0). TSR history can
+  be more expensive than TAA; `r.TSR.History.ScreenPercentage=100` is a
+  separate, optional GPU cost/quality trade-off if the game uses 200.
   In Expedition, 70% spatial scaling showed bands even in Native and misplaced
-  views in Quad despite valid output rectangles. Check the actual driver, too.
-  For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
-  zero can wash out even the Native baseline. No temporal upscalers, dynamic gaze,
+  views in Quad despite valid output rectangles. The game can reapply 70%
+  on level load even if a frozen slider says 100. Check the actual console
+  value after loading, then switch. Quad never forces it.
+- For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
+  zero can wash out even the Native baseline. No TAAU, DLSS, FSR, dynamic gaze,
   instancing, shader conversion, constant-buffer rewriting or independent depth submission.
-- **UE5.3.2 / LIFTED:** Select **Off** in the game's AA settings (no FXAA option).
+- **UE5.3.2 / LIFTED:** For the spatial control select **Off** in the game's AA settings
+  (no FXAA option). For temporal testing select **TAA** or **TSR** with the settings above.
   If UEVR reports **FidelityFX proxy Present**, turning off frame generation alone
   may not restore direct presentation. Close the game, back up its per-user
   `Engine.ini`, set `r.FidelityFX.FI.OverrideSwapChainDX12=0` under
@@ -203,8 +213,8 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 4.27.2 | Four reviewed monolithic Win64 Shipping layouts with synchronous D3D12 Present. Separate checks for clip planes, TAA and per-pair exposure. No D3D11 or linked lighting. |
 | 5.0 | Indexed views with initial allocation and growth. The sampled 5.0.3 viewport uses a self-resolve, not the 5.1+ explicit transition. Verify the final resource state and legacy command list submission separately. |
 | 5.1 | No verified layout. Family and State move relative to 5.0. |
-| 5.2.0-5.2.1 | One monolithic Win64 Shipping layout. Optional linked lighting; no global clip planes. The reviewed 5.2.0 source matches the 5.2.1 paths, not a separate runtime test. |
-| 5.3.2 | One monolithic Win64 Shipping layout, direct single-GPU D3D12 only. No linked lighting or global clip planes. Other 5.3 builds stay Native. |
+| 5.2.0-5.2.1 | One monolithic Win64 Shipping layout. Optional built-in TAA/TSR and linked lighting; no global clip planes. The reviewed 5.2.0 source matches the 5.2.1 paths, not a separate runtime test. |
+| 5.3.2 | One monolithic Win64 Shipping layout, direct single-GPU D3D12 only. Optional built-in TAA/TSR; no linked lighting or global clip planes. Other 5.3 builds stay Native. |
 | 5.4-5.5 | Verify indexed growth, draw and Present call sites per binary. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
 | 5.7.0-5.7.4 | One monolithic Win64 Shipping code layout. Tested on 5.7.0 and 5.7.4, not every patch or compiler configuration. The Editor layout differs. |
@@ -328,12 +338,30 @@ across both pairs. This can leave different brightness between wide and focus.
 Only the two verified monoscopic culling call sites may query an extra pose
 and projection, once per constructed view. They never consume a display slot.
 
-The stock fixed spatial driver must belong to the same family, have equal
-resolution fraction and upper bound, and leave secondary resolution at 1.
-Check the final unscaled rectangles, not scaled internal shading sizes. Reject
-raw output, temporal or custom upscalers. At Present require the original direct
+The stock fixed resolution driver must belong to the same family and report
+1.0 for the primary fraction, upper bound and secondary fraction. Check the
+final unscaled rectangles, not scaled internal shading sizes. Reject raw
+output, TAAU and custom upscalers. At Present require the original direct
 submission chain, texture owner and scalar SRV mask (0x30). The desktop mirror
 can use the independently allocated Slate texture, not a scene fallback.
+
+For built-in temporal AA on these two indexed layouts, prove the packed
+Native pair on both threads before switching. Recheck the renderer's actual
+views after extensions, including the selected AA, resolution method,
+jitter permission, rectangles and unique
+history owners. TSR selects Unreal's temporal resolution method even at 1:1.
+Linked lighting must echo both pairs in order. When the atlas, session or
+history owners change, flag a camera cut on the verified source views and
+require the renderer to echo it for every affected view. Unreal resets its
+own histories; UEVR does not clear, copy or share them.
+The same OpenXR timing and pose checks still apply.
+
+**Temporal simulator coverage (D3D12):** Both TAA and TSR switched from
+Native to Quad and back in Expedition gameplay (5.2.1, linked lighting)
+and the LIFTED menu (5.3.2). Those are not headset tests. Under load in
+Expedition, some frames during simulated head movement were withheld when
+the rendered views could not be verified for display. The pilot does not
+reuse stale poses to cover those gaps.
 
 **UE5.3.2:** Verify the split unwind ranges, local-player slots, constructor,
 driver and texture lifetimes independently of 5.2. Before loading the API layer,
@@ -365,6 +393,12 @@ image. In The Complex: Expedition, try `r.PostProcessing.DisableMaterials 1`
 if objects appear twice. This also removes unrelated post-process materials;
 restore the previous value (normally 0) to undo it. Quad never forces this CVar.
 This addresses distortion, not missing lighting.
+
+In Expedition's locker room, a cyan tint on the right side of the stereo
+pair was also visible in Native before switching. In a stationary Native
+comparison, `r.VolumetricFog 0` removed the tint and restoring it to 1
+brought the tint back. Use this only as a diagnostic: it removes volumetric
+fog from the scene. Quad does not change this setting.
 
 The 5.7 live checks still require a direct DXGI call chain, single GPU, and the separated
 viewport texture in graphics SRV access with the expected native owner. The local

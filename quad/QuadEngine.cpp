@@ -17,6 +17,7 @@
 #include "Quad52.hpp"
 #include "Quad532.hpp"
 #include "QuadLinkCommon.hpp"
+#include "QuadTemporal.hpp"
 #include "Quad57.hpp"
 #include "Quad427.hpp"
 #include "Quad427Optics.hpp"
@@ -218,7 +219,7 @@ const char* project_blocker(bool request_linked, bool automatic_exposure) {
     return nullptr;
 }
 
-const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* legacy_aa) {
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* requested_aa, bool qualifying) {
     using S = PreviewSetting;
     const auto check = preview_setting_blocker;
     if (adapter.legacy_passes()) {
@@ -227,8 +228,18 @@ const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure
                 aa == 2 ? sdk::get_cvar_int(L"Engine", L"r.TemporalAA.Upsampling") : std::nullopt)) {
             return "Native: UE4.27 needs Off, FXAA or verified TAA without temporal upsampling";
         }
-        if (legacy_aa) { *legacy_aa = *aa; }
-    } else if (auto p = check(S::anti_aliasing, sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod"))) { return p; }
+        if (requested_aa) { *requested_aa = *aa; }
+    } else {
+        const auto aa = sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod");
+        if (adapter.temporal_capable() && temporal::mode(aa.value_or(-1))) {
+            // Once active, check the resolved method on both threads instead
+            // of looking up an extra CVar by name on every Draw.
+            if (qualifying && *aa == 2 && sdk::get_cvar_int(L"Engine", L"r.TemporalAA.Upsampling") != 0) {
+                return "Native: Quad TAA requires r.TemporalAA.Upsampling=0, not TAAU";
+            }
+        } else if (auto p = check(S::anti_aliasing, aa)) { return p; }
+        if (requested_aa) { *requested_aa = *aa; }
+    }
     if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }

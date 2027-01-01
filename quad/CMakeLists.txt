@@ -1,7 +1,7 @@
 set(UEVR_QV_EMBED_ZIP "" CACHE FILEPATH "Official Quad-Views-Foveated v2.0.1 Embed archive (optional)")
 set(UEVR_QV_PREVIEW_ROOT "" CACHE PATH "Developer-only: reviewed Quad-Views-Foveated ReleaseEmbed checkout")
 set(UEVR_QV_PREVIEW_DLL_SHA256 "" CACHE STRING "Expected SHA256 of the locally built preview DLL")
-add_library(quad-protocol STATIC QuadLayer.cpp QuadProtocol.cpp)
+add_library(quad-protocol STATIC QuadLayer.cpp QuadProtocol.cpp QuadTemporal.cpp)
 target_compile_features(quad-protocol PUBLIC cxx_std_23)
 target_include_directories(quad-protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(quad-protocol PUBLIC openxr_loader PRIVATE bcrypt)

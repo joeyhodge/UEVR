@@ -87,7 +87,9 @@ struct Draw {
     std::array<std::array<double, 6>,2> before{}, after{};
     std::array<Matrix,4> matrices{};
     std::array<uintptr_t,4> histories{};
-    int legacy_aa{};
+    int requested_aa{};
+    uint64_t native_ticket{};
+    uint32_t native_frame{};
     shipping427::Resolve resolved{};
     std::array<uintptr_t,4> legacy_owners{};
     LocalStates local_states{};

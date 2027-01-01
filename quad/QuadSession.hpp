@@ -4,6 +4,7 @@
 #include "QuadBaseball.hpp"
 #include "QuadMirror.hpp"
 #include "QuadSwitch.hpp"
+#include "QuadTemporal.hpp"
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -220,6 +221,8 @@ struct Scene {
     uint64_t storage{};
     bool rendered{};
     bool planar_copies{};
+    bool temporal{};
+    bool history_reset{};
     LinkedEcho linked{};
     XrTime confirmed_at{}; // Set only on the claimed copy, never by a draw.
     std::optional<baseball::Windows> baseball_windows;
@@ -405,8 +408,23 @@ public:
         return true;
     }
 
+    // Used only while qualifying Native for a switch, not steady-state submission.
+    void probe(temporal::Probe sample) {
+        std::scoped_lock lock{m_lock};
+        m_probes[sample.frame % m_probes.size()] = sample;
+    }
+    bool confirm_probe(uint64_t ticket, uint32_t frame, const temporal::Echo* echo = nullptr,
+                       uintptr_t viewport = 0, uintptr_t scene = 0, uint64_t generation = 0) {
+        std::scoped_lock lock{m_lock};
+        auto& p = m_probes[frame % m_probes.size()];
+        if (!ticket || ticket != p.ticket || frame != p.frame || p.rejected) { return false; }
+        if (echo) { return p.observe(viewport,scene,generation,*echo); }
+        p.drawn = true;
+        return p.rendered;
+    }
+
     bool render(uint64_t epoch, uint32_t frame, uintptr_t viewport, uint64_t generation, uintptr_t render_scene,
-                uintptr_t family = 0, bool* focus = nullptr) {
+                uintptr_t family = 0, bool* focus = nullptr, const temporal::Echo* echo = nullptr) {
         if (focus) { *focus = false; }
         std::scoped_lock lock{m_lock};
         auto& scene = m_frames[frame % m_frames.size()];
@@ -415,6 +433,8 @@ public:
         auto& pair = scene.linked;
         if (focus && pair.enabled()) { *focus = family == pair.families[1]; }
         if (scene.rendered || generation != scene.target.generation || !render_scene || scene.render_scene != render_scene ||
+            (scene.temporal && (!echo || !echo->matches(scene.packet,pair.enabled(),pair.wide_seen) ||
+                                (scene.history_reset && echo->cuts != echo->count))) ||
             (pair.enabled() && pair.families[pair.wide_seen ? 1 : 0] != family)) {
             scene.observed.bad = true;
             if (m_pending && m_pending->sample.serial == scene.sample.serial) { m_pending = {}; }
@@ -544,6 +564,7 @@ private:
         m_ready = {};
         m_pending = {};
         m_frames = {};
+        m_probes = {};
     }
     Config m_config{};
     std::optional<Config> m_changed{};
@@ -552,6 +573,7 @@ private:
     uint32_t m_width{}, m_height{};
     mutable std::mutex m_lock;
     std::array<Scene,4> m_frames{};
+    std::array<temporal::Probe,4> m_probes{};
     Sample m_current{};
     std::optional<Scene> m_pending;
     std::optional<Ready> m_ready;
@@ -693,6 +715,8 @@ struct Session {
     XrSystemId prepared_system{};
     bool shared_exposure{}; // immutable after publication
     bool linked52{}; // immutable; only with a verified UE5.2 builder
+    temporal::Config temporal_config{};
+    temporal::Layout last_layout{}; // game thread only
     Journal journal{};
     bool candidate{};
     std::atomic<bool> suspended{};
