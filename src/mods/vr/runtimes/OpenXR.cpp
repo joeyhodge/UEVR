@@ -4543,6 +4543,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::optional<uevr::quadview::Projection> quad_projection;
     bool startup_echo{}, planar_echo{};
+    uevr::quadview::LateRender late_render{};
     bool quad_missed_pose{};
     bool sent_projection{};
     XrTime quad_confirmed_at{};
@@ -4565,9 +4566,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             frame_state.predictedDisplayPeriod < 1'000'000'000;
         const bool check_startup = !quad->recovery.startup_complete && quad_frame &&
             *quad_frame == submit_state.frame_count;
+        const bool check_load = quad_missed_pose && quad->legacy427 && !movie_eligible &&
+            quad->recovery.load_candidate() &&
+            frame_state.predictedDisplayTime - stamp.time >= uevr::quadview::Recovery::budget;
         const bool projected = quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
                 submit_state.frame_count, stamp.time, stage_space, handle, drawable, mirror,
-                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at);
+                check_startup ? &startup_echo : nullptr, check_startup ? &planar_echo : nullptr, quad_confirmed_at,
+                check_load ? &late_render : nullptr);
         // Retire the scene ticket even for a movie. Never submit the game's
         // post-process projection behind the same opaque movie a second time.
         const auto movie = movie_eligible ? swapchains.find(movie_index) : swapchains.end();
@@ -4661,7 +4666,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const bool overloaded = quad->using_linked52() &&
             quad->recovery.repeated_lateness(visible,submitted,quad_missed_pose);
         const bool timed_out = quad->recovery.failed(visible, submitted,
-            frame_state.predictedDisplayTime, startup_echo, planar_echo);
+            frame_state.predictedDisplayTime, startup_echo, planar_echo,
+            result == XR_SUCCESS && late_render.epoch ? &late_render : nullptr);
+        if (!timed_out && quad->recovery.final_attempt) {
+            SPDLOG_INFO("[QuadViews] UE4.27: two late render echoes during a stall; waiting for one fresh projection");
+        }
         if (timed_out || overloaded || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
             if (quad->change.request(false)) {
                 quad->missed_deadline.store(timed_out || overloaded);

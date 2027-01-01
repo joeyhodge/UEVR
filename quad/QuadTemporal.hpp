@@ -13,6 +13,9 @@ struct Config {
     int aa{};
     uintptr_t image{};
     bool enabled() const { return aa != 0; }
+    bool supported() const {
+        return adapter && adapter->temporal_capable() && (aa == 2 || (aa == 4 && adapter->indexed_pairs()));
+    }
 };
 
 // Only identities, never retained engine references. The game thread owns

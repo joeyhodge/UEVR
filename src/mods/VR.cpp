@@ -3132,6 +3132,7 @@ std::optional<std::string> VR::initialize_openxr() {
     int quad_aa{};
     uevr::quadview::temporal::Config quad_temporal{};
     bool quad_linked52{};
+    bool quad_legacy427{};
     bool quad_cold_target{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
@@ -3158,6 +3159,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 quad_status(reason);
             } else {
                 quad_cold_target = adapter->image == uevr::quadview::Image::shipping532;
+                quad_legacy427 = adapter->legacy_passes();
                 if (adapter->temporal_capable() && uevr::quadview::temporal::mode(quad_aa)) {
                     quad_temporal = {adapter,quad_aa,reinterpret_cast<uintptr_t>(utility::get_executable())};
                     SPDLOG_INFO("[QuadViews] Checking built-in {} at 100% on both threads",quad_aa == 2 ? "TAA" : "TSR");
@@ -3265,6 +3267,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->shared_exposure = quad_shared_exposure;
                 trial->temporal_config = quad_temporal;
                 trial->linked52 = quad_linked52;
+                trial->legacy427 = quad_legacy427;
                 trial->cold_native_target.store(quad_cold_target, std::memory_order_relaxed);
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);

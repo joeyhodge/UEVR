@@ -103,6 +103,53 @@ struct Sites {
     }
 };
 
+// Optional 1:1 temporal path. Match both the driver created in Draw and
+// its renderer-side Fork. Neither the AA CVar nor the output rect proves
+// which fraction or per-view postprocess multiplier UE will actually use.
+template<class Read, class Code, class Relative>
+uint32_t temporal_driver(uintptr_t base, const unwind::Layout& image, const Sites& s,
+                         Read& read, Code& code, Relative& relative) {
+    using image_contract::witness;
+    const bool padded = s.ctor_length == 0x112f;
+    const bool folded = s.inlined;
+    if (folded && !padded && s.ctor_length != 0x1143) { return 0; }
+    const auto reg = uint8_t(folded ? 0x85 : 0x87);
+    const auto cut = s.ctor + (padded ? 0x448 : folded ? 0x43e : 0x443);
+    const auto jitter = s.ctor + (padded ? 0xd3d : folded ? 0xd3f : 0xd46);
+    if (!witness(code,cut,{0x41,0xf,0xb6,reg,0xdc,1,0,0,0x88,0x83,0x90,0xd,0,0,
+            0x49,0x8b,reg,0xc0,1,0,0,0x48,0x89,0x83,0x94,0xd,0,0,0x48,0x89,0xbb,0x9c,0xd,0,0}) ||
+        !witness(code,jitter,{0xc6,0x83,0x18,0xc,0,0,1})) { return 0; }
+
+    const auto site = s.draw + (padded ? 0x763 : folded ? 0x75e : 0x741);
+    const auto scale = s.draw + (padded ? 0x5fd : folded ? 0x5f8 : 0x5de);
+    const uint16_t family = folded ? 0x270 : 0x1c0;
+    const uint16_t secondary = family + 0xa4, slot = family + 0xb0;
+    if (!witness(code,scale,{0xf3,0xf,0x11,0x85,uint8_t(secondary),uint8_t(secondary>>8),0,0}) ||
+        !witness(code,site-15,{0x48,0x8d,0x95,uint8_t(family),uint8_t(family>>8),0,0,0x48,0x8b,0xc8,0xe8}) ||
+        !witness(code,site,{0x48,0x8d,5}) || !witness(code,site+7,{0x48,0x89,3}) ||
+        !witness(code,site+(folded ? 15 : 14),{0x48,0x89,0x9d,uint8_t(slot),uint8_t(slot>>8),0,0})) { return 0; }
+    const auto table = relative(site+3);
+    const auto ctor = relative(site-4);
+    std::array<uintptr_t,4> methods{};
+    if (!table || table%8 || !image.constants.covers(table,sizeof(methods)) ||
+        !read(base+table,methods.data(),sizeof(methods)) || !ctor ||
+        !witness(code,ctor+19,{0xf3,0xf,0x11,0x51,0x10,0xf3,0xf,0x11,0x41,0x14,
+                                0x48,0x89,0x51,8,0x44,0x88,0x49,0x18,0xc3})) { return 0; }
+    for (auto& p : methods) {
+        if (p <= base || !image.code.covers(p-base,1)) { return 0; }
+        p -= base;
+    }
+    const auto fork = uint32_t(methods[2]), compute = uint32_t(methods[3]);
+    if (!witness(code,fork+31,{0xf3,0xf,0x10,0x4b,0x14,0x48,0x8d,0xd}) || relative(fork+39)!=table ||
+        !witness(code,fork+43,{0x44,0xf,0xb6,0x43,0x18,0xf3,0xf,0x10,0x43,0x10,0xf3,0xf,0x11,0x40,0x10,
+            0xf3,0xf,0x11,0x48,0x14,0x48,0x89,8,0x44,0x88,0x40,0x18,0x48,0x89,0x78,8}) ||
+        !witness(code,compute,{0x48,0x8b,0x41,8,0x4c,0x8b,0xda,0x4c,0x8b,0xc1,0xf7,0x40,0x28,0,0,8,0,0x74,0x6f}) ||
+        !witness(code,compute+0x32,{0x41,0x80,0x78,0x18,0,0xf3,0x41,0xf,0x10,0x48,0x10,0x74,0x17,0x48,
+            0x8b,0,0x48,0x8b,0xc,uint8_t(folded ? 0x10 : 2),0xf3,0xf,0x10,0x81,0xb8,0x13,0,0,
+            0xf3,0xf,0x59,0xc2,0xf3,0xf,0x59,0xc8})) { return 0; }
+    return table;
+}
+
 template<class Read>
 std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read,
                                       unwind::Sections sections = unwind::Sections::standard) {
@@ -259,6 +306,7 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read,
         witness(code,aa+0x5f,{0x48,0x8b,0x43,8,0x48,0x8b,0xcb,0x48,0x89,0x83,0x68,0x16,0,0}) &&
         (f ? witness(code,aa+0x8b,{0x48,0x8b,0x47,8,0x48,0x89,0x83,0x68,0x16,0,0})
            : witness(code,aa+0x8e,{0x48,0x8b,0x4f,8,0x48,0x89,0x8b,0x68,0x16,0,0}));
+    const auto driver = optics ? temporal_driver(base,*image,s,read,code,relative) : 0u;
     return EngineAdapter{
         .image=Image::shipping427, .count_return_rva=count, .view_constructor_rva=ctor,
         .viewport_subobject=0x28, .screen_percentage=0xb0,
@@ -270,7 +318,8 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read,
         .viewport_vtable=table, .viewport_getter=s.getter,
         .planar=planar.resolve(f,compact,padded,relative(count-(f ? 21 : 20)),*image,code,relative),
         .legacy_device_offset=padded ? 0xb28u : 0xaf8u, .legacy_calc_view_rva=calc_view,
-        .legacy_optics=optics
+        .legacy_optics=optics, .legacy_percentage_table=driver,
+        .temporal_cut=driver ? 0xd90u : 0u, .temporal_jitter=driver ? 0xc18u : 0u
     };
 }
 

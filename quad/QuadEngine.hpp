@@ -114,9 +114,13 @@ struct EngineAdapter {
     uintptr_t legacy_device_offset{};
     uintptr_t legacy_calc_view_rva{};
     bool legacy_optics{};
+    uintptr_t legacy_percentage_table{};
     // Optional constructor witnesses; leaving these empty keeps spatial Quad available.
     uintptr_t temporal_cut{}, temporal_jitter{};
-    bool temporal_capable() const { return indexed_pairs() && temporal_cut && temporal_jitter; }
+    bool temporal_capable() const {
+        return temporal_cut && temporal_jitter &&
+            (indexed_pairs() || (legacy_passes() && legacy_optics && legacy_percentage_table));
+    }
     struct IndexedSites {
         uintptr_t init{}, calc{}, texture_table{}, texture_getter{};
         uintptr_t cull_offset_return{}, cull_projection_return{};
