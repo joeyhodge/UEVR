@@ -114,6 +114,9 @@ struct EngineAdapter {
     uintptr_t legacy_device_offset{};
     uintptr_t legacy_calc_view_rva{};
     bool legacy_optics{};
+    // Optional constructor witnesses; leaving these empty keeps spatial Quad available.
+    uintptr_t temporal_cut{}, temporal_jitter{};
+    bool temporal_capable() const { return indexed_pairs() && temporal_cut && temporal_jitter; }
     struct IndexedSites {
         uintptr_t init{}, calc{}, texture_table{}, texture_getter{};
         uintptr_t cull_offset_return{}, cull_projection_return{};
@@ -170,7 +173,8 @@ constexpr bool shader_read_handoff(uint32_t access, uint8_t pipelines) {
 const EngineAdapter* verified_engine_adapter();
 bool verified_legacy_device(uintptr_t device);
 const char* presentation_blocker(const EngineAdapter& adapter);
-const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* legacy_aa = nullptr);
+const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* requested_aa = nullptr,
+                             bool qualifying = true);
 enum class Lighting { disabled, observing, ready, rejected };
 Lighting linked_lighting() noexcept;
 const char* project_blocker(bool request_linked, bool automatic_exposure);

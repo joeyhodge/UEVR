@@ -3129,6 +3129,8 @@ std::optional<std::string> VR::initialize_openxr() {
     // always Native, with a live change possible after viewport verification.
     std::optional<uevr::quadview::LayerScope> layer;
     bool quad_shared_exposure{};
+    int quad_aa{};
+    uevr::quadview::temporal::Config quad_temporal{};
     bool quad_linked52{};
     bool quad_cold_target{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
@@ -3140,7 +3142,7 @@ std::optional<std::string> VR::initialize_openxr() {
             quad_status(blocker);
         } else if (const auto* adapter = uevr::quadview::verified_engine_adapter(); m_openxr->instance || !adapter) {
             quad_status("Native: existing XR instance or unverified engine image");
-        } else if (const auto* blocker = uevr::quadview::settings_blocker(*adapter, quad_shared_exposure)) {
+        } else if (const auto* blocker = uevr::quadview::settings_blocker(*adapter, quad_shared_exposure, &quad_aa)) {
             quad_status(blocker);
         } else if (const auto* blocker = uevr::quadview::presentation_blocker(*adapter)) {
             quad_status(blocker);
@@ -3156,6 +3158,10 @@ std::optional<std::string> VR::initialize_openxr() {
                 quad_status(reason);
             } else {
                 quad_cold_target = adapter->image == uevr::quadview::Image::shipping532;
+                if (adapter->temporal_capable() && uevr::quadview::temporal::mode(quad_aa)) {
+                    quad_temporal = {adapter,quad_aa,reinterpret_cast<uintptr_t>(utility::get_executable())};
+                    SPDLOG_INFO("[QuadViews] Checking built-in {} at 100% on both threads",quad_aa == 2 ? "TAA" : "TSR");
+                }
                 quad_linked52 = adapter->image == uevr::quadview::Image::shipping52 &&
                     uevr::quadview::linked_lighting() == uevr::quadview::Lighting::observing;
             }
@@ -3257,6 +3263,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->prepared_instance = c->instance;
                 trial->prepared_system = c->system;
                 trial->shared_exposure = quad_shared_exposure;
+                trial->temporal_config = quad_temporal;
                 trial->linked52 = quad_linked52;
                 trial->cold_native_target.store(quad_cold_target, std::memory_order_relaxed);
                 trial->view_changes.enabled = c->view_changes;
@@ -9306,6 +9313,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                                 "Return to Native if lighting looks wrong.");
                         }
                     }
+                }
+                if (state == Change::idle && q.temporal_config.enabled() && (q.active() || q.verified_pair.ready())) {
+                    ImGui::Text("Quad AA: built-in %s (requires 100%%; restart to change)",
+                                q.temporal_config.aa == 2 ? "TAA" : "TSR");
                 }
                 if (state == Change::idle && (q.active() || q.verified_pair.ready()) &&
                     m_desktop_fix->value() && get_desktop_mirror_mode() == DESKTOP_MIRROR_SCENE_ONLY &&

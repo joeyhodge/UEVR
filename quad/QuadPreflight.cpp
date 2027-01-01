@@ -103,6 +103,9 @@ bool review(const wchar_t* path) {
         std::printf("  %-24s %zu/%zu anchors\n",name,size_t(hits),anchors.size());
     };
     bool base_match{}, linked_match{};
+    const auto report = [](const char* name, bool matches) {
+        std::printf("  %-24s %s\n",name,matches ? "matched" : "unverified");
+    };
     if (shipping532::applicable(major,minor,patch)) {
         shipping532::Sites s{};
         if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
@@ -111,9 +114,6 @@ bool review(const wchar_t* path) {
         group("viewport and texture",{s.viewport,s.destroy,s.getter,s.create,s.texture,s.rhi,s.common.native});
         group("submission",{s.common.end,s.common.checked,s.common.flush});
         const shipping532::Review<DiskImage> check{file.base,*pe,file,s};
-        const auto report = [](const char* name, bool matches) {
-            std::printf("  %-24s %s\n",name,matches ? "matched" : "unverified");
-        };
         report("viewport dispatch",check.dispatch());
         report("indexed player",check.player());
         report("geometry and culling",check.geometry());
@@ -122,7 +122,9 @@ bool review(const wchar_t* path) {
         report("viewport getter",check.viewport()!=0);
         report("texture owner",check.texture()!=0);
         report("direct Present",shipping52::submission<shipping52::Submission::ue532>(s.common,*pe,code).has_value());
-        base_match = shipping532::discover(file.base,file.size,file).has_value();
+        const auto a = shipping532::discover(file.base,file.size,file);
+        base_match = a.has_value();
+        if (a) { report("TAA/TSR constructor",a->temporal_capable()); }
     } else if (spec.builder == indexed::Construction::after_extensions) {
         std::puts("Compare 5.2: extensions before builder; paired exposure; mono culling; scalar SRV");
         if (spec.all_views) { std::puts("  Recheck AllViews ownership"); }
@@ -140,6 +142,7 @@ bool review(const wchar_t* path) {
         if (version_matches(Image::shipping52,major,minor,patch)) {
             const auto a = shipping52::discover(file.base,file.size,file);
             base_match = a.has_value();
+            if (a) { report("TAA/TSR constructor",a->temporal_capable()); }
             linked_match = a && linked52::discover(*a,file.base,file.size,file).has_value();
         }
     } else {

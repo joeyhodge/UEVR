@@ -56,7 +56,7 @@ bool source_ok(const Draw& d, uintptr_t owner) {
             const auto v = field<uintptr_t>(views.data+8*i);
             if (!v || v!=d.source_views[i] || field<uintptr_t>(v+0x10)!=owner ||
                 !field<indexed::ViewIdentity>(v+0x13a0).matches(i) ||
-                field<uintptr_t>(v+0x18)!=d.histories[i] || !field<indexed::Resolve>(v+0x23e0).spatial() ||
+                field<uintptr_t>(v+0x18)!=d.histories[i] || !field<indexed::Resolve>(v+0x23e0).matches(d.session->temporal_config.aa) ||
                 (d.session->shared_exposure && field<uintptr_t>(v+0x2450)!=d.histories[i & ~1]) ||
                 !tile_ok(d,v,i)) { return false; }
         }
@@ -87,7 +87,7 @@ bool verified_copy(const Draw& d, uintptr_t renderer, uintptr_t source, int offs
             if (!v || v==d.source_views[index] || field<uintptr_t>(v+0x10)!=family ||
                 field<uintptr_t>(v+0x18)!=d.histories[index] ||
                 !field<indexed::ViewIdentity>(v+0x13a0).matches(i) ||
-                !field<indexed::Resolve>(v+0x23e0).spatial() ||
+                !field<indexed::Resolve>(v+0x23e0).matches(d.session->temporal_config.aa) ||
                 field<uintptr_t>(v+0x2450)!=field<uintptr_t>(d.source_views[index]+0x2450)) { return false; }
             if (!tile_ok(d,v,index)) { return false; }
         }

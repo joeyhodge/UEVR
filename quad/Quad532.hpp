@@ -267,6 +267,10 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read) 
     if (!driver || !viewport || !texture) { return {}; }
     const auto direct = shipping52::submission<shipping52::Submission::ue532>(s.common,*image,code);
     if (!direct || !readable) { return {}; }
+    const bool temporal = check.has(s.view+0x583,{0xf,0xb6,0x87,0xa8,2,0,0,0x88,0x83,0xac,0x1a,0,0,
+            0x48,0x8b,0x87,0x80,2,0,0,0x48,0x89,0x83,0xb0,0x1a,0,0,0x66,0x44,0x89,0xb3,0xb8,0x1a,0,0}) &&
+        check.has(s.view+0x10a2,{0xc6,0x83,0x10,0x16,0,0,1}) &&
+        check.has(s.view+0x1281,{0xc7,0x83,0xf4,0x24,0,0,1,0,0,0});
     return EngineAdapter{
         .image=Image::shipping532, .count_return_rva=s.draw+0x58a, .view_constructor_rva=s.view,
         .viewport_subobject=0x28, .screen_percentage=0x110,
@@ -274,6 +278,7 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read) 
         .unconstrained_offset=0x338, .constrained_offset=0x328, .projection_offset=0x13f0,
         .origin_offset=0x350+0x798, .primary_pass=1, .secondary_pass=2, .exposure_offset=0x2540,
         .direct=*direct, .viewport_vtable=viewport, .viewport_getter=s.getter,
+        .temporal_cut=temporal ? 0x1aacu : 0u, .temporal_jitter=temporal ? 0x1610u : 0u,
         .indexed_sites={s.init,s.calc,texture,s.common.native,s.frustum+0x18a,s.frustum+0x437,driver}
     };
 }

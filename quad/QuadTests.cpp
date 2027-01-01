@@ -837,6 +837,10 @@ void indexed52_contracts() {
         for (unsigned method = 0; method <= 2; ++method) {
             const Resolve test{aa,method};
             REQUIRE(test.spatial() == (aa <= 1 && method == 0));
+            REQUIRE(test.matches(0) == test.spatial());
+            REQUIRE(test.matches(2) == (aa == 2 && method == 0));
+            REQUIRE(test.matches(4) == (aa == 4 && method == 1));
+            REQUIRE(!test.matches(3));
         }
     }
     Draw draw{.adapter=&layout};
@@ -1599,6 +1603,172 @@ void forecast_cadence() {
     REQUIRE(!after_stall.eligible(3, 781, wait));
 }
 
+void temporal_views(Image image, int aa) {
+    using namespace uevr::quadview::temporal;
+    const bool newer = image == Image::shipping532;
+    EngineAdapter a{};
+    a.image=image;
+    a.screen_percentage=newer ? 0x110 : 0xf0;
+    a.family_offset=0x10;
+    a.state_offset=0x18;
+    a.pass_offset=newer ? 0x14a0 : 0x13a0;
+    a.unconstrained_offset=0x338;
+    a.constrained_offset=0x328;
+    a.temporal_cut=newer ? 0x1aac : 0x19ac;
+    a.temporal_jitter=newer ? 0x1610 : 0x1510;
+    a.indexed_sites.percentage_table=0x200;
+    const temporal::Config config{&a,aa,0x100000};
+    alignas(8) std::array<uint8_t,0x140> owner{};
+    alignas(8) std::array<std::array<uint8_t,0x2600>,4> views{};
+    std::array<uintptr_t,4> ptrs{};
+    const uintptr_t family = reinterpret_cast<uintptr_t>(owner.data());
+    indexed::FixedDriver driver{config.image+0x200,family,1.f,1.f};
+    const auto set = [](auto& bytes, size_t offset, auto value) {
+        REQUIRE(offset+sizeof(value)<=bytes.size());
+        std::memcpy(bytes.data()+offset,&value,sizeof(value));
+    };
+    set(owner,8,ptrs.data());
+    set(owner,16,4);
+    set(owner,20,4);
+    set(owner,a.screen_percentage,&driver);
+    set(owner,a.pair_layout().secondary_fraction,1.f);
+    Layout previous{}, layout{1,22,33,44,55,{11,12,13,14}};
+    for (int i=0;i<4;++i) {
+        auto& v=views[i];
+        ptrs[i]=reinterpret_cast<uintptr_t>(v.data());
+        set(v,a.family_offset,family);
+        set(v,a.state_offset,layout.states[i]);
+        set(v,a.pass_offset,indexed::ViewIdentity{1+(i&1),i,i&~1});
+        set(v,a.pair_layout().resolve,indexed::Resolve{uint32_t(aa),aa==4 ? 1u : 0u});
+        const std::array<int,4> tile{i*64,0,(i+1)*64,64};
+        set(v,a.unconstrained_offset,tile);
+        set(v,a.constrained_offset,tile);
+        v[a.temporal_jitter]=1;
+    }
+    views[3][a.temporal_jitter]=0;
+    REQUIRE(!prepare_views(config,previous,layout,ptrs,4) && !previous.epoch);
+    for (auto& v:views) { REQUIRE(v[a.temporal_cut]==0); }
+    views[3][a.temporal_jitter]=1;
+    const auto untouched=views;
+    layout.states[2]=layout.states[0];
+    set(views[2],a.state_offset,layout.states[2]);
+    REQUIRE(!prepare_views(config,previous,layout,ptrs,4) && !previous.epoch);
+    layout.states[2]=13;
+    views=untouched;
+    REQUIRE(prepare_views(config,previous,layout,ptrs,4));
+    for (auto& v:views) {
+        REQUIRE(v[a.temporal_cut]==1);
+        v[a.temporal_cut]=0;
+    }
+    REQUIRE(views==untouched);
+    REQUIRE(prepare_views(config,previous,layout,ptrs,4) && views==untouched);
+    REQUIRE(!renderer(config,family).count); // Not a renderer-owned copy.
+    for (auto& v:views) { v[a.temporal_cut+13]=1; }
+    const auto copy=renderer(config,family);
+    REQUIRE(copy.count==4 && copy.states==layout.states && copy.tiles[3].x==192 && copy.cuts==0);
+    for (auto& v:views) { v[a.temporal_cut]=1; }
+    REQUIRE(renderer(config,family).cuts==4);
+    views[3][a.temporal_cut]=2;
+    REQUIRE(!renderer(config,family).count);
+    for (auto& v:views) { v[a.temporal_cut]=0; }
+    REQUIRE(!prepare_views(config,previous,layout,ptrs,4));
+    set(owner,a.screen_percentage+8,uintptr_t{1}); // Late upscaler override.
+    REQUIRE(!renderer(config,family).count);
+    set(owner,a.screen_percentage+8,uintptr_t{});
+    driver.fraction=0.7f;
+    REQUIRE(!renderer(config,family).count);
+    driver.fraction=1.f;
+    views[3][a.temporal_cut+14]=1;
+    REQUIRE(!renderer(config,family).count);
+    views[3][a.temporal_cut+14]=0;
+    set(views[3],a.pair_layout().resolve,indexed::Resolve{2,1});
+    REQUIRE(!renderer(config,family).count);
+    set(owner,16,2);
+    REQUIRE(renderer(config,family).count==2);
+    views=untouched;
+    layout.epoch=0;
+    REQUIRE(prepare_views(config,previous,layout,ptrs,2));
+    for (int i=0;i<4;++i) { REQUIRE(views[i][a.temporal_cut]==(i<2)); }
+}
+
+void temporal_contracts() {
+    using namespace uevr::quadview::temporal;
+    for (const auto image : {Image::shipping52,Image::shipping532}) {
+        temporal_views(image,2);
+        temporal_views(image,4);
+    }
+    REQUIRE(mode(2)==2 && mode(4)==4 && !mode(0) && !mode(1) && !mode(3) && !mode(-1));
+    EngineAdapter adapter{.image=Image::shipping532};
+    REQUIRE(!adapter.temporal_capable());
+    adapter.temporal_cut = 1;
+    REQUIRE(!adapter.temporal_capable());
+    adapter.temporal_jitter = 2;
+    REQUIRE(adapter.temporal_capable());
+    adapter.image = Image::shipping57;
+    REQUIRE(!adapter.temporal_capable());
+    Layout n{};
+    Layout q{1,4,5,6,7,{11,12,13,14}};
+    REQUIRE(!n.needs_cut(n) && n.needs_cut(q) && q.needs_cut(n) && !q.needs_cut(q));
+    auto resize=q;
+    resize.tiles[3].w=640;
+    REQUIRE(q.needs_cut(resize));
+    resize=q;
+    resize.states[2]++;
+    REQUIRE(q.needs_cut(resize));
+    resize=q;
+    resize.generation++;
+    REQUIRE(q.needs_cut(resize));
+    resize=q;
+    resize.interrupted();
+    REQUIRE(resize.needs_cut(q) && resize.needs_cut(n));
+    n.interrupted();
+    REQUIRE(!n.needs_cut(n));
+    Journal j;
+    Probe p{8,21,5,6,11,12,4,640,720};
+    Echo pair{{11,12},2};
+    pair.tiles[0]={0,0,640,720};
+    pair.tiles[1]={640,0,640,720};
+    auto wrong = pair;
+    wrong.states={12,11};
+    j.probe(p);
+    REQUIRE(!j.confirm_probe(12,21) && !j.confirm_probe(8,25));
+    REQUIRE(!j.confirm_probe(8,21,&pair,5,6,4) && j.confirm_probe(8,21));
+    j.probe(p);
+    REQUIRE(!j.confirm_probe(8,21) && !j.confirm_probe(8,21,&pair,88,6,4));
+    REQUIRE(j.confirm_probe(8,21,&pair,5,6,4));
+    j.probe(p);
+    REQUIRE(!j.confirm_probe(8,21,&wrong,5,6,4) && !j.confirm_probe(8,21));
+    j.probe(p);
+    REQUIRE(!j.confirm_probe(8,21) && !j.confirm_probe(8,21,&pair,5,6,5));
+    j.probe(p);
+    auto overlap=pair;
+    --overlap.tiles[1].x;
+    REQUIRE(!j.confirm_probe(8,21) && !j.confirm_probe(8,21,&overlap,5,6,4));
+    p.reset=true;
+    j.probe(p);
+    REQUIRE(!j.confirm_probe(8,21) && !j.confirm_probe(8,21,&pair,5,6,4));
+    j.probe(p);
+    pair.cuts=2;
+    REQUIRE(!j.confirm_probe(8,21) && j.confirm_probe(8,21,&pair,5,6,4));
+    j.reset();
+    REQUIRE(!j.confirm_probe(8,21,&pair,5,6,4));
+    pair.tiles=wrong.tiles={};
+    Packet packet{};
+    for (unsigned i=0;i<4;++i) { packet.expected[i].history=11+i; }
+    Echo four{{11,12,13,14},4}, focus{{13,14},2};
+    REQUIRE(four.matches(packet,false,false) && !four.matches(packet,true,false));
+    REQUIRE(pair.matches(packet,true,false) && !pair.matches(packet,true,true));
+    REQUIRE(focus.matches(packet,true,true) && !focus.matches(packet,true,false));
+    focus.tiles[1] = {10,10,80,80};
+    REQUIRE(!focus.matches(packet,true,true));
+    packet.expected[3].rect=focus.tiles[1];
+    REQUIRE(focus.matches(packet,true,true));
+    packet.expected[3].rect={};
+    REQUIRE(!pair.matches(packet,false,false) && !wrong.matches(packet,true,false));
+    four.states[3]=12;
+    REQUIRE(!four.matches(packet,false,false));
+}
+
 void frame_journal() {
     Forecast pacing{};
     XrFrameState wait{XR_TYPE_FRAME_STATE};
@@ -1766,6 +1936,29 @@ void frame_journal() {
     const auto consume = [&] {
         return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror);
     };
+    source.temporal = true;
+    REQUIRE(publish() && !echo() && !claim());
+    journal.reset();
+    temporal::Echo copy{};
+    copy.count=4;
+    for (unsigned i=0;i<4;++i) {
+        copy.states[i]=expected.expected[i].history;
+        copy.tiles[i]=expected.expected[i].rect;
+    }
+    REQUIRE(publish() && journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,0,nullptr,&copy));
+    journal.reset();
+    source.history_reset = true;
+    copy.cuts=3;
+    REQUIRE(publish() && !journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,0,nullptr,&copy) && !claim());
+    journal.reset();
+    copy.cuts=4;
+    REQUIRE(publish() && journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,0,nullptr,&copy));
+    journal.reset();
+    source.history_reset = false;
+    copy.states[2]=copy.states[0];
+    REQUIRE(publish() && !journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,0,nullptr,&copy) && !claim());
+    journal.reset();
+    source.temporal = false;
     REQUIRE(!claim() && !consume());
     {
         // Late prediction before acquiring an XR image. Only the display
@@ -2069,6 +2262,29 @@ void frame_journal() {
         REQUIRE(!paired(wide) && !progress_only(s.epoch) && paired(focus) && progress_only(s.epoch));
         release(true);
         REQUIRE(consume() && mirror.frame == s.frame);
+        source.temporal = source.history_reset = true;
+        temporal::Echo wide_echo{}, focus_echo{};
+        wide_echo.count=focus_echo.count=2;
+        wide_echo.cuts=focus_echo.cuts=2;
+        for (unsigned i=0;i<4;++i) {
+            auto& part = i < 2 ? wide_echo : focus_echo;
+            part.tiles[i%2]=expected.expected[i].rect;
+            part.states[i%2]=expected.expected[i].history;
+        }
+        const auto linked_echo = [&](uintptr_t family, const temporal::Echo& part) {
+            return journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,family,&extra,&part);
+        };
+        fresh();
+        REQUIRE(!linked_echo(wide,wide_echo) && !linked_echo(focus,wide_echo) && !claim());
+        fresh();
+        focus_echo.cuts=1;
+        REQUIRE(!linked_echo(wide,wide_echo) && !linked_echo(focus,focus_echo) && !claim());
+        fresh();
+        focus_echo.cuts=2;
+        REQUIRE(!linked_echo(wide,wide_echo) && linked_echo(focus,focus_echo) && extra);
+        release(true);
+        REQUIRE(consume() && mirror.frame == s.frame);
+        source.temporal = source.history_reset = false;
         source.linked = {};
         source.planar_copies = false;
     }
@@ -2442,6 +2658,7 @@ void layer_files(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) {
+    temporal_contracts();
     legacy_product_contracts();
     media_layers();
     startup();

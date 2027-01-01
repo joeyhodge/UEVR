@@ -204,6 +204,11 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read) 
 
     const auto direct = submission(s,*image,code);
     if (!readable || !direct) { return {}; }
+    // bInCameraCut -> bCameraCut, adjacent cursor, jitter enable and temporal resolution.
+    const bool temporal = witness(code,s.ctor+0x5ad,{0xf,0xb6,0x87,0xa8,2,0,0,0x88,0x83,0xac,0x19,0,0,
+            0x48,0x8b,0x87,0x80,2,0,0,0x66,0x89,0x8b,0xb8,0x19,0,0,0x48,0x89,0x83,0xb0,0x19,0,0}) &&
+        witness(code,s.ctor+0xef6,{0xc6,0x83,0x10,0x15,0,0,1}) &&
+        witness(code,s.ctor+0x1093,{0xc7,0x83,0xe4,0x23,0,0,1,0,0,0});
     return EngineAdapter{
         .image=Image::shipping52, .count_return_rva=s.draw+0x777, .view_constructor_rva=s.ctor,
         .viewport_subobject=0x28, .screen_percentage=0xf0,
@@ -212,6 +217,7 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read) 
         .origin_offset=0x350+0x718, .primary_pass=1, .secondary_pass=2, .exposure_offset=0x2450,
         .direct=*direct,
         .viewport_vtable=viewport, .viewport_getter=s.getter,
+        .temporal_cut=temporal ? 0x19acu : 0u, .temporal_jitter=temporal ? 0x1510u : 0u,
         .indexed_sites={init,calc,texture,s.native,frustum+0x18b,frustum+0x434,driver}
     };
 }

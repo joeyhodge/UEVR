@@ -225,7 +225,7 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             indexed::ViewIdentity identity{};
             indexed::Resolve resolve{};
             if (!memory.load(view+fields.pass_offset,identity) || !identity.matches(i) ||
-                !memory.load(view+fields.pair_layout().resolve,resolve) || !resolve.spatial() ||
+                !memory.load(view+fields.pair_layout().resolve,resolve) || !resolve.matches(draw.session->temporal_config.aa) ||
                 !indexed::history(draw.local_states, i, histories[i],
                     [&](uintptr_t p, auto& dst) { return memory.load(p,dst); })) { return false; }
             index = identity.index;
@@ -237,7 +237,7 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             }
             if (fields.legacy_optics) {
                 shipping427::Resolve resolved{};
-                if (!memory.load(view + shipping427::aa_offset, resolved) || !resolved.accepts(draw.legacy_aa) ||
+                if (!memory.load(view + shipping427::aa_offset, resolved) || !resolved.accepts(draw.requested_aa) ||
                     (i && resolved != draw.resolved)) { return false; }
                 draw.resolved = resolved;
                 if (draw.session->shared_exposure &&
@@ -23093,7 +23093,11 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 return "Native: waiting for the exact view, pass, target and frame hooks";
             }
             bool shared{};
-            if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.legacy_aa)) { return reason; }
+            if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.requested_aa, !(pair_ticket & 1u))) { return reason; }
+            if (adapter->indexed_pairs() && quad::temporal::mode(draw.requested_aa) != session->temporal_config.aa) {
+                return "Native: temporal AA method changed; restart the Quad pilot";
+            }
+            draw.native_ticket = pair_ticket;
             if (shared != session->shared_exposure) { return "Native: exposure mode changed; restart the pilot"; }
             if (shared && !adapter->legacy_passes() && !adapter->indexed_pairs() &&
                 (!adapter->local_view_return_rva || !adapter->exposure_offset ||
@@ -23196,6 +23200,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             return nullptr;
         };
         if (const auto* reason = prepare()) {
+            session->last_layout.interrupted();
             vr->quad_status(reason);
             call_orig();
         } else {
@@ -23213,10 +23218,14 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 if (draw.trial) { vr->quad_status("Trial: four distinct render views verified"); }
                 else if (quad::linked_lighting() == quad::Lighting::observing) {
                     vr->quad_status("Native: waiting for the linked builder and fixed resolution driver");
+                } else if (session->temporal_config.enabled() &&
+                           !session->journal.confirm_probe(pair_ticket,draw.native_frame)) {
+                    vr->quad_status("Waiting for the renderer's built-in temporal AA and two matching histories");
                 } else if (session->verified_pair.confirm(pair_ticket)) {
                     vr->quad_status(session->active() ? "Verifying four-view presentation" : "Native views verified. Waiting for a stereo submission.");
                 }
             }
+            if (!draw.verified || draw.failed) { session->last_layout.interrupted(); }
         }
     }
 #else
@@ -29754,7 +29763,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     !quad::indexed::fixed_output(*draw->adapter, draw->image_base,
                         reinterpret_cast<uintptr_t>(&view_family), interfaces[0],
                         [&](uintptr_t p, auto& dst) { return safe_read_value(p,dst); })) {
-                    return "Unverified indexed fixed spatial resolution driver";
+                    return "Unverified indexed fixed 100% resolution driver";
                 }
                 auto* rtm = g_hook->get_render_target_manager();
                 if (!rtm) { return "Viewport target manager unavailable"; }
@@ -29775,12 +29784,34 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                         desc.Height != vr->get_hmd_height()) { return "Unverified or resized scene target"; }
                 } catch (...) { return "Scene target unavailable"; }
                 draw->scene.render_scene = reinterpret_cast<uintptr_t>(si);
+                // Request a history cut only after the entire source layout is proven.
+                const auto prepare_temporal = [&](bool four) -> const char* {
+                    const auto& temporal = draw->session->temporal_config;
+                    if (!temporal.enabled()) { return nullptr; }
+                    const auto generation = rtm->get_scene_capture_generation();
+                    const quad::temporal::Layout layout{four ? draw->scene.sample.epoch : 0, generation,
+                        draw->viewport, draw->scene.render_scene, reinterpret_cast<uintptr_t>(resource),
+                        draw->histories, draw->scene.layout};
+                    auto& previous = draw->session->last_layout;
+                    draw->scene.history_reset = previous.needs_cut(layout);
+                    if (!quad::temporal::prepare_views(temporal,previous,layout,draw->source_views,four ? 4 : 2)) {
+                        return "Unverified temporal jitter, view ownership or camera cut";
+                    }
+                    draw->scene.temporal = true;
+                    if (!four) {
+                        draw->native_frame = frame_count;
+                        draw->session->journal.probe({draw->native_ticket,frame_count,draw->viewport,
+                            draw->scene.render_scene,draw->histories[0],draw->histories[1],generation,
+                            uint32_t(desc.Width/2),desc.Height,draw->scene.history_reset});
+                    }
+                    return nullptr;
+                };
                 if (draw->adapter->viewport_getter) { rtm->observe_quad_direct_viewport(target); }
                 if (linked52 || quad::planar_enabled() || draw->focus_source ||
                     (draw->adapter->legacy_passes() && draw->session->shared_exposure)) {
                     draw->planar_family = reinterpret_cast<uintptr_t>(&view_family);
                 }
-                if (!draw->building()) { return nullptr; }
+                if (!draw->building()) { return prepare_temporal(false); }
                 if (!draw->complete()) { return "Incomplete or duplicate view callbacks"; }
                 auto& scene = draw->scene;
                 auto& sample = scene.sample;
@@ -29806,6 +29837,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     scene.observed.observe(p, p.key, i, draw->readback[i]);
                 }
                 if (scene.observed.bad) { return "Final UE view origin does not match the intended physical eye"; }
+                if (auto reason = prepare_temporal(true)) { return reason; }
                 // The 5.2 linked builder runs after this callback. As with planar
                 // projects, publish only after verifying the private view copies.
                 if (!draw->planar_family && !draw->session->journal.publish(scene)) { return "Frame changed before publication"; }
@@ -30838,13 +30870,27 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
         // callback records only evidence for an already published Draw.
         const auto epoch = session->lifecycle.epoch();
         const auto ticket = epoch ? 0 : session->native_return.ticket();
-        if (epoch || ticket) {
+        const auto& temporal = session->temporal_config;
+        const auto proof = temporal.enabled() ? session->verified_pair.ticket() : 0;
+        const bool checking_pair = proof && !(proof & 1u);
+        if (epoch || ticket || checking_pair) {
             auto* const rtm = g_hook->get_render_target_manager();
+            quad::temporal::Echo echo{};
+            if (rtm && temporal.enabled() && (epoch || checking_pair) &&
+                view_family.get_render_target() == rtm->verified_quad_viewport()) {
+                echo = quad::temporal::renderer(temporal,reinterpret_cast<uintptr_t>(&view_family));
+                if (checking_pair && session->journal.confirm_probe(proof,frame_count,&echo,
+                        reinterpret_cast<uintptr_t>(view_family.get_render_target()),
+                        reinterpret_cast<uintptr_t>(view_family.get_scene_interface()),rtm->get_scene_capture_generation()) &&
+                    session->verified_pair.confirm(proof)) {
+                    SPDLOG_INFO_EVERY_N_SEC(5,"[QuadViews] Renderer verified Native temporal histories, AA={}",temporal.aa);
+                }
+            }
             if (rtm && epoch) {
                 bool focus{};
                 session->journal.render(epoch, frame_count, reinterpret_cast<uintptr_t>(view_family.get_render_target()),
                     rtm->get_scene_capture_generation(), reinterpret_cast<uintptr_t>(view_family.get_scene_interface()),
-                    reinterpret_cast<uintptr_t>(&view_family), &focus);
+                    reinterpret_cast<uintptr_t>(&view_family), &focus, temporal.enabled() ? &echo : nullptr);
                 if (focus) { return; } // Do not enqueue poses twice for the same frame.
             } else if (ticket) {
                 auto* target = view_family.get_render_target();
