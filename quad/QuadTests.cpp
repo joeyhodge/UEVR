@@ -374,6 +374,72 @@ void unwind_contracts() {
     REQUIRE(!(LocalStates{0x10001,2,4}.room_for_four()));
 }
 
+void chained57_contracts() {
+    shipping57::Candidates c{};
+    c.extended_draw = 0x1000;
+    c.ctor_body = 0x201f;
+    REQUIRE(!c.select_shape()); // Missing origin.
+    c.chained_origin = 0x4800;
+    c.build.origin = 0x4700;
+    REQUIRE(!c.select_shape()); // Never mix the two origin stores.
+    c.build.origin = 0;
+    c.build.present = 0x5000;
+    c.build.draw = 0x1100;
+    REQUIRE(!c.select_shape()); // Two different Draw candidates.
+    auto classic = c;
+    classic.extended_draw = 0;
+    REQUIRE(classic.select_shape() && classic.build.shape == Shape57::chained_classic_draw);
+    REQUIRE(classic.build.adapter().direct.end_return == 0x600d);
+    c.build.draw = 0;
+    REQUIRE(c.select_shape() && c.build.ctor == 0x2000 && c.build.adapter().shape57 == Shape57::chained_extended_draw);
+    const auto a = c.build.adapter();
+    REQUIRE(a.count_return_rva == 0x18b0 && a.direct.end_return == 0x607d);
+    REQUIRE(a.direct.dxgi_return == 0x52e6 && a.direct.checked_return == 0x50d7);
+    REQUIRE(!a.direct.matches(0x10000,0x152e6,0x150d7,0x1600d));
+
+    constexpr uintptr_t base = 0x100000;
+    constexpr unwind::Layout pe{.code={0x2000,0x2000},.constants={0x4000,0x200},.functions={0x5000,13*12}};
+    constexpr uint16_t offsets[]{0,0x1f,0x193,0xe9f,0xf2b,0xfef,0x10b0,0x111b,0x12cc,0x146c,0x14ce,0x151d,0x1626,0x1697};
+    std::array<RUNTIME_FUNCTION,13> parts{};
+    std::array<uint8_t,0x200> unwind_data{};
+    for (DWORD i=0;i<parts.size();++i) {
+        const DWORD u = i*32;
+        parts[i] = {0x2000u+offsets[i],0x2000u+offsets[i+1],0x4000u+u};
+        unwind_data[u] = i ? 0x21 : 0x19;
+        unwind_data[u+1] = i ? 0 : 0x1f;
+        unwind_data[u+2] = 3; // Odd code count; parent begins after the padding.
+        const auto parent = i==2 ? 1 : ((i==7 || i==8) ? 6 : 0);
+        if (i) { std::memcpy(&unwind_data[u+12],&parts[parent],12); }
+    }
+    auto read = [&](uintptr_t p,void* out,size_t n) {
+        if (p == base+0x5000 && n == sizeof(parts)) { std::memcpy(out,parts.data(),n); return true; }
+        if (!pe.constants.covers(p-base,n)) { return false; }
+        std::memcpy(out,unwind_data.data()+(p-base-pe.constants.start),n);
+        return true;
+    };
+    const auto valid = [&] { return shipping57::chained_constructor(base,pe,c.build,1,read); };
+    REQUIRE(valid());
+    REQUIRE(!shipping57::chained_constructor(base,pe,c.build,0,read));
+    REQUIRE(!shipping57::chained_constructor(base,pe,c.build,2,read));
+    REQUIRE(!shipping57::chained_constructor(base,pe,classic.build,1,read));
+    for (int i=1;i<13;++i) {
+        auto& u = unwind_data[32*i+12+8];
+        u ^= 4;
+        REQUIRE(!valid()); // Parent has correct range but different unwind owner.
+        u ^= 4;
+    }
+    std::memcpy(&unwind_data[32+12],&parts[1],12);
+    REQUIRE(!valid()); // Cycle.
+    for (int i=6;i<=11;++i) {
+        parts[i-1].EndAddress += 5;
+        parts[i].BeginAddress += 5;
+    }
+    std::memcpy(&unwind_data[32+12],&parts[0],12);
+    for (int i : {7,8}) { std::memcpy(&unwind_data[i*32+12],&parts[6],12); }
+    REQUIRE(!valid());
+    REQUIRE(shipping57::chained_constructor(base,pe,classic.build,1,read));
+}
+
 void renderer_contracts() {
     // A Native -> Quad transition can replace the viewport texture first.
     // Neither an empty target nor the previous RHI reference is a match.
@@ -449,6 +515,7 @@ void renderer_contracts() {
         const auto a = build.adapter();
         REQUIRE(a.image == Image::shipping57);
         const auto& path = a.direct;
+        REQUIRE(a.shape57 == Shape57::contiguous && path.end_return == 0xc00d);
         const auto dxgi = base + path.dxgi_return;
         const auto checked = base + path.checked_return;
         const auto end = base + path.end_return;
@@ -2002,6 +2069,54 @@ void temporal_contracts() {
     REQUIRE(!four.matches(packet,false,false));
 }
 
+void slate_load_contracts() {
+    using namespace std::chrono_literals;
+    const auto tick = LoadGap::Time{} + 1s;
+    LoadGap gap{};
+    REQUIRE(!LoadGap::eligible(tick,tick+16ms) && LoadGap::eligible(tick,tick+50ms));
+    REQUIRE(!LoadGap::eligible(tick,tick+90s) && !LoadGap::eligible(tick-2s,tick));
+    // A tick between recording a UI-only copy and submission must be checked again.
+    REQUIRE(LoadGap::eligible(tick,tick+60ms) && !gap.hold(tick+59ms,tick+61ms));
+    REQUIRE(!gap.hold({},tick) && !gap.hold(tick,tick-1ms) && !gap.hold(tick,tick+49ms));
+    REQUIRE(gap.hold(tick,tick+50ms) && gap.hold(tick,tick+89s));
+    REQUIRE(!gap.hold(tick+1s,tick+89s) && !gap.hold(tick,tick+90s));
+
+    Recovery r{};
+    REQUIRE(!r.pause_slate(tick,tick+60ms)); // never delay initial validation
+    for (unsigned i=0; i<Recovery::limit; ++i) { REQUIRE(!r.failed(true,true,1+i)); }
+    REQUIRE(!r.failed(true,false,100));
+    auto expired = r;
+    // SubwaySim 2: Present runs at ~60 Hz during a 40-second synchronous LoadMap.
+    bool held = true;
+    for (int i=0; i<2400; ++i) {
+        const bool pause = r.pause_slate(tick,tick+60ms+i*17ms);
+        held &= pause && !r.failed(true,false,200+i*17'000'000LL,false,false,nullptr,pause);
+    }
+    REQUIRE(held && !r.consecutive && !r.warm_frames && !r.first_miss);
+    REQUIRE(!r.pause_slate(tick+41s,tick+42s)); // no sliding grace period
+    REQUIRE(!r.failed(true,false,43'000'000'000LL));
+    REQUIRE(!r.pause_slate(tick+41s,tick+43s));
+    REQUIRE(r.failed(true,false,43'000'000'000LL+Recovery::budget));
+    REQUIRE(expired.pause_slate(tick,tick+50ms));
+    REQUIRE(!expired.failed(true,false,200,false,false,nullptr,true));
+    REQUIRE(!expired.pause_slate(tick,tick+90s));
+    REQUIRE(!expired.failed(true,true,300) && !expired.pause_slate(tick,tick+1s));
+
+    Session s{};
+    s.native_return.arm();
+    const auto ticket = s.native_return.ticket();
+    s.drain_attempts = 600;
+    REQUIRE(s.native_return_expired(tick,tick+1s)); // unverified / other engines
+    s.slate_load57 = true;
+    s.drain_attempts = 600;
+    REQUIRE(!s.native_return_expired(tick,tick+40s) && s.drain_attempts == 600);
+    REQUIRE(!s.native_return.accept(10,42,9) && !s.native_controls_available());
+    REQUIRE(s.native_return_expired(tick,tick+90s));
+    s.native_return.rendered(ticket,10,42,9,true);
+    REQUIRE(!s.native_return.accept(10,42,10) && !s.native_return.accept(11,42,9));
+    REQUIRE(s.native_return.accept(10,42,9) && s.native_controls_available());
+}
+
 void frame_journal() {
     Forecast pacing{};
     XrFrameState wait{XR_TYPE_FRAME_STATE};
@@ -2346,10 +2461,27 @@ void frame_journal() {
         ui.subImage = {chain, {{0, 0}, {1280, 720}}, 0};
         const auto& layer = reinterpret_cast<const XrCompositionLayerBaseHeader&>(ui);
         DesktopSlate slate{s.epoch, s.frame, 123, XR_NULL_HANDLE, 1280, 720};
+        auto* game_ui = reinterpret_cast<XrCompositionLayerBaseHeader*>(&ui);
+        auto other = ui;
+        other.subImage.swapchain = reinterpret_cast<XrSwapchain>(0x42);
+        auto* overlay = reinterpret_cast<XrCompositionLayerBaseHeader*>(&other);
+        std::array<XrCompositionLayerBaseHeader*,2> layers{overlay, game_ui};
+        REQUIRE(chain != other.subImage.swapchain);
         REQUIRE(!slate.covers(layer));
         slate.released = chain;
         REQUIRE(slate.covers(layer) && !slate.matches(mirror,123));
+        REQUIRE(!slate.loading_layer(s.epoch,chain,layers));
         slate.included = true;
+        REQUIRE(slate.loading_layer(s.epoch,chain,layers) == game_ui);
+        REQUIRE(!slate.loading_layer(s.epoch+1,chain,layers));
+        REQUIRE(!slate.loading_layer(s.epoch,other.subImage.swapchain,layers));
+        auto lost = slate;
+        lost.dedicated = 0;
+        REQUIRE(!lost.loading_layer(s.epoch,chain,layers));
+        layers[0] = game_ui;
+        REQUIRE(!slate.loading_layer(s.epoch,chain,layers));
+        layers = {overlay,nullptr};
+        REQUIRE(!slate.loading_layer(s.epoch,chain,layers));
         REQUIRE(slate.matches(mirror,123) && !slate.matches(mirror,124) && !slate.matches({},123));
         DesktopMirror film{};
         film.epoch = mirror.epoch;
@@ -2380,6 +2512,8 @@ void frame_journal() {
             default: invalid.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION; break;
             }
             REQUIRE(!slate.covers(reinterpret_cast<const XrCompositionLayerBaseHeader&>(invalid)));
+            layers[1] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&invalid);
+            REQUIRE(!slate.loading_layer(s.epoch,chain,layers));
         }
     }
     for (unsigned i=0; i<5; ++i) {
@@ -2932,6 +3066,8 @@ void layer_files(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) {
+    chained57_contracts();
+    slate_load_contracts();
     temporal_contracts();
     legacy_product_contracts();
     media_layers();

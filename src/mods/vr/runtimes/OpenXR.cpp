@@ -4538,6 +4538,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     uevr::ui_composition::Compositor* ui_composition, PackedStereoSubmission* packed_stereo, uevr::dispatch_movie::Submission dispatch_movie, bool omit_native_fix_scene
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     , uevr::quadview::DesktopMirror* mirror, const uevr::quadview::NativeCopy* native_copy
+    , const uevr::quadview::DesktopSlate* loading_slate
 #endif
     , const uevr::ue60::GloryFrame* glory
 ) {
@@ -4949,6 +4950,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     uevr::quadview::LateRender late_render{};
     bool quad_missed_pose{};
     bool sent_projection{};
+    bool loading_ui{};
     XrTime quad_confirmed_at{};
     if (use_quad) {
         layers.clear();
@@ -4990,6 +4992,19 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         sent_projection = projected && !movie_override;
         uevr::quadview::compose(layers, quad_layers, projected ? &quad_projection->layer : nullptr,
             reserved, held_movie ? &last_dispatch_movie.quad : fresh_movie);
+        // compose normally discards overlays with a rejected projection.
+        // Only an independent UI copy from this Present may stand alone.
+        if (loading_slate && quad->slate_load57 && !quad_frame && !projected && !movie_eligible &&
+            layers.empty() && can_draw && !wants_reinitialize && !wants_reset_origin &&
+            quad->change.phase() == uevr::quadview::Change::idle) {
+            const auto ui = swapchains.find(uint32_t(SwapchainIndex::UI));
+            auto* layer = ui == swapchains.end() ? nullptr : loading_slate->loading_layer(
+                quad->lifecycle.epoch(), ui->second.handle, quad_layers);
+            if (layer && quad->recovery.pause_slate(vr->quad_engine_tick(), std::chrono::steady_clock::now())) {
+                layers.push_back(layer);
+                loading_ui = true;
+            }
+        }
         if (movie_override) {
             frame_end_info.displayTime = frame_state.predictedDisplayTime;
             if (mirror) {
@@ -5002,6 +5017,8 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             }
         } else if (projected) {
             frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
+        } else if (loading_ui) {
+            frame_end_info.displayTime = frame_state.predictedDisplayTime;
         } else {
             // A late display prediction can withhold a valid UE4 frame from
             // the headset. Mirror only this frame's complete render echo.
@@ -5081,11 +5098,15 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
         }
         const bool visible = !sent_movie && frame_state.shouldRender == XR_TRUE;
+        const bool slate_only = loading_ui && result == XR_SUCCESS;
+        if (slate_only && quad->recovery.warm_frames) {
+            SPDLOG_INFO("[QuadViews] UE5.7: holding Quad for a Slate-only load; waiting for a fresh scene");
+        }
         const bool overloaded = quad->using_linked52() &&
             quad->recovery.repeated_lateness(visible,submitted,quad_missed_pose);
         const bool timed_out = quad->recovery.failed(visible, submitted,
             frame_state.predictedDisplayTime, startup_echo, planar_echo,
-            result == XR_SUCCESS && late_render.epoch ? &late_render : nullptr);
+            result == XR_SUCCESS && late_render.epoch ? &late_render : nullptr, slate_only);
         if (!timed_out && quad->recovery.final_attempt) {
             SPDLOG_INFO("[QuadViews] UE4.27: two late render echoes during a stall; waiting for one fresh projection");
         }
@@ -5093,8 +5114,9 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             if (quad->change.request(false)) {
                 quad->missed_deadline.store(timed_out || overloaded);
                 if (overloaded) { SPDLOG_WARN("[QuadViews] UE5.2 repeated late projections; returning to Native"); }
-                SPDLOG_WARN("[QuadViews] Ending trial: submitted={} withheld={} result={}",
-                    quad->submits.load(), quad->withheld.load(), int(result));
+                SPDLOG_WARN("[QuadViews] Ending trial: submitted={} withheld={} result={} consecutive={} render={} load_ui={} timeout={}",
+                    quad->submits.load(), quad->withheld.load(), int(result), quad->recovery.consecutive,
+                    quad_frame.has_value(), loading_slate != nullptr, timed_out);
             }
         }
     }

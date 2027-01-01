@@ -3414,6 +3414,7 @@ struct D3D12Component::QuadSlateCopy {
     D3D12Component& owner;
     d3d12::TextureContext* input{};
     uevr::quadview::DesktopSlate receipt{};
+    bool loading{};
 
     bool record(d3d12::CommandContext& commands, ID3D12Resource* source, int32_t width, int32_t height) {
         const auto& binding = owner.m_openxr.binding;
@@ -3431,6 +3432,15 @@ struct D3D12Component::QuadSlateCopy {
         }
         ComPtr<ID3D12Device> device;
         if (FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || device.Get() != binding.device) { return false; }
+
+        // Slate can present without a world during LoadMap. Prove the normal
+        // XR copy without creating a mirror or borrowing the old scene.
+        if (loading) {
+            if (!commands.has_commands || !owner.retain_spectator_capture_read(commands, *input)) { return false; }
+            receipt.width = width;
+            receipt.height = height;
+            return true;
+        }
 
         // One private texture is sufficient: writes and reads are submitted in
         // order on the same queue. A failed allocation stays off until resize.
@@ -6369,16 +6379,23 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         ue58_converted_ui_copied = ue58_ui_uses_shader_conversion;
                     } else {
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-                        if (request_mirror && vr->get_desktop_mirror_mode() == VR::DESKTOP_MIRROR_FULL &&
+                        const bool mirror_ui = request_mirror && vr->get_desktop_mirror_mode() == VR::DESKTOP_MIRROR_FULL;
+                        // A retained scene texture can still pass the handoff check during LoadMap.
+                        // Without a mirror, skip the try-lock on ordinary ticks. Recheck at xrEndFrame.
+                        const bool check_load = openxr_runtime && openxr_runtime->quad_active() &&
+                            openxr_runtime->quad->slate_load57 && !ue58_ui_uses_shader_conversion &&
+                            (mirror_ui || uevr::quadview::LoadGap::eligible(vr->quad_engine_tick(), std::chrono::steady_clock::now()));
+                        if ((mirror_ui || check_load) &&
                             active_ui_tex && active_ui_tex->texture.Get() == ui_submit_texture &&
                             ui_submit_texture != backbuffer.Get() && ui_submit_texture != real_backbuffer.Get() &&
                             (!ue58_ui_uses_shader_conversion || quad_fresh_conversion)) {
                             const auto targets = ffsr->get_render_target_manager();
                             std::unique_lock lock{openxr_runtime->sync_assignment_mtx, std::try_to_lock};
-                            if (lock && openxr_runtime->has_render_frame_count && targets &&
+                            if (lock && (openxr_runtime->has_render_frame_count ? mirror_ui : check_load) && targets &&
                                 targets->quad_mirror_ui(quad_allocation_slate()) == ui_target &&
                                 targets->get_render_target() != ui_target) {
                                 quad_slate.input = active_ui_tex;
+                                quad_slate.loading = !openxr_runtime->has_render_frame_count;
                                 quad_slate.receipt.epoch = openxr_runtime->quad->lifecycle.epoch();
                                 quad_slate.receipt.frame = openxr_runtime->internal_render_frame_count;
                                 quad_slate.receipt.dedicated = reinterpret_cast<uintptr_t>(ui_target);
@@ -7474,6 +7491,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 (ui_composition_request & 1) ? &m_openxr.ui_composition : nullptr, nullptr, dispatch_movie, omit_native_fix_scene
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
                 , request_mirror ? &mirror : nullptr, native_copy.color ? &native_copy : nullptr
+                , quad_slate.loading && quad_slate.receipt.included ? &quad_slate.receipt : nullptr
 #endif
             , glory_frame.source != uevr::ue60::GlorySource::None ? &glory_frame : nullptr
             );

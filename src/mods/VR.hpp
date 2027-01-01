@@ -341,6 +341,7 @@ public:
     }
     const char* quad_blocker() const;
     bool prospi_quad_alignment(uintptr_t viewport) const;
+    auto quad_engine_tick() const { return m_last_engine_tick.load(std::memory_order_relaxed); }
     void service_quad_switch();
     void quad_status(const char* reason);
     template<typename Handle>

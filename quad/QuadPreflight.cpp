@@ -3,7 +3,7 @@
 #define NOMINMAX
 #include "QuadLink52.hpp"
 #include "Quad532.hpp"
-#include "Quad57.hpp"
+#include "QuadLink57.hpp"
 #include "Quad427.hpp"
 #include <cstdio>
 #include <filesystem>
@@ -161,6 +161,7 @@ bool review(const wchar_t* path) {
         std::puts("Compare 5.7: extensions inside builder; explicit exposure; tracked SRV");
         shipping57::Candidates s{};
         if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
+        if (!s.select_shape()) { std::puts("  Partial or mixed 5.7 shapes. Stay in Native."); return true; }
         const auto& b = s.build;
         group("player and views",{b.draw,b.allocate,b.ctor,b.origin,b.local_view_return,s.store});
         group("viewport",{s.viewport_create,s.viewport_destroy,b.viewport_getter});
@@ -168,14 +169,20 @@ bool review(const wchar_t* path) {
         const auto& p = b.planar;
         group("planar",{p.construct,p.destroy,p.check,p.second,p.uniform,p.visible});
         if (version_matches(Image::shipping57,major,minor,patch)) {
-            base_match = shipping57::discover(file.base,file.size,file).has_value();
+            const auto a = shipping57::discover(file.base,file.size,file);
+            base_match = a.has_value();
+            if (a && a->shape57 != Shape57::contiguous) {
+                std::puts(a->shape57 == Shape57::chained_extended_draw ?
+                    "  Chained constructor, extended Draw verified." : "  Chained constructor, classic Draw verified.");
+            }
+            linked_match = a && linked57::discover(*a,file.base,file.size,file).has_value();
         }
     }
     if (!base_match) {
         std::puts("No verified image. Stay in Native.");
     } else {
         std::puts("Static base matched. Still requires live Native proof.");
-        if (minor==2) { std::puts(linked_match ? "Static linked sites matched." : "No linked match."); }
+        if (minor==2 || minor==7) { std::puts(linked_match ? "Static linked sites matched." : "No linked match."); }
     }
     return true;
 }

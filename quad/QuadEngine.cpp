@@ -269,7 +269,7 @@ const EngineAdapter* verified_engine_adapter() {
             adapter : nullptr;
     }
     if (adapter->direct.dxgi_return) {
-        return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+        return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }, adapter->shape57) ?
             adapter : nullptr;
     }
     const bool valid = adapter != &stock_development ?

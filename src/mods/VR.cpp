@@ -4505,6 +4505,7 @@ std::optional<std::string> VR::initialize_openxr() {
     uevr::quadview::temporal::Config quad_temporal{};
     bool quad_linked52{};
     bool quad_legacy427{};
+    bool quad_slate_load57{};
     bool quad_cold_target{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
@@ -4532,6 +4533,7 @@ std::optional<std::string> VR::initialize_openxr() {
             } else {
                 quad_cold_target = adapter->image == uevr::quadview::Image::shipping532;
                 quad_legacy427 = adapter->legacy_passes();
+                quad_slate_load57 = adapter->image == uevr::quadview::Image::shipping57;
                 if (adapter->temporal_capable() && uevr::quadview::temporal::mode(quad_aa)) {
                     quad_temporal = {adapter,quad_aa,reinterpret_cast<uintptr_t>(utility::get_executable())};
                     SPDLOG_INFO("[QuadViews] Checking built-in {} at 100% on both threads",quad_aa == 2 ? "TAA" : "TSR");
@@ -4643,6 +4645,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->temporal_config = quad_temporal;
                 trial->linked52 = quad_linked52;
                 trial->legacy427 = quad_legacy427;
+                trial->slate_load57 = quad_slate_load57;
                 trial->cold_native_target.store(quad_cold_target, std::memory_order_relaxed);
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
@@ -16649,7 +16652,8 @@ void VR::service_quad_switch() {
     auto& views = trial.view_changes;
     if (phase == Change::idle) {
         if (!trial.native_return.ticket()) { trial.drain_attempts = 0; }
-        else if (xr.frame_state.shouldRender && ++trial.drain_attempts > 600) {
+        else if (xr.frame_state.shouldRender && trial.native_return_expired(
+                     quad_engine_tick(), std::chrono::steady_clock::now())) {
             fail("No fresh Native frame after session change");
         }
         if (!views.due() || !trial.active() || !trial.submits.load()) { return; }
@@ -16802,6 +16806,7 @@ void VR::service_quad_switch() {
     xr.native_wait_only_handoff.reset();
     ++xr.native_async_session_generation;
     trial.clock = {};
+    trial.return_gap = {};
     trial.drain_attempts = 0;
     trial.verified_pair.retire();
     trial.submits.store(0);
