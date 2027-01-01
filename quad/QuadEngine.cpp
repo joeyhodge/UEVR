@@ -6,6 +6,7 @@
 
 #include <sdk/DiscoveryMemory.hpp>
 #include <sdk/CVar.hpp>
+#include <sdk/FName.hpp>
 #include <sdk/UE59ViewLayout.hpp>
 #include <sdk/Utility.hpp>
 #include <utility/Module.hpp>
@@ -16,6 +17,7 @@
 #include "QuadImage.hpp"
 #include "Quad52.hpp"
 #include "Quad532.hpp"
+#include "Quad544.hpp"
 #include "QuadLinkCommon.hpp"
 #include "QuadTemporal.hpp"
 #include "Quad57.hpp"
@@ -100,6 +102,12 @@ const EngineAdapter* reviewed_image() {
                 [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
             return result ? &*result : nullptr;
         }
+        if (version_matches(Image::shipping544,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                            HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping544::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
+            return result ? &*result : nullptr;
+        }
         if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
                             HIWORD(file.dwFileVersionLS))) {
             // Cold opt-in discovery only. Never enumerate code or unwind records in Draw or Present.
@@ -170,7 +178,7 @@ bool verified_legacy_device(uintptr_t device) {
 Lighting linked_lighting() noexcept { return linked_detail::state.load(std::memory_order_acquire); }
 
 const char* presentation_blocker(const EngineAdapter& adapter) {
-    if (adapter.image != Image::shipping532) { return nullptr; }
+    if (!adapter.direct_bootstrap()) { return nullptr; }
     // Called only on the initial D3D12 Present, before the API layer is
     // prepared. Reject here to retain normal stereo rather than UI alone.
     // This is not a substitute for the per-submission resource checks.
@@ -179,9 +187,9 @@ const char* presentation_blocker(const EngineAdapter& adapter) {
     const auto& path = adapter.direct;
     if (caller && caller != base+path.dxgi_return) {
         MEMORY_BASIC_INFORMATION info{};
-        if (const auto amd = GetModuleHandleW(L"amd_fidelityfx_dx12.dll");
-            amd && VirtualQuery(reinterpret_cast<void*>(caller),&info,sizeof(info)) &&
-            info.AllocationBase == amd) {
+        if (VirtualQuery(reinterpret_cast<void*>(caller),&info,sizeof(info)) && info.AllocationBase &&
+            (info.AllocationBase == GetModuleHandleW(L"amd_fidelityfx_dx12.dll") ||
+             info.AllocationBase == GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll"))) {
             return "Native: FidelityFX proxy Present. Disable frame generation and set "
                    "r.FidelityFX.FI.OverrideSwapChainDX12=0 in Engine.ini [SystemSettings], then restart.";
         }
@@ -191,7 +199,7 @@ const char* presentation_blocker(const EngineAdapter& adapter) {
     uint32_t gpu_count{};
     if (!path.gpu_count || !sdk::discovery::process_memory().load(base+path.gpu_count,gpu_count) ||
         !shipping532::direct_start(path,base,caller,std::span{stack}.first(depth),gpu_count)) {
-        return "Native: UE5.3.2 needs a verified direct D3D12 Present on one GPU. Check frame generation or overlays.";
+        return "Native: needs a verified direct D3D12 Present on one GPU. Check frame generation or overlays.";
     }
     return nullptr;
 }
@@ -219,9 +227,74 @@ const char* project_blocker(bool request_linked, bool automatic_exposure) {
     return nullptr;
 }
 
+namespace {
+// The regular numeric getters can return 0 when UE5.4's tagged interface
+// isn't ready. Zero would accidentally approve several incompatible modes.
+// Keep a registration, not a cached value, and reject a changed owner.
+struct Registration54 {
+    sdk::IConsoleVariable** registration{};
+    sdk::IConsoleVariable* owner{};
+
+    Registration54(const wchar_t* module, const wchar_t* name) {
+        if (const auto* manager = sdk::FConsoleManager::get()) {
+            const auto object = manager->find(name);
+            if (object) {
+                // Once, on the game thread. Avoid sharing the SDK's mutable
+                // name cache with console edits on other threads.
+                registration = sdk::find_cvar(module,name);
+                owner = static_cast<sdk::IConsoleVariable*>(object);
+                if (!verify()) { owner = nullptr; }
+            }
+        }
+    }
+
+    bool verify() const {
+        __try {
+            // Ask UESDK to establish the vtable once, not on each failed
+            // game-thread read. TryGet below never scans for a new index.
+            return registration && *registration == owner && !owner->AsCommand() && *registration == owner;
+        } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    template<class T>
+    std::optional<T> read(std::optional<T> (sdk::IConsoleVariable::*get)()) const {
+        __try {
+            if (!owner || !registration || *registration != owner) { return {}; }
+            return (owner->*get)();
+        } __except(EXCEPTION_EXECUTE_HANDLER) { return {}; }
+    }
+};
+
+struct Settings54 {
+    Registration54 aa{L"Engine",L"r.AntiAliasingMethod"};
+    Registration54 taau{L"Engine",L"r.TemporalAA.Upsampling"};
+    Registration54 stereo{L"Engine",L"vr.InstancedStereo"};
+    Registration54 multiview{L"Engine",L"vr.MobileMultiView"};
+    Registration54 dynamic{L"Engine",L"r.DynamicRes.OperationMode"};
+    Registration54 exposure{L"Renderer",L"r.EyeAdaptationQuality"};
+    Registration54 percentage{L"Engine",L"r.ScreenPercentage"};
+    Registration54 clip{L"Renderer",L"r.AllowGlobalClipPlane"};
+};
+}
+
 const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* requested_aa, bool qualifying) {
     using S = PreviewSetting;
     const auto check = preview_setting_blocker;
+    const Settings54* deferred{};
+    if (adapter.deferred_settings()) {
+        if (!sdk::FName::s_checked_case_preserving.load(std::memory_order_acquire)) {
+            return "Native: waiting for UE5.4 console ABI verification";
+        }
+        static const Settings54 settings{};
+        deferred = &settings;
+        // The project setting is read-only. No reviewed planar hook on 5.4.
+        if (qualifying) {
+            if (auto p = planar_blocker(settings.clip.read(&sdk::IConsoleVariable::TryGetInt))) { return p; }
+        }
+    }
+    const auto integer = [deferred](Registration54 Settings54::*slot, const wchar_t* name, const wchar_t* module = L"Engine") {
+        return deferred ? (deferred->*slot).read(&sdk::IConsoleVariable::TryGetInt) : sdk::get_cvar_int(module,name);
+    };
     if (adapter.legacy_passes()) {
         const auto aa = sdk::get_cvar_int(L"Engine", L"r.DefaultFeature.AntiAliasing");
         if (!shipping427::allow_aa(aa, adapter.legacy_optics,
@@ -230,27 +303,28 @@ const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure
         }
         if (requested_aa) { *requested_aa = *aa; }
     } else {
-        const auto aa = sdk::get_cvar_int(L"Engine", L"r.AntiAliasingMethod");
+        const auto aa = integer(&Settings54::aa,L"r.AntiAliasingMethod");
         if (adapter.temporal_capable() && temporal::mode(aa.value_or(-1))) {
             // Once active, check the resolved method on both threads instead
             // of looking up an extra CVar by name on every Draw.
-            if (qualifying && *aa == 2 && sdk::get_cvar_int(L"Engine", L"r.TemporalAA.Upsampling") != 0) {
+            if (qualifying && *aa == 2 && integer(&Settings54::taau,L"r.TemporalAA.Upsampling") != 0) {
                 return "Native: Quad TAA requires r.TemporalAA.Upsampling=0, not TAAU";
             }
         } else if (auto p = check(S::anti_aliasing, aa)) { return p; }
         if (requested_aa) { *requested_aa = *aa; }
     }
-    if (auto p = check(S::instanced_stereo, sdk::get_cvar_int(L"Engine", L"vr.InstancedStereo"))) { return p; }
-    if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
-    if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
-    const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
+    if (auto p = check(S::instanced_stereo, integer(&Settings54::stereo,L"vr.InstancedStereo"))) { return p; }
+    if (auto p = check(S::mobile_multiview, integer(&Settings54::multiview,L"vr.MobileMultiView"))) { return p; }
+    if (auto p = check(S::dynamic_resolution, integer(&Settings54::dynamic,L"r.DynamicRes.OperationMode"))) { return p; }
+    const auto quality = integer(&Settings54::exposure,L"r.EyeAdaptationQuality",L"Renderer");
     shared_exposure = adapter.indexed_pairs() ? quality == 2 :
         adapter.legacy_passes() ? adapter.legacy_optics && quality == 2 :
         adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
     if (!shared_exposure) {
         if (auto p = check(S::eye_adaptation, quality)) { return p; }
     }
-    return check(S::screen_percentage, sdk::get_cvar_float(L"Engine", L"r.ScreenPercentage"));
+    return check(S::screen_percentage, deferred ? deferred->percentage.read(&sdk::IConsoleVariable::TryGetFloat) :
+        sdk::get_cvar_float(L"Engine", L"r.ScreenPercentage"));
 }
 
 const EngineAdapter* verified_engine_adapter() {
@@ -266,6 +340,10 @@ const EngineAdapter* verified_engine_adapter() {
     }
     if (adapter->image == Image::shipping532) {
         return shipping532::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+            adapter : nullptr;
+    }
+    if (adapter->image == Image::shipping544) {
+        return shipping544::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
             adapter : nullptr;
     }
     if (adapter->direct.dxgi_return) {

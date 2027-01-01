@@ -5399,7 +5399,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         // A retained scene texture can still pass the handoff check during LoadMap.
                         // Without a mirror, skip the try-lock on ordinary ticks. Recheck at xrEndFrame.
                         const bool check_load = openxr_runtime && openxr_runtime->quad_active() &&
-                            openxr_runtime->quad->slate_load57 && !ue58_ui_uses_shader_conversion &&
+                            openxr_runtime->quad->slate_load && !ue58_ui_uses_shader_conversion &&
                             (mirror_ui || uevr::quadview::LoadGap::eligible(vr->quad_engine_tick(), std::chrono::steady_clock::now()));
                         if ((mirror_ui || check_load) &&
                             active_ui_tex && active_ui_tex->texture.Get() == ui_submit_texture &&

@@ -3063,8 +3063,9 @@ const char* VR::quad_blocker() const {
     }
     if (!g_framework->is_dx12()) { return "Requires D3D12"; }
     if (!is_using_native_stereo() || m_native_stereo_fix->value()) { return "Requires Native with Native Fix off"; }
+    if (is_sceneview_compatibility_enabled()) { return "Disable SceneView Compatibility before starting Quad"; }
     if (is_using_2d_screen() || is_stereo_emulation_enabled() || is_splitscreen_compatibility_enabled() ||
-        is_sceneview_compatibility_enabled() || is_extreme_compatibility_mode_enabled()) {
+        is_extreme_compatibility_mode_enabled()) {
         return "Incompatible stereo, screen or split-screen setting";
     }
     if (m_native_openxr_wait_only->value() || m_native_stereo_fix_async_openxr_wait->value() ||
@@ -3129,11 +3130,12 @@ std::optional<std::string> VR::initialize_openxr() {
     // always Native, with a live change possible after viewport verification.
     std::optional<uevr::quadview::LayerScope> layer;
     bool quad_shared_exposure{};
+    bool quad_defer_settings{};
     int quad_aa{};
     uevr::quadview::temporal::Config quad_temporal{};
     bool quad_linked52{};
     bool quad_legacy427{};
-    bool quad_slate_load57{};
+    bool quad_slate_load{};
     bool quad_cold_target{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
@@ -3144,7 +3146,8 @@ std::optional<std::string> VR::initialize_openxr() {
             quad_status(blocker);
         } else if (const auto* adapter = uevr::quadview::verified_engine_adapter(); m_openxr->instance || !adapter) {
             quad_status("Native: existing XR instance or unverified engine image");
-        } else if (const auto* blocker = uevr::quadview::settings_blocker(*adapter, quad_shared_exposure, &quad_aa)) {
+        } else if (const auto* blocker = adapter->deferred_settings() ? nullptr :
+                       uevr::quadview::settings_blocker(*adapter, quad_shared_exposure, &quad_aa)) {
             quad_status(blocker);
         } else if (const auto* blocker = uevr::quadview::presentation_blocker(*adapter)) {
             quad_status(blocker);
@@ -3153,17 +3156,21 @@ std::optional<std::string> VR::initialize_openxr() {
             if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
                 layer.reset();
                 quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
-            } else if (const auto* reason = uevr::quadview::project_blocker(
+            } else if (const auto* reason = adapter->deferred_settings() ? nullptr : uevr::quadview::project_blocker(
                 adapter->image == uevr::quadview::Image::shipping52 ? m_quad_linked_lighting52->value() :
-                    adapter->image != uevr::quadview::Image::shipping532 && m_quad_linked_lighting->value(), quad_shared_exposure)) {
+                    !adapter->direct_bootstrap() && m_quad_linked_lighting->value(), quad_shared_exposure)) {
                 layer.reset();
                 quad_status(reason);
             } else {
-                quad_cold_target = adapter->image == uevr::quadview::Image::shipping532;
+                quad_cold_target = adapter->direct_bootstrap();
+                quad_defer_settings = adapter->deferred_settings();
                 quad_legacy427 = adapter->legacy_passes();
-                quad_slate_load57 = adapter->image == uevr::quadview::Image::shipping57;
-                if (adapter->temporal_capable() && uevr::quadview::temporal::mode(quad_aa)) {
-                    quad_temporal = {adapter,quad_aa,reinterpret_cast<uintptr_t>(utility::get_executable())};
+                quad_slate_load = adapter->loading_slate();
+                const auto method = uevr::quadview::temporal::mode(quad_aa);
+                if (!quad_defer_settings && adapter->temporal_capable() && method) {
+                    quad_temporal = {adapter,method,reinterpret_cast<uintptr_t>(utility::get_executable())};
+                }
+                if (quad_temporal.enabled()) {
                     SPDLOG_INFO("[QuadViews] Checking built-in {} at 100% on both threads",quad_aa == 2 ? "TAA" : "TSR");
                 }
                 quad_linked52 = adapter->image == uevr::quadview::Image::shipping52 &&
@@ -3268,9 +3275,10 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->prepared_system = c->system;
                 trial->shared_exposure = quad_shared_exposure;
                 trial->temporal_config = quad_temporal;
+                trial->settings_pending.store(quad_defer_settings, std::memory_order_relaxed);
                 trial->linked52 = quad_linked52;
                 trial->legacy427 = quad_legacy427;
-                trial->slate_load57 = quad_slate_load57;
+                trial->slate_load = quad_slate_load;
                 trial->cold_native_target.store(quad_cold_target, std::memory_order_relaxed);
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
@@ -9322,7 +9330,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                         }
                     }
                 }
-                if (state == Change::idle && q.temporal_config.enabled() && (q.active() || q.verified_pair.ready())) {
+                if (state == Change::idle && q.settings_ready() && q.temporal_config.enabled() && (q.active() || q.verified_pair.ready())) {
                     ImGui::Text("Quad AA: built-in %s (requires 100%%; restart to change)",
                                 q.temporal_config.aa == 2 ? "TAA" : "TSR");
                 }
@@ -9363,6 +9371,21 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                         ImGui::TextWrapped("%s",uevr::quadview::shadow52::status_text());
                     }
                 }
+            }
+            if (m_quad_views->value() && ImGui::TreeNode("Quad setup: Console/CVars and user_script.txt")) {
+                ImGui::TextWrapped("Start in Native. Choose a supported AA mode, turn off upscalers and frame generation, "
+                    "then check these live values in gameplay as well as the menu:");
+                ImGui::TextUnformatted("r.ScreenPercentage 100\nr.DynamicRes.OperationMode 0");
+                ImGui::Text("Check AA: %s",
+                    sdk::get_engine_version().major == 4 ? "r.DefaultFeature.AntiAliasing" : "r.AntiAliasingMethod");
+                ImGui::TextUnformatted("Built-in TAA only: r.TemporalAA.Upsampling 0");
+                ImGui::TextWrapped("Not all layouts support temporal AA. Restart after changing AA.");
+                ImGui::TextWrapped("Test in Console/CVars > CVars > Display Console. Sliders freeze values. "
+                    "Check for conflicts after a level loads.");
+                ImGui::TextWrapped("To repeat tested commands, put user_script.txt beside the game's UEVR config.txt. "
+                    "One command per line, space before value. Runs after profile load, not every frame. "
+                    "Configure startup-only settings before launching the game.");
+                ImGui::TreePop();
             }
 #endif
             if (sdk::get_engine_version().major == 6 && requests_synced_draw()) {

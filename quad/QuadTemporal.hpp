@@ -4,7 +4,7 @@
 #include <array>
 
 namespace uevr::quadview::temporal {
-// Zero preserves the existing spatial path. AA choice is immutable for
+// Zero never requests a camera cut. AA choice is immutable for
 // this pilot session. A plugin may override the CVar later in the frame.
 constexpr int mode(int aa) { return aa == 2 || aa == 4 ? aa : 0; }
 
@@ -13,8 +13,12 @@ struct Config {
     int aa{};
     uintptr_t image{};
     bool enabled() const { return aa != 0; }
+    bool requires_echo() const { return enabled() || (adapter && adapter->indexed_all_views()); }
     bool supported() const {
         return adapter && adapter->temporal_capable() && (aa == 2 || (aa == 4 && adapter->indexed_pairs()));
+    }
+    bool can_check_views() const {
+        return enabled() ? supported() : adapter && adapter->indexed_all_views() && adapter->temporal_cut;
     }
 };
 
@@ -48,7 +52,8 @@ struct Echo {
     }
 };
 
-// A matching two-view render is required before admitting temporal Quad.
+// A matching two-view render is required before admitting temporal Quad
+// or a layout requiring independent renderer-family proof.
 // The render callback can run either before or after viewport Draw returns.
 struct Probe {
     uint64_t ticket{};

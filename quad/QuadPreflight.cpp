@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include "QuadLink52.hpp"
 #include "Quad532.hpp"
+#include "Quad544.hpp"
 #include "QuadLink57.hpp"
 #include "Quad427.hpp"
 #include <cstdio>
@@ -118,14 +119,25 @@ bool review(const wchar_t* path) {
     const auto report = [](const char* name, bool matches) {
         std::printf("  %-24s %s\n",name,matches ? "matched" : "unverified");
     };
-    if (shipping532::applicable(major,minor,patch)) {
-        shipping532::Sites s{};
-        if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
+    const auto collect = [&](auto& s) {
+        bool ambiguous{};
+        if (unwind::visit(file.base,*pe,file,[&](auto r,auto len) {
+                ambiguous = !s.collect(r,len,code);
+                return !ambiguous;
+            })) { return true; }
+        std::puts(ambiguous ? "  Conflicting or invalid candidate; comparison stopped." :
+            "  Incomplete or nonstandard unwind ranges; comparison stopped.");
+        return false;
+    };
+    if (spec.all_views) {
+        std::puts("  Require empty source AllViews, ordered renderer-owned prefix; exclude custom passes.");
+        if (spec.depth_target) { std::puts("  Separate depth target; do not reuse 5.4 family offsets."); }
+    }
+    const auto indexed_groups = [&](const auto& s,const auto& check) {
         group("player and views",{s.client,s.destroy_client,s.draw,s.tail,s.player,s.release,s.calc,s.init,
             s.view,s.matrices,s.origin,s.frustum});
         group("viewport and texture",{s.viewport,s.destroy,s.getter,s.create,s.texture,s.rhi,s.common.native});
         group("submission",{s.common.end,s.common.checked,s.common.flush});
-        const shipping532::Review<DiskImage> check{file.base,*pe,file,s};
         report("viewport dispatch",check.dispatch());
         report("indexed player",check.player());
         report("geometry and culling",check.geometry());
@@ -133,16 +145,30 @@ bool review(const wchar_t* path) {
         report("screen driver",check.driver()!=0);
         report("viewport getter",check.viewport()!=0);
         report("texture owner",check.texture()!=0);
+    };
+    if (version_matches(Image::shipping544,major,minor,patch)) {
+        shipping544::Sites s{};
+        if (!collect(s)) { return false; }
+        const shipping544::Review<DiskImage> check{file.base,*pe,file,s};
+        indexed_groups(s,check);
+        report("per-view vignette",check.optics());
+        group("renderer view copies",{s.from_init,s.from_view,s.init_info});
+        report("direct Present",shipping52::submission<shipping52::Submission::ue544>(s.common,*pe,code).has_value());
+        const auto a = shipping544::discover(file.base,file.size,file);
+        base_match = a.has_value();
+        if (a) { report("TAA/TSR constructor",a->temporal_capable()); }
+    } else if (shipping532::applicable(major,minor,patch)) {
+        shipping532::Sites s{};
+        if (!collect(s)) { return false; }
+        indexed_groups(s,shipping532::Review<DiskImage>{file.base,*pe,file,s});
         report("direct Present",shipping52::submission<shipping52::Submission::ue532>(s.common,*pe,code).has_value());
         const auto a = shipping532::discover(file.base,file.size,file);
         base_match = a.has_value();
         if (a) { report("TAA/TSR constructor",a->temporal_capable()); }
     } else if (spec.builder == indexed::Construction::after_extensions) {
         std::puts("Compare 5.2: extensions before builder; paired exposure; mono culling; scalar SRV");
-        if (spec.all_views) { std::puts("  Recheck AllViews ownership"); }
-        if (spec.depth_target) { std::puts("  Recheck RenderTargetDepth"); }
         shipping52::Sites s{};
-        if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
+        if (!collect(s)) { return false; }
         group("player and views",{s.draw,s.calc_body,s.init_body,s.ctor,s.matrices,s.origin});
         group("viewport and texture",{s.viewport,s.destroy,s.getter,s.texture,s.rhi,s.native});
         group("submission",{s.end,s.checked,s.flush});
@@ -160,7 +186,7 @@ bool review(const wchar_t* path) {
     } else {
         std::puts("Compare 5.7: extensions inside builder; explicit exposure; tracked SRV");
         shipping57::Candidates s{};
-        if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
+        if (!collect(s)) { return false; }
         if (!s.select_shape()) { std::puts("  Partial or mixed 5.7 shapes. Stay in Native."); return true; }
         const auto& b = s.build;
         group("player and views",{b.draw,b.allocate,b.ctor,b.origin,b.local_view_return,s.store});

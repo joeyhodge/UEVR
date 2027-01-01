@@ -232,7 +232,7 @@ struct Scene {
     uint64_t storage{};
     bool rendered{};
     bool planar_copies{};
-    bool temporal{};
+    bool requires_echo{};
     bool history_reset{};
     LinkedEcho linked{};
     XrTime confirmed_at{}; // Set only on the claimed copy, never by a draw.
@@ -424,7 +424,7 @@ public:
         auto& pair = scene.linked;
         if (focus && pair.enabled()) { *focus = family == pair.families[1]; }
         if (scene.rendered || generation != scene.target.generation || !render_scene || scene.render_scene != render_scene ||
-            (scene.temporal && (!echo || !echo->matches(scene.packet,pair.enabled(),pair.wide_seen) ||
+            (scene.requires_echo && (!echo || !echo->matches(scene.packet,pair.enabled(),pair.wide_seen) ||
                                 (scene.history_reset && echo->cuts != echo->count))) ||
             (pair.enabled() && pair.families[pair.wide_seen ? 1 : 0] != family)) {
             scene.observed.bad = true;
@@ -603,6 +603,7 @@ struct Recovery {
     uint8_t warm_frames{};
     bool final_attempt{};
     LoadGap slate_gap{};
+    XrTime last_loading_ui{};
     // Called only for an accepted full, binocular game UI layer with
     // no render-frame ticket. An overlay or a rejected scene is not proof.
     bool pause_slate(LoadGap::Time tick, LoadGap::Time now) {
@@ -610,6 +611,10 @@ struct Recovery {
             !final_attempt && slate_gap.hold(tick, now);
     }
     bool load_candidate() const { return warm_frames == limit && consecutive < 2; }
+    bool post_load_candidate(XrTime now) const {
+        return last_loading_ui > 0 && now > last_loading_ui && now-last_loading_ui <= 5'000'000'000 &&
+            warm_frames == limit && consecutive < 3 && !final_attempt;
+    }
     // A success between late frames resets the consecutive timeout, allowing
     // visible blinking indefinitely. Count only proved timing misses after
     // the first projection, not a hidden frame, a movie, or missing resources.
@@ -632,7 +637,10 @@ struct Recovery {
     }
     // Tick only after retiring a begun frame. Paused/hidden frames don't count.
     bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false,
-                const LateRender* late_render = nullptr, bool slate_only = false) {
+                const LateRender* late_render = nullptr, bool slate_only = false, bool track_resume = false) {
+        if (slate_only || !visible) {
+            last_loading_ui = visible && slate_only && track_resume && slate_gap.frozen != LoadGap::Time{} ? predicted : 0;
+        }
         if (!slate_only) { slate_gap = {}; }
         if (submitted || !visible || slate_only) {
             if (!visible || slate_only) { warm_frames = 0; }
@@ -645,9 +653,13 @@ struct Recovery {
             return false;
         }
         if (!first_miss && predicted > 0) { first_miss = predicted; }
+        const bool resuming = post_load_candidate(predicted);
         if (consecutive < limit) { ++consecutive; }
         if (consecutive >= limit || final_attempt) { return true; }
         if (consecutive == 1) { first_late = late_render ? *late_render : LateRender{}; }
+        else if (last_loading_ui) {
+            first_late = resuming && late_render && late_render->follows(first_late) ? *late_render : LateRender{};
+        }
         // First-use planar PSOs can stall a proved four-view render across
         // the first deadline. Spend the same two startup budgets measured
         // from the ORIGINAL miss. Never refresh the clock on this path.
@@ -657,11 +669,15 @@ struct Recovery {
         }
         if (first_miss > 0 && predicted >= first_miss &&
             predicted - first_miss >= (cold_planar ? 2*budget : budget)) {
-            // A level load can exhaust the clock between just two complete
-            // but late renders. Allow ONE fresh attempt; never restart the
-            // clock, extend a third miss, or authorize either old pose.
-            if (consecutive == 2 && warm_frames == limit && startup_complete && !cold_planar && late_render &&
-                predicted - first_miss <= 2'000'000'000 && late_render->follows(first_late)) {
+            // On 5.4 a proven Slate load can be followed by three consecutive
+            // complete but late renders. Spend one fresh attempt, once per
+            // load. Never renew the clock or authorize any of the late poses.
+            const bool resume = resuming && consecutive >= 2 && first_late.epoch &&
+                predicted - first_miss <= 2*budget;
+            const bool legacy = !last_loading_ui && consecutive == 2 && warm_frames == limit && late_render &&
+                predicted - first_miss <= 2'000'000'000 && late_render->follows(first_late);
+            if (startup_complete && !cold_planar && (resume || legacy)) {
+                last_loading_ui = 0;
                 final_attempt = true;
                 warm_frames = 0;
                 return false;
@@ -748,12 +764,24 @@ struct Session {
     Lifecycle lifecycle{};
     XrInstance prepared_instance{};
     XrSystemId prepared_system{};
-    bool shared_exposure{}; // immutable after publication
+    // UE5.4 can create the XR instance before the SDK knows the console ABI.
+    // Only the game-thread Native Draw can publish these settings, once.
+    std::atomic<bool> settings_pending{};
+    bool shared_exposure{}; // immutable once settings_ready()
     bool linked52{}; // immutable; only with a verified UE5.2 builder
     bool legacy427{}; // immutable; verified one-based four-pass renderer
-    bool slate_load57{}; // immutable; verified UE5.7 viewport
+    bool slate_load{}; // immutable capability; each UI-only Present still needs a receipt
     LoadGap return_gap{}; // presentation thread only
     temporal::Config temporal_config{};
+    bool settings_ready() const { return !settings_pending.load(std::memory_order_acquire); }
+    bool publish_deferred(const temporal::Config& config, bool shared) {
+        if (settings_ready() || !config.adapter || !config.adapter->deferred_settings() ||
+            !config.image || !config.can_check_views() || !config.requires_echo()) { return false; }
+        temporal_config = config;
+        shared_exposure = shared;
+        settings_pending.store(false, std::memory_order_release);
+        return true;
+    }
     temporal::Layout last_layout{}; // game thread only
     Journal journal{};
     bool candidate{};
@@ -771,7 +799,7 @@ struct Session {
     bool native_return_expired(LoadGap::Time tick, LoadGap::Time now) {
         // Don't spend the Native return budget on a frozen game tick.
         // The render-thread pair, target and generation are still required.
-        if (slate_load57 && return_gap.hold(tick, now)) { return false; }
+        if (slate_load && return_gap.hold(tick, now)) { return false; }
         return ++drain_attempts > 600;
     }
     bool active() const { return lifecycle.active(); }
@@ -782,11 +810,11 @@ struct Session {
         return change.phase() == Change::idle && !suspended.load() && !active() && !native_return.ticket();
     }
     bool request_quad(bool recheck_native) {
-        if (!native_controls_available() || borrowed.load() || !verified_pair.ready()) { return false; }
+        if (!settings_ready() || !native_controls_available() || borrowed.load() || !verified_pair.ready()) { return false; }
         // A menu can pass the pilot and then change the renderer settings
         // on level load. Only a new Draw and a new submission may authorize
         // the switch. Do not call engine CVar getters under XR locks.
-        if (recheck_native || temporal_config.enabled()) { verified_pair.retire(); }
+        if (recheck_native || temporal_config.requires_echo()) { verified_pair.retire(); }
         return change.request(true);
     }
     bool awaiting_native_check() {

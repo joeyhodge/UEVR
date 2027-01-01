@@ -64,11 +64,12 @@ struct Sites {
 // Same direct Present call sequence, different command context member.
 // Do not accept these shapes interchangeably or infer the RHI owner
 // from a successful match.
-enum class Submission { ue52, ue532 };
+enum class Submission { ue52, ue532, ue544 };
 template<Submission variant = Submission::ue52, class Code>
 std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& image, Code& code) {
     using image_contract::witness;
-    constexpr uint8_t context = variant == Submission::ue532 ? 0xc0 : 0x40;
+    constexpr uint16_t context = variant == Submission::ue544 ? 0xb40 : variant == Submission::ue532 ? 0xac0 : 0xa40;
+    constexpr unsigned end_call = variant == Submission::ue544 ? 0x52 : 0x59;
     if (!s.end || !s.checked || s.flush <= 0x33) { return {}; }
     const auto relative = [&](uintptr_t field) -> uintptr_t {
         int32_t d{};
@@ -78,10 +79,10 @@ std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& im
     };
     // Require EndDrawingViewport -> Present -> FlushCommands(WaitForSubmission)
     // followed by PresentChecked -> DXGI. Validate that chain live at Present.
-    const auto present = relative(s.end+0x5a);
+    const auto present = relative(s.end+end_call+1);
     if (!image.code.covers(present,0x1fc) || !witness(code,present+0x30,{0x8b,0xd}) ||
         !witness(code,present+0x184,{0x8b,0xd}) || !witness(code,present+0x18a,{0xbd,1,0,0,0,0xd3,0xe5}) ||
-        !witness(code,present+0x1aa,{0xba,1,0,0,0,0x48,0x8b,0x89,context,0xa,0,0,0xe8}) ||
+        !witness(code,present+0x1aa,{0xba,1,0,0,0,0x48,0x8b,0x89,uint8_t(context&0xff),uint8_t(context>>8),0,0,0xe8}) ||
         relative(present+0x1b7) != s.flush-0x33 || !witness(code,s.flush+4,{0x44,0x8b,0xe2}) ||
         !witness(code,present+0x1f2,{0x8b,0xd7,0x48,0x8b,0xcb,0xe8}) || relative(present+0x1f8) != s.checked ||
         !witness(code,s.checked+0x10b,{0x48,0x8b,0x4f,0x30,0x48,0x85,0xc9,0x74,0x43,0x48,0x8b,1,
@@ -89,7 +90,7 @@ std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& im
     const auto gpu_count = relative(present+0x32);
     if (gpu_count%4 || !image.data.covers(gpu_count,4) ||
         gpu_count != relative(present+0x186)) { return {}; }
-    return DirectPresent{s.checked+0x11f,present+0x1fc,s.end+0x5e,gpu_count};
+    return DirectPresent{s.checked+0x11f,present+0x1fc,s.end+end_call+5,gpu_count};
 }
 
 template<class Read>

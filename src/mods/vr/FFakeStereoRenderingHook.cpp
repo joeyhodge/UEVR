@@ -17577,7 +17577,7 @@ void FFakeStereoRenderingHook::attempt_hook_fsceneview_constructor() {
     if (!vr->is_ghosting_fix_enabled() && !vr->is_splitscreen_compatibility_enabled() && !vr->is_sceneview_compatibility_enabled() && !vr->is_native_stereo_fix_enabled()) {
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         const auto session = vr->quad_render_observer();
-        if (!session || !session->shared_exposure) { return; }
+        if (!session || !session->settings_ready() || !session->shared_exposure) { return; }
         static const auto* const reviewed = uevr::quadview::verified_engine_adapter();
         if (!reviewed || !reviewed->local_view_return_rva ||
             sdk::FSceneView::get_constructor_address().value_or(0) !=
@@ -23099,6 +23099,15 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             }
             bool shared{};
             if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.requested_aa, !(pair_ticket & 1u))) { return reason; }
+            if (!session->settings_ready()) {
+                const quad::temporal::Config config{adapter,quad::temporal::mode(draw.requested_aa),
+                    reinterpret_cast<uintptr_t>(utility::get_executable())};
+                if (session->active() || !pair_ticket || (pair_ticket & 1u) ||
+                    !session->publish_deferred(config, shared)) {
+                    return "Native: waiting for verified renderer settings";
+                }
+                SPDLOG_INFO("[QuadViews] Verified UE5.4 settings on Native Draw: AA={}, shared exposure={}", draw.requested_aa, shared);
+            }
             if ((adapter->indexed_pairs() || adapter->temporal_capable()) &&
                 quad::temporal::mode(draw.requested_aa) != session->temporal_config.aa) {
                 return "Native: temporal AA method changed; restart the Quad pilot";
@@ -23224,9 +23233,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 if (draw.trial) { vr->quad_status("Trial: four distinct render views verified"); }
                 else if (quad::linked_lighting() == quad::Lighting::observing) {
                     vr->quad_status("Native: waiting for the linked builder and fixed resolution driver");
-                } else if (session->temporal_config.enabled() &&
+                } else if (session->temporal_config.requires_echo() &&
                            !session->journal.confirm_probe(pair_ticket,draw.native_frame)) {
-                    vr->quad_status("Waiting for the renderer's built-in temporal AA and two matching histories");
+                    vr->quad_status("Waiting for two matching renderer-owned views and histories");
                 } else if (session->verified_pair.confirm(pair_ticket)) {
                     vr->quad_status(session->active() ? "Verifying four-view presentation" : "Native views verified. Waiting for a stereo submission.");
                 }
@@ -29779,7 +29788,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 ID3D12Resource* resource{};
                 D3D12_RESOURCE_DESC desc{};
                 try {
-                    // The verified 4.27.2, 5.2, 5.3.2 and 5.7 FSceneViewport getters select +8 here
+                    // The verified Shipping FSceneViewport getters select +8 here
                     // on the game thread, not the render-thread reference.
                     auto* const texture_ref = draw->adapter->viewport_getter
                         ? reinterpret_cast<FRHITexture2D**>(draw->viewport + 8) : target->get_render_target_texture();
@@ -29796,17 +29805,17 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 // Request a history cut only after the entire source layout is proven.
                 const auto prepare_temporal = [&](bool four) -> const char* {
                     const auto& temporal = draw->session->temporal_config;
-                    if (!temporal.enabled()) { return nullptr; }
+                    if (!temporal.requires_echo()) { return nullptr; }
                     const auto generation = rtm->get_scene_capture_generation();
                     const quad::temporal::Layout layout{four ? draw->scene.sample.epoch : 0, generation,
                         draw->viewport, draw->scene.render_scene, reinterpret_cast<uintptr_t>(resource),
                         draw->histories, draw->scene.layout};
                     auto& previous = draw->session->last_layout;
-                    draw->scene.history_reset = previous.needs_cut(layout);
+                    draw->scene.history_reset = temporal.enabled() && previous.needs_cut(layout);
                     if (!quad::temporal::prepare_views(temporal,previous,layout,draw->source_views,four ? 4 : 2)) {
-                        return "Unverified temporal jitter, view ownership or camera cut";
+                        return "Unverified view family, capture ownership or temporal state";
                     }
-                    draw->scene.temporal = true;
+                    draw->scene.requires_echo = true;
                     if (!four) {
                         draw->native_frame = frame_count;
                         draw->session->journal.probe({draw->native_ticket,frame_count,draw->viewport,
@@ -30873,33 +30882,33 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
 
     const auto frame_count = *(uint32_t*)((uintptr_t)&view_family + SceneViewExtensionAnalyzer::frame_count_offset);
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    if (const auto session = vr->quad_render_observer(); session && !session->suspended.load() &&
+    if (const auto session = vr->quad_render_observer(); session && session->settings_ready() && !session->suspended.load() &&
         g_hook->has_scene_view_family_offsets_ready()) {
         // Do not compete with update_hmd_state for the runtime lock. This
         // callback records only evidence for an already published Draw.
         const auto epoch = session->lifecycle.epoch();
         const auto ticket = epoch ? 0 : session->native_return.ticket();
         const auto& temporal = session->temporal_config;
-        const auto proof = temporal.enabled() ? session->verified_pair.ticket() : 0;
+        const auto proof = temporal.requires_echo() ? session->verified_pair.ticket() : 0;
         const bool checking_pair = proof && !(proof & 1u);
         if (epoch || ticket || checking_pair) {
             auto* const rtm = g_hook->get_render_target_manager();
             quad::temporal::Echo echo{};
-            if (rtm && temporal.enabled() && (epoch || checking_pair) &&
+            if (rtm && temporal.requires_echo() && (epoch || checking_pair) &&
                 view_family.get_render_target() == rtm->verified_quad_viewport()) {
                 echo = quad::temporal::renderer(temporal,reinterpret_cast<uintptr_t>(&view_family));
                 if (checking_pair && session->journal.confirm_probe(proof,frame_count,&echo,
                         reinterpret_cast<uintptr_t>(view_family.get_render_target()),
                         reinterpret_cast<uintptr_t>(view_family.get_scene_interface()),rtm->get_scene_capture_generation()) &&
                     session->verified_pair.confirm(proof)) {
-                    SPDLOG_INFO_EVERY_N_SEC(5,"[QuadViews] Renderer verified Native temporal histories, AA={}",temporal.aa);
+                    SPDLOG_INFO_EVERY_N_SEC(5,"[QuadViews] Renderer verified Native views and histories, AA={}",temporal.aa);
                 }
             }
             if (rtm && epoch) {
                 bool focus{};
                 session->journal.render(epoch, frame_count, reinterpret_cast<uintptr_t>(view_family.get_render_target()),
                     rtm->get_scene_capture_generation(), reinterpret_cast<uintptr_t>(view_family.get_scene_interface()),
-                    reinterpret_cast<uintptr_t>(&view_family), &focus, temporal.enabled() ? &echo : nullptr);
+                    reinterpret_cast<uintptr_t>(&view_family), &focus, temporal.requires_echo() ? &echo : nullptr);
                 if (focus) { return; } // Do not enqueue poses twice for the same frame.
             } else if (ticket) {
                 auto* target = view_family.get_render_target();

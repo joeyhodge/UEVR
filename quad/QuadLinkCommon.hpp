@@ -26,11 +26,25 @@ template<class T> void assign(uintptr_t p,const T& value) {
     std::memcpy(reinterpret_cast<void*>(p),&value,sizeof(value));
 }
 
+// Stack-local only. A batch of live game-thread views often shares one
+// allocation region. Never retain its permissions across a call into UE.
+struct WriteRegion {
+    uintptr_t base{};
+    size_t size{};
+    bool covers(uintptr_t p, size_t n) {
+        if (!p) { return false; }
+        if (p-base >= size) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<void*>(p),&info,sizeof(info)) != sizeof(info) ||
+                info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE || info.Type != MEM_PRIVATE) { return false; }
+            base = reinterpret_cast<uintptr_t>(info.BaseAddress);
+            size = info.RegionSize;
+        }
+        return p-base < size && n <= size-(p-base);
+    }
+};
+
 inline bool writable(uintptr_t p, size_t n) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!p || VirtualQuery(reinterpret_cast<void*>(p),&info,sizeof(info)) != sizeof(info) ||
-        info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE || info.Type != MEM_PRIVATE) { return false; }
-    const auto offset = p-reinterpret_cast<uintptr_t>(info.BaseAddress);
-    return offset < info.RegionSize && n <= info.RegionSize-offset;
+    return WriteRegion{}.covers(p,n);
 }
 } // namespace uevr::quadview::linked_detail

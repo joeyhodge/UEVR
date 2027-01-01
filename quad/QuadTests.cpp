@@ -6,6 +6,7 @@
 #include "Quad52.hpp"
 #include "QuadIndexedLive.hpp"
 #include "Quad532.hpp"
+#include "Quad544.hpp"
 #include "QuadLink52.hpp"
 #include "QuadShadow52.hpp"
 #include "Quad57.hpp"
@@ -345,6 +346,7 @@ void unwind_contracts() {
     REQUIRE(!shipping57::discover(base,file.size(),read)); // Valid .pdata alone is not evidence.
     REQUIRE(!shipping52::discover(base,file.size(),read));
     REQUIRE(!shipping532::discover(base,file.size(),read));
+    REQUIRE(!shipping544::discover(base,file.size(),read));
     const EngineAdapter unproved52{.image=Image::shipping52,.count_return_rva=0xf00,.screen_percentage=0xf0,
         .family_offset=0x10,.state_offset=0x18,.eye_offset=0x13a4,.pass_offset=0x13a0,
         .exposure_offset=0x2450,.indexed_sites={.percentage_table=0x2000}};
@@ -932,7 +934,7 @@ void indexed52_contracts() {
     other.image_base = base;
     other.rects = other.passes = other.offsets = other.projections = 1;
     layout.image = Image::shipping57;
-    REQUIRE(!layout.allocation_slate());
+    REQUIRE(!layout.allocation_slate() && layout.loading_slate());
     REQUIRE(other.culling_eye(-1,offset,false) == -1);
     REQUIRE(!layout.indexed_pairs() && !layout.pair_layout().resolve);
     layout.image = Image::shipping52;
@@ -940,6 +942,10 @@ void indexed52_contracts() {
     auto next = layout;
     next.image = Image::shipping532;
     REQUIRE(next.indexed_pairs() && next.allocation_slate() && !next.legacy_passes());
+    REQUIRE(!next.loading_slate() && !layout.loading_slate());
+    auto allocation_load = next;
+    allocation_load.image = Image::shipping544;
+    REQUIRE(allocation_load.loading_slate() && allocation_load.allocation_slate());
     REQUIRE(next.pair_layout().resolve == 0x24f0 && !next.local_view_return_rva);
     other.adapter = &next;
     REQUIRE(other.culling_eye(-1,offset,false) == 0 && !other.complete());
@@ -1058,17 +1064,19 @@ void startup() {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
                 const bool legacy = major == 4 && minor == 27 && patch == 2;
-                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping532, Image::shipping57, Image::development58,
+                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping532, Image::shipping544, Image::shipping57, Image::development58,
                                          Image::development59, Image::shipping59}) {
                     const bool exact = (legacy && image == Image::shipping427) || (major == 5 &&
                         ((minor == 2 && patch <= 1 && image == Image::shipping52) ||
                          (minor == 3 && patch == 2 && image == Image::shipping532) ||
+                         (minor == 4 && patch == 4 && image == Image::shipping544) ||
                          (minor == 7 && patch <= 4 && image == Image::shipping57) ||
                          (minor == 8 && patch == 4 && image == Image::development58) ||
                         (minor == 9 && patch == 0 && (image == Image::development59 || image == Image::shipping59))));
                     REQUIRE(version_matches(image, major, minor, patch) == exact);
                 }
-                REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 2 && patch <= 1) || (minor == 3 && patch == 2) || (minor == 7 && patch <= 4) ||
+                REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 2 && patch <= 1) || (minor == 3 && patch == 2) ||
+                    (minor == 4 && patch == 4) || (minor == 7 && patch <= 4) ||
                     (minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
@@ -1676,6 +1684,7 @@ void temporal_views(Image image, int aa) {
     using namespace uevr::quadview::temporal;
     const bool legacy = image == Image::shipping427;
     const bool newer = image == Image::shipping532;
+    const bool all_views = image == Image::shipping544;
     EngineAdapter a{};
     a.image=image;
     a.screen_percentage=newer ? 0x110 : 0xf0;
@@ -1687,6 +1696,16 @@ void temporal_views(Image image, int aa) {
     a.temporal_cut=newer ? 0x1aac : 0x19ac;
     a.temporal_jitter=newer ? 0x1610 : 0x1510;
     a.indexed_sites.percentage_table=0x200;
+    if (all_views) {
+        a.screen_percentage=0x120;
+        a.pass_offset=0x14e0;
+        a.unconstrained_offset=shipping544::unconstrained;
+        a.constrained_offset=shipping544::unscaled;
+        a.temporal_cut=0x1aec;
+        a.temporal_jitter=0x1650;
+        REQUIRE(a.indexed_all_views() && a.direct_bootstrap() && a.indexed_pairs());
+        REQUIRE(a.pair_layout().resolve==0x2530 && a.pair_layout().secondary_fraction==0xf0);
+    }
     if (legacy) {
         a.screen_percentage=0xb0;
         a.family_offset=0;
@@ -1704,6 +1723,22 @@ void temporal_views(Image image, int aa) {
         REQUIRE(!(temporal::Config{&a,4,0x100000}.supported())); // No TSR on UE4.
     }
     const temporal::Config config{&a,aa,0x100000};
+    REQUIRE(a.deferred_settings()==all_views);
+    if (all_views) {
+        Session q;
+        q.settings_pending.store(true);
+        REQUIRE(!q.settings_ready() && !q.publish_deferred({},true));
+        REQUIRE(!q.publish_deferred({&a,aa,0},false));
+        REQUIRE(!q.publish_deferred({&a,3,config.image},true));
+        REQUIRE(q.verified_pair.confirm(q.verified_pair.ticket()));
+        REQUIRE(q.verified_pair.presented(q.verified_pair.pending()));
+        REQUIRE(!q.request_quad(false));
+        q.verified_pair.retire();
+        REQUIRE(q.publish_deferred(config,true));
+        REQUIRE(q.settings_ready() && q.temporal_config.requires_echo());
+        REQUIRE(!q.publish_deferred(config,false) && q.shared_exposure);
+        REQUIRE(q.temporal_config.aa==aa && !q.request_quad(false));
+    }
     alignas(8) std::array<uint8_t,0x140> owner{};
     alignas(8) std::array<std::array<uint8_t,0x2600>,4> views{};
     std::array<uintptr_t,4> ptrs{};
@@ -1737,8 +1772,9 @@ void temporal_views(Image image, int aa) {
         } else { set(v,a.pass_offset,indexed::ViewIdentity{1+(i&1),i,i&~1}); }
         set(v,resolve,indexed::Resolve{uint32_t(aa),aa==4 ? 1u : 0u});
         const std::array<int,4> tile{i*64,0,(i+1)*64,64};
-        set(v,a.unconstrained_offset,tile);
-        set(v,a.constrained_offset,tile);
+        // Independent of the adapter: +340 is Drawer, +350 is a maximum.
+        set(v,all_views ? 0x358 : a.unconstrained_offset,tile);
+        set(v,all_views ? 0x348 : a.constrained_offset,tile);
         v[a.temporal_jitter]=1;
     }
     views[3][a.temporal_jitter]=0;
@@ -1746,11 +1782,51 @@ void temporal_views(Image image, int aa) {
     for (auto& v:views) { REQUIRE(v[a.temporal_cut]==0); }
     views[3][a.temporal_jitter]=1;
     const auto untouched=views;
+    std::array<uintptr_t,5> prefix{ptrs[0],ptrs[1],ptrs[2],ptrs[3],1}; // trailing capture must never be dereferenced
+    const auto all = [&](uintptr_t data,int count,int capacity) {
+        set(owner,0x18,linked_detail::Array{data,count,capacity});
+    };
+    const auto storage=reinterpret_cast<uintptr_t>(prefix.data());
+    if (all_views) {
+        all(storage,4,5); // Renderer list is invalid during source qualification.
+        REQUIRE(!prepare_views(config,previous,layout,ptrs,4) && views==untouched);
+        all(storage,0,5);
+        views[3][a.temporal_cut+28]=1;
+        REQUIRE(!prepare_views(config,previous,layout,ptrs,4));
+        views=untouched;
+        set(views[3],a.temporal_cut+20,uintptr_t{0x10000});
+        REQUIRE(!prepare_views(config,previous,layout,ptrs,4) && !previous.epoch);
+        views=untouched;
+        const temporal::Config spatial{&a,0,config.image};
+        REQUIRE(!spatial.enabled() && spatial.requires_echo());
+        for (auto& v:views) {
+            v[a.temporal_jitter]=0;
+            set(v,0x21c8,0.35f);
+            set(v,0x21d8,0.7f);
+        }
+        const auto with_lens = views;
+        for (const auto invalid : {-0.01f,1.01f,std::numeric_limits<float>::quiet_NaN()}) {
+            set(views[3],0x21c8,invalid);
+            const auto bad = views;
+            REQUIRE(!prepare_views(spatial,previous,layout,ptrs,4) && views==bad);
+        }
+        views=with_lens;
+        views[3][a.temporal_cut+28]=1;
+        const auto captured = views;
+        REQUIRE(!prepare_views(spatial,previous,layout,ptrs,4) && views==captured);
+        views=with_lens;
+        REQUIRE(prepare_views(spatial,previous,layout,ptrs,4) && !previous.epoch);
+        auto expected = with_lens;
+        for (auto& v:expected) { set(v,0x21c8,0.f); }
+        REQUIRE(views==expected); // Including unmodified grain and cut.
+        views=untouched;
+    }
     layout.states[2]=layout.states[0];
     set(views[2],a.state_offset,layout.states[2]);
     REQUIRE(!prepare_views(config,previous,layout,ptrs,4) && !previous.epoch);
     layout.states[2]=13;
     views=untouched;
+    if (all_views) { for (auto& v:views) { set(v,0x21c8,0.6f); } }
     REQUIRE(prepare_views(config,previous,layout,ptrs,4));
     for (auto& v:views) {
         REQUIRE(v[a.temporal_cut]==1);
@@ -1760,6 +1836,36 @@ void temporal_views(Image image, int aa) {
     REQUIRE(prepare_views(config,previous,layout,ptrs,4) && views==untouched);
     REQUIRE(!renderer(config,family).count); // Not a renderer-owned copy.
     for (auto& v:views) { v[a.temporal_cut+13]=1; }
+    if (all_views) {
+        REQUIRE(!renderer(config,family).count);
+        all(storage,3,5);
+        REQUIRE(!renderer(config,family).count);
+        all(storage,5,4);
+        REQUIRE(!renderer(config,family).count);
+        all(reinterpret_cast<uintptr_t>(ptrs.data()),4,4);
+        REQUIRE(!renderer(config,family).count);
+        all(storage,5,5);
+        std::swap(prefix[2],prefix[3]);
+        REQUIRE(!renderer(config,family).count);
+        std::swap(prefix[2],prefix[3]);
+        const auto good=views;
+        set(views[1],a.family_offset,family+8); // Custom pass inherited AllViews.
+        REQUIRE(!renderer(config,family).count);
+        views=good;
+        set(views[1],a.temporal_cut+20,uintptr_t{0x10000});
+        REQUIRE(!renderer(config,family).count);
+        views=good;
+        for (auto& v:views) {
+            v[a.temporal_jitter]=0;
+            v[a.temporal_cut+14]=0xff; // Padding, NOT bIsSceneCapture.
+            set(v,resolve,indexed::Resolve{1,0});
+        }
+        const temporal::Config spatial{&a,0,config.image};
+        REQUIRE(renderer(spatial,family).count==4);
+        views[1][a.temporal_cut+28]=1;
+        REQUIRE(!renderer(spatial,family).count);
+        views=good;
+    }
     const auto copy=renderer(config,family);
     REQUIRE(copy.count==4 && copy.states==layout.states && copy.tiles[3].x==192 && copy.cuts==0);
     for (auto& v:views) { v[a.temporal_cut]=1; }
@@ -1774,9 +1880,9 @@ void temporal_views(Image image, int aa) {
     driver.fraction=0.7f;
     REQUIRE(!renderer(config,family).count);
     driver.fraction=1.f;
-    views[3][a.temporal_cut+14]=1;
+    views[3][a.temporal_cut+(all_views ? 28 : 14)]=1;
     REQUIRE(!renderer(config,family).count);
-    views[3][a.temporal_cut+14]=0;
+    views[3][a.temporal_cut+(all_views ? 28 : 14)]=0;
     if (legacy) {
         set(views[2],a.pass_offset,1);
         REQUIRE(!renderer(config,family).count);
@@ -1814,16 +1920,19 @@ void temporal_views(Image image, int aa) {
     REQUIRE(!renderer(config,family).count);
     set(owner,list+8,2);
     REQUIRE(renderer(config,family).count==2);
+    if (all_views) { all(0,0,0); }
     views=untouched;
     layout.epoch=0;
+    if (all_views) { set(views[1],0x21c8,0.35f); }
     REQUIRE(prepare_views(config,previous,layout,ptrs,2));
+    if (all_views) { REQUIRE(linked_detail::field<float>(ptrs[1]+0x21c8)==0.35f); }
     for (int i=0;i<4;++i) { REQUIRE(views[i][a.temporal_cut]==(i<2)); }
 }
 
 void temporal_contracts() {
     using namespace uevr::quadview::temporal;
     temporal_views(Image::shipping427,2);
-    for (const auto image : {Image::shipping52,Image::shipping532}) {
+    for (const auto image : {Image::shipping52,Image::shipping532,Image::shipping544}) {
         temporal_views(image,2);
         temporal_views(image,4);
     }
@@ -1932,12 +2041,53 @@ void slate_load_contracts() {
     REQUIRE(!expired.pause_slate(tick,tick+90s));
     REQUIRE(!expired.failed(true,true,300) && !expired.pause_slate(tick,tick+1s));
 
+    // 5.4.4: LoadMap, a successful scene, then a short burst of late views.
+    // The original 350 ms deadline and every journal receipt still matter.
+    Recovery resume{};
+    constexpr XrTime load = 1'000'000'000, now = load + 2'000'000'000;
+    for (unsigned i=0;i<Recovery::limit;++i) { REQUIRE(!resume.failed(true,true,i+1)); }
+    REQUIRE(!resume.post_load_candidate(now));
+    auto unproved=resume;
+    REQUIRE(!unproved.failed(true,false,load,false,false,nullptr,true,true) && !unproved.last_loading_ui);
+    REQUIRE(resume.pause_slate(tick,tick+70ms));
+    auto other=resume;
+    REQUIRE(!other.failed(true,false,load,false,false,nullptr,true) && !other.last_loading_ui);
+    REQUIRE(!resume.failed(true,false,load,false,false,nullptr,true,true));
+    for (unsigned i=0;i<Recovery::limit;++i) {
+        REQUIRE(!resume.post_load_candidate(now));
+        REQUIRE(!resume.failed(true,true,load+i+1));
+    }
+    REQUIRE(resume.post_load_candidate(now) && !resume.post_load_candidate(load));
+    REQUIRE(!resume.post_load_candidate(load+5'000'000'001));
+    auto hidden=resume;
+    REQUIRE(!hidden.failed(false,false,now) && !hidden.last_loading_ui);
+    const LateRender a{7,2,1,59,100}, b{7,2,2,60,200}, c{7,2,3,61,300};
+    const auto deadline=now+Recovery::budget;
+    for (unsigned i=0;i<6;++i) {
+        auto fail=resume;
+        auto second=b;
+        if (i==0) { ++second.epoch; }
+        if (i==1) { ++second.storage; }
+        if (i==2) { ++second.frame; }
+        REQUIRE(!fail.failed(true,false,now,false,false,i==3 ? nullptr : &a));
+        REQUIRE(!fail.failed(true,false,now+1,false,false,&second));
+        REQUIRE(fail.failed(true,false,deadline+(i==5 ? Recovery::budget+1 : 0),false,false,i==4 ? nullptr : &c));
+    }
+    REQUIRE(!resume.failed(true,false,now,false,false,&a));
+    REQUIRE(!resume.failed(true,false,now+1,false,false,&b));
+    REQUIRE(!resume.failed(true,false,deadline,false,false,&c));
+    REQUIRE(resume.final_attempt && !resume.last_loading_ui && resume.first_miss==now);
+    auto spent=resume;
+    REQUIRE(spent.failed(true,false,deadline+1));
+    REQUIRE(!resume.failed(true,true,deadline+1) && !resume.final_attempt);
+    REQUIRE(!resume.post_load_candidate(deadline+2));
+
     Session s{};
     s.native_return.arm();
     const auto ticket = s.native_return.ticket();
     s.drain_attempts = 600;
     REQUIRE(s.native_return_expired(tick,tick+1s)); // unverified / other engines
-    s.slate_load57 = true;
+    s.slate_load = true;
     s.drain_attempts = 600;
     REQUIRE(!s.native_return_expired(tick,tick+40s) && s.drain_attempts == 600);
     REQUIRE(!s.native_return.accept(10,42,9) && !s.native_controls_available());
@@ -2148,7 +2298,7 @@ void frame_journal() {
     const auto consume = [&] {
         return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror);
     };
-    source.temporal = true;
+    source.requires_echo = true;
     REQUIRE(publish() && !echo() && !claim());
     journal.reset();
     temporal::Echo copy{};
@@ -2170,7 +2320,7 @@ void frame_journal() {
     copy.states[2]=copy.states[0];
     REQUIRE(publish() && !journal.render(s.epoch,s.frame,target.viewport,0,source.render_scene,0,nullptr,&copy) && !claim());
     journal.reset();
-    source.temporal = false;
+    source.requires_echo = false;
     REQUIRE(!claim() && !consume());
     {
         // Late prediction before acquiring an XR image. Only the display
@@ -2500,7 +2650,7 @@ void frame_journal() {
         REQUIRE(!paired(wide) && !progress_only(s.epoch) && paired(focus) && progress_only(s.epoch));
         release(true);
         REQUIRE(consume() && mirror.frame == s.frame);
-        source.temporal = source.history_reset = true;
+        source.requires_echo = source.history_reset = true;
         temporal::Echo wide_echo{}, focus_echo{};
         wide_echo.count=focus_echo.count=2;
         wide_echo.cuts=focus_echo.cuts=2;
@@ -2522,7 +2672,7 @@ void frame_journal() {
         REQUIRE(!linked_echo(wide,wide_echo) && linked_echo(focus,focus_echo) && extra);
         release(true);
         REQUIRE(consume() && mirror.frame == s.frame);
-        source.temporal = source.history_reset = false;
+        source.requires_echo = source.history_reset = false;
         source.linked = {};
         source.planar_copies = false;
     }

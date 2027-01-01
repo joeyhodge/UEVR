@@ -12,6 +12,63 @@ The optional settings client and duplicate-layer handling follow his
 This pilot adapts that work. It is **not** a merge of the PR's renderer, eye-index heuristics,
 actor filters or LOD edits.
 
+## Before switching: check Console/CVars and user_script.txt
+
+**Check the values the game is using, not just the saved profile.** Start
+in Native and check again after loading a level or applying graphics settings.
+A title can restore 70% resolution in gameplay while a frozen slider still
+shows 100%. Changing the OpenXR layer's resolution is not a substitute for
+Unreal's 100% screen percentage.
+
+1. **Game settings / Engine.ini, before launch:** choose a supported AA mode,
+   100% scale, dynamic resolution off, no vendor upscaler or frame generation.
+   Make startup-only changes here, not in a post-injection script. Back up
+   existing settings first. See the version and title notes below.
+2. **VR > Console/CVars > CVars > Display Console:** type the CVar name
+   and inspect the exact matching row. Clear and retype it to refresh.
+   Test one command at a time. Editing a CVar slider instead **freezes** it:
+   check the Frozen CVars list and the profile's `cvars_standard.txt` and
+   `cvars_data.txt` for conflicting values. Don't clear unrelated settings.
+3. **Repeat only the commands that worked** in
+   `%APPDATA%\UnrealVRMod\<EXE name without .exe>\user_script.txt`, next to
+   `config.txt` (not in a `console` or Lua scripts subfolder). For example:
+   `%APPDATA%\UnrealVRMod\REANIMAL\user_script.txt`. Use one trusted
+   console command per line. Spaces, not INI equals signs; `#` and `;`
+   start comments. Do not put a second command after a semicolon.
+
+Example for a game that accepts runtime changes to these two settings:
+
+```text
+r.DynamicRes.OperationMode 0
+r.ScreenPercentage 100
+```
+
+The script runs on a game tick after profile load, **not continuously or
+on every map change**. It uses Unreal's console execution path, not the
+same setter as UEVRConsole. A Shipping game can reject it. Frozen values
+can be reapplied on later ticks. Avoid setting one CVar in multiple places.
+The log's "Loading user_script.txt" alone does not prove the file exists
+or that the commands took effect. Recheck the live values, the Quad status
+in VR > Unreal, and actual gameplay before treating a setup as working.
+
+For comparison, these are **game Engine.ini** lines for built-in TAA on
+a verified UE5.2 / 5.3.2 / 5.4.4 temporal layout, **not** a user script:
+
+```ini
+[SystemSettings]
+r.AntiAliasingMethod=2
+r.TemporalAA.Upsampling=0
+r.DynamicRes.OperationMode=0
+r.ScreenPercentage=100
+r.EyeAdaptationQuality=2
+```
+
+Pick one configuration route for each setting. Use the game's normal exposure
+where supported; forcing manual exposure or lowering tonemapper quality can
+change Native too. Change AA before injection and restart to compare methods.
+To revert, close the game, restore only the settings and profile entries you
+changed, then restart in Native. Quad doesn't install a script or edit the INI.
+
 ## Build and run
 
 - On the `quad` branch, download **uevr-quad-experimental** from the Dev Release workflow.
@@ -27,7 +84,7 @@ actor filters or LOD edits.
   discovery and instance creation only, suppress the matching implicit copy of
   Quad-Views-Foveated. Other implicit layers are not disabled or reordered. Existing
   explicit path/list overrides still block the pilot; they are not overwritten.
-- Use a **verified Win64 layout**: UE4.27.2, UE5.2, UE5.3.2 or UE5.7 Shipping (see below), UE5.8.4 Development
+- Use a **verified Win64 layout**: UE4.27.2, UE5.2, UE5.3.2, UE5.4.4 or UE5.7 Shipping (see below), UE5.8.4 Development
   (CL 58902052) or UE5.9.0 Development or Shipping (CL 61469031).
   Neither a game name nor a version or changelist alone is sufficient.
   The pilot requires D3D12, non-instanced, one
@@ -49,7 +106,7 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
   Only use manual exposure (`0`) if the Native image looks correct with it.
   Some Shipping builds ignore console overrides.
-- **UE5.2 and UE5.3.2:** Off and FXAA remain available. With a matching
+- **UE5.2, UE5.3.2 and UE5.4.4:** Off and FXAA remain available. With a matching
   **TAA/TSR constructor** in `quad-preflight`, try built-in TAA
   (`r.AntiAliasingMethod=2`, `r.TemporalAA.Upsampling=0`) or built-in TSR
   (`r.AntiAliasingMethod=4`). Choose before injection and restart to change
@@ -172,7 +229,7 @@ The deadline is a trigger,
 not a guarantee that the runtime will finish switching in that time. A valid projection or a
 non-rendering frame resets the deadline. Never retry Quad automatically or relabel old poses.
 
-On verified UE5.7 Shipping, Slate can keep presenting while a synchronous
+On verified UE5.4.4 and UE5.7 Shipping, Slate can keep presenting while a synchronous
 map load stops the game tick. After 16 successful projections, a Present
 without a render-frame ticket may submit just the current dedicated game
 UI. Require a fresh copy and release, a single whole binocular UI layer in
@@ -182,6 +239,13 @@ This does not require desktop mirroring, add a GPU copy, replay the last
 scene or count as a four-view submission. ImGui alone cannot qualify.
 During a return to Native the same bounded tick check pauses the 600-Present
 watchdog, but a newly verified stereo pair is still required.
+
+On UE5.4.4 only, for five seconds after a verified UI-only load, 16 fresh
+projections can qualify a short burst of two or three late four-view renders
+for one final attempt. Require uninterrupted advancing frame, serial and
+sample time in the same session and storage, with no pending image or linked
+renderer. The burst must reach the 350 ms deadline within 700 ms of the
+original miss. This does not submit a late projection or reset the deadline.
 
 Quad estimates render cadence from consecutive visible OpenXR waits in the current session.
 The lookahead is limited to two engine frames and eight display periods in total. A gap,
@@ -247,7 +311,8 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 5.1 | No verified layout. Family and State move relative to 5.0. |
 | 5.2.0-5.2.1 | One monolithic Win64 Shipping layout. Optional built-in TAA/TSR and linked lighting; no global clip planes. The reviewed 5.2.0 source matches the 5.2.1 paths, not a separate runtime test. |
 | 5.3.2 | One monolithic Win64 Shipping layout, direct single-GPU D3D12 only. Optional built-in TAA/TSR; no linked lighting or global clip planes. Other 5.3 builds stay Native. |
-| 5.4-5.5 | Verify indexed growth, draw and Present call sites per binary. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
+| 5.4.4 | One monolithic Win64 Shipping layout. Direct single-GPU D3D12 and built-in AA only, no linked lighting or global clip planes. Requires a matching renderer copy even with Off or FXAA. |
+| Other 5.4 and 5.5 | No approved adapter. Verify indexed growth, Draw, renderer copies and Present per layout. RenderTargetDepth appears in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
 | 5.7.0-5.7.4 | Three monolithic Win64 Shipping code shapes for one ABI, not every patch or compiler configuration. See the 5.7 checks below. The Editor layout differs. |
 | 5.8 | External state ownership. Only the reviewed 5.8.4 Development image. |
@@ -268,8 +333,8 @@ The tool reads the PE and its version resource without launching the game. It ac
 multiple paths in argument order. For 4.27.2 it reports the base layout, AA/exposure
 and the additional temporal history/driver evidence separately. Product version
 metadata alone never establishes a 4.27.2 match. For UE5.0 it reports the separate resolve requirement;
-for 5.1-5.5 it compares the 5.2 anchor groups except for 5.3.2, and for 5.6-5.7 the 5.7 groups.
-The 5.3.2 comparison checks viewport dispatch, indexed player allocation, culling, paired exposure,
+for 5.1-5.5 it compares the 5.2 anchor groups except for 5.3.2 and 5.4.4, and for 5.6-5.7 the 5.7 groups.
+The 5.3.2 and 5.4.4 comparisons check viewport dispatch, indexed player allocation, culling, paired exposure,
 screen drivers, viewport, texture ownership and direct Present independently.
 Both an ordinary texture and a back-buffer wrapper can use the same native
 getter. A getter match alone never identifies which one the game is presenting.
@@ -298,7 +363,7 @@ the consecutive miss limit. After the first accepted projection, two consecutive
 to Native. Hidden frames and independent movies reset this check. This does not
 relax pose validity, reuse a frame, or switch back to Quad automatically.
 
-The 4.27.2, 5.2, 5.3.2 and 5.7 adapters use the engine version only to select a one-time check at opt-in
+The 4.27.2, 5.2, 5.3.2, 5.4.4 and 5.7 adapters use the engine version only to select a one-time check at opt-in
 startup. It walks bounded Win64 unwind records, not a list of game names, PDB IDs or
 absolute addresses. The Draw and LocalPlayer allocation code, constructor call and
 layout, viewport owner and getter, renderer and shader slots, and direct Present
@@ -358,7 +423,20 @@ at the main menu with **Dispatch World-Locked Movies** on. The callbacks
 registered, but this screen had no movie. Episode playback, its pause menu
 and physical headset output still need separate checks.
 
-On 5.2 and 5.3.2, recheck a fresh Native pair and submission when switching, since a level
+On 5.4.4 the OpenXR instance can precede UESDK's tagged console interface check.
+Keep the first session Native and verify the project and graphics settings during Native Draw.
+An unreadable setting is not zero. The two renderer-owned views must match the
+Native pair before a switch, including for spatial AA. The game-thread family
+must have an empty `AllViews`; on the renderer, require the ordered `Views`
+prefix in `AllViews`. Never treat appended captures or custom render passes as eyes.
+
+The 5.4.4 adapter also cross-checks the postprocess blend, quality and
+show-flag paths for the vignette intensity. Quad centers four independent
+vignettes on different rectangles. Remove just that effect on the four
+verified main views before the renderer copies them, preserving grain, the
+global tonemapper quality, Native and non-gameplay captures.
+
+On 5.2, 5.3.2 and 5.4.4, recheck a fresh Native pair and submission when switching, since a level
 can change the menu's resolution settings. Verify the live local player methods,
 preallocated storage, indexed history selection and primary view index. Follow the
 engine's own OpenXR Quad pass order: primary/secondary for wide and again for
