@@ -1711,6 +1711,10 @@ private:
     std::atomic<uint64_t> m_mono_main_view_token{}, m_mono_attachment_token{};
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("OpenXRQuadViewsV1"), false) };
+    const ModToggle::Ptr m_quad_linked_lighting52{ ModToggle::create(generate_name("OpenXRQuadLinkedLighting52"), false) };
+    const ModToggle::Ptr m_quad_spot_cache52{ ModToggle::create(generate_name("OpenXRQuadSpotCache52"), false) };
+    std::atomic<bool> m_quad_spot_wanted52{};
+    bool m_quad_spot_servicing52{}; // game thread only
     const ModToggle::Ptr m_quad_linked_lighting{ ModToggle::create(generate_name("OpenXRQuadLinkedLighting57"), false) };
     const ModToggle::Ptr m_prospi_quad_alignment{ ModToggle::create(generate_name("ProSpiQuadAlignment"), false) };
     std::atomic<bool> m_quad_check{}, m_quad_attempted{}, m_quad_attached{};
@@ -2304,6 +2308,8 @@ public:
             *m_rendering_method,
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
             *m_quad_views,
+            *m_quad_linked_lighting52,
+            *m_quad_spot_cache52,
             *m_quad_linked_lighting,
             *m_prospi_quad_alignment,
 #endif

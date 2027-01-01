@@ -9,6 +9,7 @@
 #include <utility/Logging.hpp>
 #include <utility/Module.hpp>
 #include "QuadDraw.hpp"
+#include "QuadLinkCommon.hpp"
 #include "QuadLink57.hpp"
 
 namespace uevr::quadview {
@@ -17,34 +18,7 @@ namespace {
 using linked57::Sites;
 safetyhook::InlineHook builder;
 Sites sites{};
-std::atomic<Lighting57> state{Lighting57::disabled};
-
-struct Array {
-    uintptr_t data;
-    int32_t count, capacity;
-};
-struct Driver {
-    uintptr_t table, owner;
-    float scale, upper;
-};
-static_assert(sizeof(Array)==16 && sizeof(Driver)==24);
-
-template<class T> T field(uintptr_t p) {
-    T value;
-    std::memcpy(&value,reinterpret_cast<const void*>(p),sizeof(value));
-    return value;
-}
-template<class T> void assign(uintptr_t p,const T& value) {
-    std::memcpy(reinterpret_cast<void*>(p),&value,sizeof(value));
-}
-
-bool writable(uintptr_t p, size_t n) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (!p || VirtualQuery(reinterpret_cast<void*>(p),&info,sizeof(info)) != sizeof(info) ||
-        info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE || info.Type != MEM_PRIVATE) { return false; }
-    const auto offset = p-reinterpret_cast<uintptr_t>(info.BaseAddress);
-    return offset < info.RegionSize && n <= info.RegionSize-offset;
-}
+using namespace linked_detail;
 
 bool percentage(uintptr_t p, uintptr_t owner) {
     Driver driver{};
@@ -170,7 +144,7 @@ uintptr_t create(void* self, uintptr_t output, const Array* input, void* hit) {
     if (!d || d->focus_source || hit || !self || !input || !output || !input->data || input->count!=1 ||
         !d->adapter || d->adapter->image != Image::shipping57 || !d->session || !d->counted ||
         d->failed || d->family_seen || reinterpret_cast<uintptr_t>(_ReturnAddress()) != sites.caller ||
-        lighting57() == Lighting57::rejected) {
+        linked_lighting() == Lighting::rejected) {
         return original();
     }
     const auto wide = field<uintptr_t>(input->data);
@@ -178,15 +152,15 @@ uintptr_t create(void* self, uintptr_t output, const Array* input, void* hit) {
         const bool compatible = source_ok(wide,*d,false);
         const auto result = original();
         const auto array = field<Array>(output);
-        auto expected = Lighting57::observing;
+        auto expected = Lighting::observing;
         if (compatible && d->verified && !d->failed && (!planar_enabled() || (d->renderer_verified && d->planar_family == wide)) &&
             result == output && array.data && array.count == 1 && verify_builder_copy(*d,field<uintptr_t>(array.data),wide,0) &&
-            state.compare_exchange_strong(expected,Lighting57::ready)) {
+            state.compare_exchange_strong(expected,Lighting::ready)) {
             SPDLOG_INFO("[QuadViews] Confirmed Native linked builder, Context and fixed resolution driver");
         }
         return result;
     }
-    if (lighting57() != Lighting57::ready || (planar_enabled() && !planar_ready())) { return original(); }
+    if (linked_lighting() != Lighting::ready || (planar_enabled() && !planar_ready())) { return original(); }
     uintptr_t result{};
     bool entered{}, accepted{};
     {
@@ -201,7 +175,7 @@ uintptr_t create(void* self, uintptr_t output, const Array* input, void* hit) {
     }
     if (!entered) {
         // Destroy any partial fork before calling UE on the untouched original.
-        state.store(Lighting57::rejected);
+        state.store(Lighting::rejected);
         d->failed = true;
         SPDLOG_WARN("[QuadViews] Linked input not verified; requesting Native");
         return original();
@@ -224,15 +198,13 @@ uintptr_t create(void* self, uintptr_t output, const Array* input, void* hit) {
         }
     } else {
         d->failed = true;
-        state.store(Lighting57::rejected);
+        state.store(Lighting::rejected);
         SPDLOG_WARN("[QuadViews] Linked copies rejected (wide={}, focus={}, extension={}, verified={}, failed={})",
             !!d->scene.linked.families[0],!!d->scene.linked.families[1],d->focus_seen,d->verified,d->failed);
     }
     return result;
 }
 } // namespace
-
-Lighting57 lighting57() noexcept { return state.load(std::memory_order_acquire); }
 
 bool prepare_linked57(const EngineAdapter& adapter) {
     const auto memory = sdk::discovery::process_memory();
@@ -243,7 +215,7 @@ bool prepare_linked57(const EngineAdapter& adapter) {
     sites = *layout;
     builder = safetyhook::create_inline(reinterpret_cast<void*>(sites.build),&create,safetyhook::InlineHook::StartDisabled);
     if (!builder || !builder.enable()) { return false; }
-    state.store(Lighting57::observing);
+    state.store(Lighting::observing);
     SPDLOG_INFO("[QuadViews] Linked builder observer installed");
     return true;
 }

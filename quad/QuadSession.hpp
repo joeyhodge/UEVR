@@ -570,6 +570,26 @@ struct Recovery {
     XrTime first_miss{};
     bool startup_complete{};
     bool cold_planar{};
+    // A success between late frames resets the consecutive timeout, allowing
+    // visible blinking indefinitely. Count only proved timing misses after
+    // the first projection, not a hidden frame, a movie, or missing resources.
+    uint8_t samples{}, late{};
+    bool primed{}, overloaded{};
+    bool repeated_lateness(bool visible, bool submitted, bool missed_pose) {
+        if (!visible) {
+            samples = late = 0;
+            primed = overloaded = false;
+            return false;
+        }
+        if (!primed) { primed = submitted; return false; }
+        if (!submitted && !missed_pose) { return false; }
+        if (!submitted) { ++late; }
+        if (++samples < 16) { return false; }
+        const bool previous = overloaded;
+        overloaded = late >= 3;
+        samples = late = 0;
+        return previous && overloaded;
+    }
     // Tick only after retiring a begun frame. Paused/hidden frames don't count.
     bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false) {
         if (submitted || !visible) {
@@ -672,14 +692,44 @@ struct Session {
     XrInstance prepared_instance{};
     XrSystemId prepared_system{};
     bool shared_exposure{}; // immutable after publication
+    bool linked52{}; // immutable; only with a verified UE5.2 builder
     Journal journal{};
     bool candidate{};
     std::atomic<bool> suspended{};
     PairProof verified_pair{};
+    // 5.3.2 can hand off its first packed SRV while only the left half
+    // has been drawn. Defer that handoff once if Draw hasn't proved a
+    // pair yet. Never wait for hook discovery, or re-arm on a live switch.
+    std::atomic<bool> cold_native_target{};
+    bool defer_initial_scene(const NativeCopy& copy) {
+        if (!cold_native_target.load(std::memory_order_relaxed) || copy.owner != &verified_pair) { return false; }
+        return cold_native_target.exchange(false, std::memory_order_relaxed) && !copy.ticket;
+    }
     std::atomic<unsigned> submits{}, withheld{}, reconfirmed{}, movies{};
     bool active() const { return lifecycle.active(); }
+    bool using_linked52() const {
+        return linked52 && active() && !suspended.load() && change.phase() == Change::idle;
+    }
     bool native_controls_available() const {
         return change.phase() == Change::idle && !suspended.load() && !active() && !native_return.ticket();
+    }
+    bool request_quad(bool recheck_native) {
+        if (!native_controls_available() || borrowed.load() || !verified_pair.ready()) { return false; }
+        // A menu can pass the pilot and then change the renderer settings
+        // on level load. Only a new Draw and a new submission may authorize
+        // the switch. Do not call engine CVar getters under XR locks.
+        if (recheck_native) { verified_pair.retire(); }
+        return change.request(true);
+    }
+    bool awaiting_native_check() {
+        if (change.phase() != Change::to_quad || verified_pair.ready()) { return false; }
+        // Presentation thread only. Cancel rather than arm a delayed switch
+        // if the user later resolves a blocker or the game resumes drawing.
+        if (drain_attempts >= 16) {
+            change.leaving(false);
+            drain_attempts = 0;
+        }
+        return true;
     }
     bool begin_native_resize() {
         if (!native_controls_available()) { return false; }

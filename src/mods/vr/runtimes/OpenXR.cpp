@@ -4946,6 +4946,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     std::optional<uevr::quadview::Projection> quad_projection;
     bool startup_echo{}, planar_echo{};
+    bool quad_missed_pose{};
     bool sent_projection{};
     XrTime quad_confirmed_at{};
     if (use_quad) {
@@ -4960,6 +4961,11 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const bool can_draw = !debug_submit_empty && !vr->quad_blocker() && !quad->suspended.load() &&
             !packed_stereo && pipelined_frame_state.shouldRender == XR_TRUE && frame_state.shouldRender == XR_TRUE;
         const bool drawable = route != Route::reject && can_draw;
+        quad_missed_pose = can_draw && route == Route::reject && quad_frame &&
+            *quad_frame == submit_state.frame_count && stamp.frame == *quad_frame &&
+            stamp.epoch && stamp.epoch == quad->lifecycle.epoch() && stamp.time > 0 &&
+            frame_state.predictedDisplayTime > stamp.time && frame_state.predictedDisplayPeriod > 0 &&
+            frame_state.predictedDisplayPeriod < 1'000'000'000;
         const bool check_startup = !quad->recovery.startup_complete && quad_frame &&
             *quad_frame == submit_state.frame_count;
         const bool projected = quad->journal.consume(quad_projection.emplace(), quad->lifecycle.epoch(),
@@ -5069,11 +5075,15 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         if (submitted && ++quad->submits == 1) {
             SPDLOG_INFO("[QuadViews] OpenXR accepted the first four-view projection");
         }
-        const bool timed_out = quad->recovery.failed(!sent_movie && frame_state.shouldRender == XR_TRUE, submitted,
+        const bool visible = !sent_movie && frame_state.shouldRender == XR_TRUE;
+        const bool overloaded = quad->using_linked52() &&
+            quad->recovery.repeated_lateness(visible,submitted,quad_missed_pose);
+        const bool timed_out = quad->recovery.failed(visible, submitted,
             frame_state.predictedDisplayTime, startup_echo, planar_echo);
-        if (timed_out || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
+        if (timed_out || overloaded || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
             if (quad->change.request(false)) {
-                quad->missed_deadline.store(timed_out);
+                quad->missed_deadline.store(timed_out || overloaded);
+                if (overloaded) { SPDLOG_WARN("[QuadViews] UE5.2 repeated late projections; returning to Native"); }
                 SPDLOG_WARN("[QuadViews] Ending trial: submitted={} withheld={} result={}",
                     quad->submits.load(), quad->withheld.load(), int(result));
             }
@@ -5081,7 +5091,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
 #endif
     pacing_end.finish(static_cast<int32_t>(result));
-    if (keep_independent_ui && result == XR_SUCCESS) {
+    if (keep_independent_ui && result == XR_SUCCESS
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        // The Quad pilot can withhold its scene while verifying a Native
+        // target. That is not a stale Native Fix right-eye packet.
+        && (!quad || vr->is_native_stereo_fix_enabled())
+#endif
+    ) {
         const auto count = this->native_fix_scene_omissions.fetch_add(1, std::memory_order_relaxed) + 1;
         SPDLOG_INFO_EVERY_N_SEC(2, "[OpenXR][Native Fix Submit Guard] Withheld scene after stale right-eye packet; UI layers={} total={}",
             layers.size(), count);

@@ -399,7 +399,7 @@ public:
     void observe_quad_direct_viewport(sdk::FRenderTarget* p) {
         quad_direct_viewport.store(p, std::memory_order_release);
     }
-    // UE4 creates an independent Slate texture in the stereo allocation
+    // UE4.27 and UE5.2 create an independent Slate texture in the stereo allocation
     // callback. Do not accept a later provider or scene fallback as Slate.
     void observe_quad_legacy_ui(FRHITexture2D* p) {
         quad_legacy_ui.store(p, std::memory_order_release);

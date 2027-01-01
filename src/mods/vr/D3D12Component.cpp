@@ -63,6 +63,7 @@
 #include "OpenVRSlateConversionD3D12.hpp"
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include "Quad427Texture.hpp"
+#include "QuadIndexedLive.hpp"
 #endif
 
 //#define AFR_DEPTH_TEMP_DISABLED
@@ -237,9 +238,21 @@ bool verified_legacy_target(const UE59PresentImage& image, uintptr_t rhi, uintpt
         target.matches(reinterpret_cast<uintptr_t>(resource), desc);
 }
 
+const uevr::quadview::EngineAdapter* quad_present_adapter() {
+    static const auto* const adapter = uevr::quadview::verified_engine_adapter();
+    return adapter;
+}
+
+// The Slate allocation and the scene handoff are independent: 5.2 and 5.3.2 have
+// the old allocation callback but hand the scene off as an SRV, not an RT.
+bool quad_allocation_slate() {
+    const auto* adapter = quad_present_adapter();
+    return adapter && adapter->allocation_slate();
+}
+
 bool quad_source_state(D3D12_RESOURCE_STATES state) {
     if (state == D3D12_RESOURCE_STATE_PRESENT || state == ENGINE_SRC_COLOR) { return true; }
-    static const auto* const adapter = uevr::quadview::verified_engine_adapter();
+    const auto* adapter = quad_present_adapter();
     return state == D3D12_RESOURCE_STATE_RENDER_TARGET && adapter && adapter->legacy_passes();
 }
 #endif
@@ -255,8 +268,7 @@ bool verify_scene_handoff(FRHITexture2D* texture, ID3D12Resource* resource, ID3D
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     const uevr::quadview::EngineAdapter* adapter{};
     if (!ue59 && VR::get()->quad_attached()) {
-        static const auto* const reviewed = uevr::quadview::verified_engine_adapter();
-        adapter = reviewed;
+        adapter = quad_present_adapter();
         direct = adapter && adapter->direct.dxgi_return;
     }
 #endif
@@ -310,6 +322,15 @@ bool verify_scene_handoff(FRHITexture2D* texture, ID3D12Resource* resource, ID3D
     uintptr_t vtable{};
     if (!memory.load(rhi, vtable)) { return false; }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (direct && adapter->indexed_pairs()) {
+        if (!uevr::quadview::indexed::scene(*adapter, image.base, rhi, vtable,
+                reinterpret_cast<uintptr_t>(resource), [&](uintptr_t p, auto& value) { return memory.load(p,value); })) {
+            return false;
+        }
+        state = ENGINE_SRC_COLOR;
+        SPDLOG_INFO_ONCE("[QuadViews] Verified indexed direct viewport SRV handoff");
+        return true;
+    }
     if (direct && adapter->legacy_passes()) {
         if (!verified_legacy_target(image, rhi, vtable, resource, desc)) { return false; }
         state = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -6355,7 +6376,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                             const auto targets = ffsr->get_render_target_manager();
                             std::unique_lock lock{openxr_runtime->sync_assignment_mtx, std::try_to_lock};
                             if (lock && openxr_runtime->has_render_frame_count && targets &&
-                                targets->quad_mirror_ui(handoff_state == D3D12_RESOURCE_STATE_RENDER_TARGET) == ui_target &&
+                                targets->quad_mirror_ui(quad_allocation_slate()) == ui_target &&
                                 targets->get_render_target() != ui_target) {
                                 quad_slate.input = active_ui_tex;
                                 quad_slate.receipt.epoch = openxr_runtime->quad->lifecycle.epoch();
@@ -6820,6 +6841,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     backbuffer.Get() == m_game_tex.texture.Get()) {
                     m_openxr.copy_quad_scene(backbuffer.Get(), scene_source_state);
                 }
+            } else if (openxr_runtime->quad && verified_scene_handoff && !suppress_scene_copy &&
+                       backbuffer.Get() == m_game_tex.texture.Get() &&
+                       openxr_runtime->quad->defer_initial_scene(native_copy)) {
+                omit_native_fix_scene = true;
             } else {
 #endif
             if (is_actually_afr && !is_afr && !m_submitted_left_eye) {
@@ -8267,7 +8292,7 @@ void D3D12Component::draw_quad_spectator(const uevr::quadview::DesktopMirror& mi
     auto* ui = &empty_ui;
     if (vr->get_desktop_mirror_mode() == VR::DESKTOP_MIRROR_FULL && slate.receipt.included &&
         m_quad_slate_queue.Get() == m_openxr.binding.queue && m_quad_slate.texture) {
-        auto* dedicated = targets->quad_mirror_ui(handoff == D3D12_RESOURCE_STATE_RENDER_TARGET);
+        auto* dedicated = targets->quad_mirror_ui(quad_allocation_slate());
         if (dedicated != targets->get_render_target() &&
             slate.receipt.matches(mirror, reinterpret_cast<uintptr_t>(dedicated))) {
             ui = &m_quad_slate;

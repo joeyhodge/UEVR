@@ -11,7 +11,8 @@ target_compile_definitions(uevr PRIVATE UEVR_ENABLE_QUAD_VIEWS=1)
 target_compile_definitions(safetyhook PRIVATE UEVR_SERIALIZE_PAGE_WRITERS=1)
 target_link_libraries(uevr PRIVATE quad-protocol)
 target_sources(uevr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/QuadEngine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/QuadPlanar.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/QuadLink57.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/QuadLink52.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/QuadLink57.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/QuadShadow52.cpp")
 
 # Never download or install a layer, write registry keys or modify a user's settings.
 if(UEVR_QV_PREVIEW_ROOT)
@@ -36,6 +37,9 @@ elseif(UEVR_QV_EMBED_ZIP)
 endif()
 
 if(UEVR_BUILD_COMPATIBILITY_TESTS)
+    add_executable(quad-preflight EXCLUDE_FROM_ALL QuadPreflight.cpp)
+    target_compile_features(quad-preflight PRIVATE cxx_std_23)
+    target_link_libraries(quad-preflight PRIVATE version)
     add_executable(quad-startup-tests StartupTests.cpp)
     target_link_libraries(quad-startup-tests PRIVATE safetyhook)
     add_test(NAME quad-startup-tests COMMAND quad-startup-tests)
