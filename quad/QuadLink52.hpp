@@ -1,6 +1,6 @@
 #pragma once
 #include "Quad52.hpp"
-#include "Quad52Live.hpp"
+#include "QuadIndexedLive.hpp"
 #include "QuadLinkCommon.hpp"
 
 namespace uevr::quadview::linked52 {
@@ -65,7 +65,7 @@ std::optional<Sites> discover(const EngineAdapter& a, uintptr_t base, size_t siz
     using image_contract::witness;
     if (a.image != Image::shipping52 || a.count_return_rva <= 0x777 || a.screen_percentage != 0xf0 ||
         a.family_offset != 0x10 || a.state_offset != 0x18 || a.pass_offset != 0x13a0 ||
-        a.eye_offset != 0x13a4 || a.exposure_offset != 0x2450 || !a.ue52.percentage_table) { return {}; }
+        a.eye_offset != 0x13a4 || a.exposure_offset != 0x2450 || !a.indexed_sites.percentage_table) { return {}; }
     const auto pe = unwind::layout(base,size,read);
     if (!pe) { return {}; }
     const auto code = [&](uintptr_t r, auto& value) {
@@ -145,9 +145,9 @@ std::optional<Sites> discover(const EngineAdapter& a, uintptr_t base, size_t siz
         const auto lo = uint8_t(0xf0+i*8), hi = uint8_t(i>=2);
         if (!witness(code,copy+0x28f+14*i,{0x48,0x8b,0x87,lo,hi,0,0,0x48,0x89,0x83,lo,hi,0,0})) { return {}; }
     }
-    const auto fork = method(a.ue52.percentage_table+24);
+    const auto fork = method(a.indexed_sites.percentage_table+24);
     if (!witness(code,fork,{0x48,0x89,0x5c,0x24,8,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9,0x48,0x8b,0xfa,
-        0xb9,0x18,0,0,0,0xe8}) || relative(fork+0x27)!=a.ue52.percentage_table) { return {}; }
+        0xb9,0x18,0,0,0,0xe8}) || relative(fork+0x27)!=a.indexed_sites.percentage_table) { return {}; }
     return Sites{base+build,base+plural+0x367,base+context,base+family,base+copy,base+destroy,
         base+fork,base+renderer_table,base+info};
 }

@@ -67,7 +67,7 @@ struct ExposureInputs {
 
 // UE5.2 FOpenXRHMD uses the union only for the monoscopic cull query.
 // The four display projections still come from the individual XrViews.
-inline XrFovf culling_fov52(const Views& views) {
+inline XrFovf culling_fov(const Views& views) {
     XrFovf result{};
     for (const auto& v : views) {
         result.angleLeft = (std::min)(result.angleLeft,v.fov.angleLeft);
@@ -180,18 +180,18 @@ struct Draw {
         mask |= uint8_t(1u << index);
         return true;
     }
-    // UE5.2 builds a culling frustum for each non-instanced view. Replay
+    // Indexed stereo builds a culling frustum for each non-instanced view. Replay
     // the corresponding wide pose, never run the pose pipeline again.
     int culling_eye(int index, uintptr_t caller, bool projection_query) {
         if (index != -1 || !building() || failed || family_seen || !image_base || !adapter ||
-            adapter->image != Image::shipping52 || caller <= image_base) { return -1; }
-        const auto& sites = adapter->ue52;
+            !adapter->indexed_pairs() || caller <= image_base) { return -1; }
+        const auto& sites = adapter->indexed_sites;
         return cull.consume(caller-image_base,sites.cull_offset_return,sites.cull_projection_return,
                             projection_query,offsets,rects,projections,passes);
     }
     bool complete() const {
         return building() && adapter && !failed && offsets == 15 && rects == 15 && projections == 15 && passes == 15 &&
-            (adapter->image != Image::shipping52 || cull.complete());
+            (!adapter->indexed_pairs() || cull.complete());
     }
     bool accept_dormant_count() {
         if (!dormant_player || dormant_counted || !counted || failed ||

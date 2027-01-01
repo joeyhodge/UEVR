@@ -4,7 +4,8 @@
 #include "QuadDraw.hpp"
 #include "QuadImage.hpp"
 #include "Quad52.hpp"
-#include "Quad52Live.hpp"
+#include "QuadIndexedLive.hpp"
+#include "Quad532.hpp"
 #include "QuadLink52.hpp"
 #include "QuadShadow52.hpp"
 #include "Quad57.hpp"
@@ -343,9 +344,10 @@ void unwind_contracts() {
     REQUIRE(unwind::visit(base,*image,read,visit) && visited == 513);
     REQUIRE(!shipping57::discover(base,file.size(),read)); // Valid .pdata alone is not evidence.
     REQUIRE(!shipping52::discover(base,file.size(),read));
+    REQUIRE(!shipping532::discover(base,file.size(),read));
     const EngineAdapter unproved52{.image=Image::shipping52,.count_return_rva=0xf00,.screen_percentage=0xf0,
         .family_offset=0x10,.state_offset=0x18,.eye_offset=0x13a4,.pass_offset=0x13a0,
-        .exposure_offset=0x2450,.ue52={.percentage_table=0x2000}};
+        .exposure_offset=0x2450,.indexed_sites={.percentage_table=0x2000}};
     REQUIRE(!linked52::discover(unproved52,base,file.size(),read));
     --entry.BeginAddress;
     put(0x4000+512*sizeof(entry),entry);
@@ -601,6 +603,90 @@ void submission52_contracts() {
     REQUIRE(!shipping52::submission(sites,image,code));
 }
 
+void shipping532_contracts() {
+    using namespace shipping532;
+    REQUIRE(applicable(5,3,2) && !applicable(5,2,1) && !applicable(5,3,1) &&
+        !applicable(5,3,3) && !applicable(5,4,2) && !applicable(4,3,2));
+    constexpr uintptr_t base = 0x140000000;
+    constexpr unwind::Layout image{.code={0x100,0xf00},.constants={0x1000,0x100}};
+    const DirectPresent path{0x410,0x510,0x610,0x800};
+    const auto call = base+path.dxgi_return;
+    const auto proxy = base+0xf00000;
+    std::array<void*,5> stack{reinterpret_cast<void*>(proxy),reinterpret_cast<void*>(proxy+16),
+        reinterpret_cast<void*>(call),reinterpret_cast<void*>(base+path.checked_return),
+        reinterpret_cast<void*>(base+path.end_return)};
+    REQUIRE(direct_start(path,base,call,stack,1));
+    REQUIRE(!direct_start(path,base,proxy,stack,1)); // Engine behind two proxy frames.
+    REQUIRE(!direct_start(path,base,0,stack,1));
+    REQUIRE(!direct_start(path,base,call,std::span{stack}.first(4),1));
+    REQUIRE(!direct_start(path,base,call,stack,0) && !direct_start(path,base,call,stack,2));
+    std::swap(stack[3],stack[4]);
+    REQUIRE(!direct_start(path,base,call,stack,1));
+    std::array<uint8_t,0x1100> bytes{};
+    const auto read = [&](uintptr_t p,void* dst,size_t n) {
+        if (p < base || n > bytes.size() || p-base > bytes.size()-n) { return false; }
+        std::memcpy(dst,bytes.data()+(p-base),n);
+        return true;
+    };
+    const auto put = [&](unsigned r,std::initializer_list<uint8_t> value) {
+        std::copy(value.begin(),value.end(),bytes.begin()+r);
+    };
+    const auto rel = [&](int field,int target) {
+        const int32_t d = target-field-4;
+        std::memcpy(bytes.data()+field,&d,4);
+    };
+    Sites s{};
+    const Review<decltype(read)> check{base,image,read,s};
+    REQUIRE(!check.dispatch() && !check.player() && !check.geometry() && !check.exposure() &&
+        !check.driver() && !check.viewport() && !check.texture());
+    const auto code = [&](uintptr_t p,auto& dst) { return check.code(p,dst); };
+    put(0x400+0x2e,{0x48,0x89,0x7c,0x24,0x30,0x48,0x8b,0xc8,0xe8});
+    put(0x600+0x61,{0x48,0x39,0x9f,0xb8,0,0,0,0x74,0x62,0x48,0x8b,0x4f,0x20});
+    put(0x900+0xa,{0x8b,0x42,0x38,0x48,0x8b,0xf9,0x33,0xc9,0x48,0x8b,0xda,0x80,0x4f,0xd,3,0x89,0x47,0x18});
+    REQUIRE(s.collect(0x42e,0x132,code) && s.create==0x400);
+    auto duplicate = s;
+    REQUIRE(!duplicate.collect(0x42e,0x132,code));
+    REQUIRE(s.collect(0x600,0x219,code) && s.texture==0x600);
+    REQUIRE(s.collect(0x900,0x73,code) && s.rhi==0x900);
+    s.common.native = 0xb00;
+    put(0x40f,{0xb9,0x48,2,0,0,0x49,0x8b,0xe8,0x48,0x8b,0xda,0xe8});
+    rel(0x437,0x900);
+    put(0x43b,{0x48,0x8d,0x7e,0x60});
+    put(0x470,{0x48,0x8d,0xd});
+    rel(0x473,0x1000);
+    put(0x510,{0x48,0x89,0xe,0x48,0x8d,0xd});
+    put(0x622,{0x48,0x8d,5});
+    rel(0x625,0x1000);
+    put(0x629,{0x48,0x89,1,0x48,0x8d,5});
+    put(0x92a,{0x48,0x8d,0x4f,0x20,0x48,0x89,7,0xc6,0x47,0xc,0x16});
+    put(0xb8f,{0x48,0x8b,0xc7,0x48,0x83,0xc4,0x20,0x5f,0xc3});
+    put(0xc00,{0x48,0x8d,0x41,0x20,0xc3});
+    for (const unsigned dtor : {0xd00u,0xe00u}) {
+        put(dtor+0xf,{0xe8});
+        rel(dtor+0x10,0x600);
+        put(dtor+0x19,{0xba,0x48,2,0,0,0x48,0x8b,0xcf,0xe8});
+        const uintptr_t slots[]{base+dtor,base+0xc00,base+0xc10,base+0xc20,base+0xb00};
+        std::memcpy(bytes.data()+(dtor==0xd00 ? 0x1000 : 0x1040),slots,sizeof(slots));
+    }
+    bytes[0xe1a]=0x58;
+    REQUIRE(check.texture()==0x1000);
+    rel(0x473,0x1040);
+    REQUIRE(!check.texture()); // Different tables, same native getter.
+    rel(0x625,0x1040);
+    REQUIRE(!check.texture()); // Both point at the back-buffer wrapper.
+    rel(0x473,0x1000);
+    rel(0x625,0x1000);
+    for (unsigned r : {0x410,0x437,0x510,0x92d,0xb91,0xc03,0xd10,0xd1a,0x1020}) {
+        bytes[r]^=1;
+        REQUIRE(!check.texture());
+        bytes[r]^=1;
+    }
+    std::array<uintptr_t,2> slots{};
+    REQUIRE(!check.methods(0x1001,0,slots) && !check.methods(0xff0,0,slots) &&
+        !check.methods(0x10f8,0,slots) && !check.methods(0x1000,1,slots));
+    REQUIRE(check.texture()==0x1000);
+}
+
 void spotlight52_contracts() {
     using namespace shadow52;
     const Value original{0x20000,0x30000,0x40000,0x160,-1};
@@ -663,7 +749,7 @@ void spotlight52_contracts() {
 }
 
 void indexed52_contracts() {
-    using namespace shipping52;
+    using namespace indexed;
     using linked_detail::field;
     using linked_detail::assign;
     for (unsigned minor=0;minor<=8;++minor) {
@@ -728,14 +814,14 @@ void indexed52_contracts() {
         REQUIRE(wide==saved && bytes==before);
     }
     constexpr uintptr_t base = 0x10000;
-    constexpr EngineAdapter::Shipping52 sites{0x80,0xc0,0x100,0x140,0x180,0x1a0,0x1c0};
-    EngineAdapter layout{.image=Image::shipping52,.ue52=sites};
+    constexpr EngineAdapter::IndexedSites sites{0x80,0xc0,0x100,0x140,0x180,0x1a0,0x1c0};
+    EngineAdapter layout{.image=Image::shipping52,.indexed_sites=sites};
     REQUIRE(layout.allocation_slate() && !layout.legacy_passes());
     Views cull{};
     cull[0].fov = {-1.f,0.5f,0.7f,-0.9f};
     cull[1].fov = {-0.5f,1.f,0.8f,-0.7f};
     cull[2].fov = cull[3].fov = {-0.4f,0.4f,0.4f,-0.4f};
-    const auto combined = culling_fov52(cull);
+    const auto combined = culling_fov(cull);
     REQUIRE(combined.angleLeft == -1.f && combined.angleRight == 1.f &&
             combined.angleUp == 0.8f && combined.angleDown == -0.9f);
     for (int i = 0; i < 4; ++i) {
@@ -777,6 +863,23 @@ void indexed52_contracts() {
     layout.image = Image::shipping57;
     REQUIRE(!layout.allocation_slate());
     REQUIRE(other.culling_eye(-1,offset,false) == -1);
+    REQUIRE(!layout.indexed_pairs() && !layout.pair_layout().resolve);
+    layout.image = Image::shipping52;
+    REQUIRE(layout.indexed_pairs() && layout.pair_layout().resolve == 0x23e0);
+    auto next = layout;
+    next.image = Image::shipping532;
+    REQUIRE(next.indexed_pairs() && next.allocation_slate() && !next.legacy_passes());
+    REQUIRE(next.pair_layout().resolve == 0x24f0 && !next.local_view_return_rva);
+    other.adapter = &next;
+    REQUIRE(other.culling_eye(-1,offset,false) == 0 && !other.complete());
+    REQUIRE(other.culling_eye(-1,projection_site,true) == 0);
+    for (int i = 1; i < 4; ++i) {
+        REQUIRE(other.claim(other.rects,i) && other.claim(other.offsets,i) &&
+                other.claim(other.projections,i) && other.claim(other.passes,i));
+        REQUIRE(other.culling_eye(-1,offset,false) == (i & 1) && !other.complete());
+        REQUIRE(other.culling_eye(-1,projection_site,true) == (i & 1));
+    }
+    REQUIRE(other.complete() && other.culling_eye(-1,projection_site,true) == -1);
     std::array<uint8_t,0x1000> data{};
     const auto put = [&](uintptr_t p, auto value) { std::memcpy(data.data()+p,&value,sizeof(value)); };
     const auto read = [&](uintptr_t p, auto& dst) {
@@ -785,13 +888,19 @@ void indexed52_contracts() {
         return true;
     };
     REQUIRE(preview_setting_blocker(PreviewSetting::screen_percentage,70) != nullptr);
-    const auto spatial = [&] { return fixed_output(sites,base,base+0x200,base+0x400,read); };
+    const auto spatial = [&] { return fixed_output(layout,base,base+0x200,base+0x400,read); };
     put(0x2c8,1.f);
     FixedDriver driver{base+sites.percentage_table,base+0x200,1.f,1.f};
     put(0x400,driver);
     REQUIRE(spatial());
+    const auto next_spatial = [&] { return fixed_output(next,base,base+0x200,base+0x400,read); };
+    REQUIRE(!next_spatial());
+    put(0x2e0,1.f);
+    REQUIRE(next_spatial());
     put(0x2c8,0.9f);
-    REQUIRE(!spatial());
+    REQUIRE(!spatial() && next_spatial());
+    put(0x2e0,0.9f);
+    REQUIRE(!next_spatial());
     put(0x2c8,1.f);
     put(0x414,0.7f);
     REQUIRE(!spatial());
@@ -814,12 +923,21 @@ void indexed52_contracts() {
     put(0x200,base+0x300);
     put(0x300+0x2d8,base+sites.init);
     put(0x300+0x2e0,base+sites.calc);
-    REQUIRE(player(sites,base,base+0x200,read));
+    REQUIRE(player(layout,base,base+0x200,read));
     put(0x300+0x2e0,base+sites.calc+1);
-    REQUIRE(!player(sites,base,base+0x200,read));
+    REQUIRE(!player(layout,base,base+0x200,read));
     put(0x300+0x2e0,base+sites.calc);
     put(0x300+0x2d8,base+sites.init-1);
-    REQUIRE(!player(sites,base,base+0x200,read));
+    REQUIRE(!player(layout,base,base+0x200,read));
+    REQUIRE(!player(next,base,base+0x200,read));
+    put(0x300+0x2e0,base+sites.init);
+    put(0x300+0x2e8,base+sites.calc);
+    REQUIRE(player(next,base,base+0x200,read) && !player(layout,base,base+0x200,read));
+    put(0x300+0x2e8,base+sites.calc+8);
+    REQUIRE(!player(next,base,base+0x200,read));
+    put(0x300+0x2e8,base+sites.calc);
+    put(0x300+0x2e0,base+sites.init+8);
+    REQUIRE(!player(next,base,base+0x200,read));
     const LocalStates prior{base+0x600,2,4};
     for (unsigned i = 0; i < 4; ++i) {
         const auto expected = base+0xa00+8*i;
@@ -833,14 +951,15 @@ void indexed52_contracts() {
     put(0x120,base+sites.texture_getter);
     put(0x7b8,base+0x800);
     put(0x820,base+0x900);
-    const auto active = [&] { return scene(sites,base,base+0x700,base+0x100,base+0x900,read); };
+    const auto active = [&] { return scene(layout,base,base+0x700,base+0x100,base+0x900,read); };
     for (uint32_t access : {0u,0x10u,0x20u,0x30u,0x31u,0x70u,0xffffffffu}) {
         put(0x718,access);
         REQUIRE(active() == (access == 0x30));
+        REQUIRE(scene(next,base,base+0x700,base+0x100,base+0x900,read) == (access == 0x30));
     }
     put(0x718,0x30u);
-    REQUIRE(!scene(sites,base,base+0x700,base+0x108,base+0x900,read));
-    REQUIRE(!scene(sites,base,base+0x700,base+0x100,base+0x908,read));
+    REQUIRE(!scene(layout,base,base+0x700,base+0x108,base+0x900,read));
+    REQUIRE(!scene(layout,base,base+0x700,base+0x100,base+0x908,read));
     put(0x120,base+sites.texture_getter+8);
     REQUIRE(!active());
     put(0x120,base+sites.texture_getter);
@@ -848,34 +967,37 @@ void indexed52_contracts() {
     REQUIRE(!active());
     put(0x7b8,base+0x1000);
     REQUIRE(!active());
-    Sites found{};
+    shipping52::Sites found{};
     constexpr uint8_t origin[]{0x44,0x0f,0x11,0x9b,0x18,7,0,0};
     std::memcpy(data.data()+0x93d,origin,sizeof(origin));
     REQUIRE(found.collect(base,0x1229,read) && found.origin == base);
     REQUIRE(!found.collect(base,0x1229,read)); // ambiguous unwind anchors must not select either
-    REQUIRE(!constructor(base,read));
+    REQUIRE(!shipping52::constructor(base,read) && !shipping532::constructor(base,read));
+    REQUIRE(!shipping532::constructor(UINTPTR_MAX,read));
 }
 
 void startup() {
     indexed52_contracts();
     spotlight52_contracts();
     submission52_contracts();
+    shipping532_contracts();
     renderer_contracts();
     for (unsigned major = 4; major <= 6; ++major) {
         for (unsigned minor = major == 4 ? 8 : 0; minor <= (major == 4 ? 27 : major == 5 ? 9 : 0); ++minor) {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
                 const bool legacy = major == 4 && minor == 27 && patch == 2;
-                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping57, Image::development58,
+                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping532, Image::shipping57, Image::development58,
                                          Image::development59, Image::shipping59}) {
                     const bool exact = (legacy && image == Image::shipping427) || (major == 5 &&
                         ((minor == 2 && patch <= 1 && image == Image::shipping52) ||
+                         (minor == 3 && patch == 2 && image == Image::shipping532) ||
                          (minor == 7 && patch <= 4 && image == Image::shipping57) ||
                          (minor == 8 && patch == 4 && image == Image::development58) ||
                         (minor == 9 && patch == 0 && (image == Image::development59 || image == Image::shipping59))));
                     REQUIRE(version_matches(image, major, minor, patch) == exact);
                 }
-                REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 2 && patch <= 1) || (minor == 7 && patch <= 4) ||
+                REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 2 && patch <= 1) || (minor == 3 && patch == 2) || (minor == 7 && patch <= 4) ||
                     (minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
@@ -2050,6 +2172,20 @@ void frame_journal() {
 }
 
 void native_scene_before_switch() {
+    Session startup{};
+    NativeCopy early{&startup.verified_pair};
+    REQUIRE(!startup.defer_initial_scene(early));
+    startup.cold_native_target = true;
+    REQUIRE(!startup.defer_initial_scene({}));
+    REQUIRE(startup.defer_initial_scene(early));
+    REQUIRE(!startup.defer_initial_scene(early) && !startup.verified_pair.ready());
+    startup.verified_pair.retire();
+    REQUIRE(!startup.defer_initial_scene(early));
+    startup.cold_native_target = true;
+    REQUIRE(startup.verified_pair.confirm(startup.verified_pair.ticket()));
+    REQUIRE(!startup.defer_initial_scene({&startup.verified_pair, startup.verified_pair.pending()}));
+    REQUIRE(!startup.defer_initial_scene(early) && !startup.verified_pair.ready());
+
     PairProof pair, other;
     REQUIRE(!pair.ready() && !pair.pending() && !pair.presented(pair.ticket()));
     REQUIRE(pair.confirm(pair.ticket()) && pair.load() && !pair.ready());

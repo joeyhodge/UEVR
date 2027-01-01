@@ -653,6 +653,14 @@ struct Session {
     bool candidate{};
     std::atomic<bool> suspended{};
     PairProof verified_pair{};
+    // 5.3.2 can hand off its first packed SRV while only the left half
+    // has been drawn. Defer that handoff once if Draw hasn't proved a
+    // pair yet. Never wait for hook discovery, or re-arm on a live switch.
+    std::atomic<bool> cold_native_target{};
+    bool defer_initial_scene(const NativeCopy& copy) {
+        if (!cold_native_target.load(std::memory_order_relaxed) || copy.owner != &verified_pair) { return false; }
+        return cold_native_target.exchange(false, std::memory_order_relaxed) && !copy.ticket;
+    }
     std::atomic<unsigned> submits{}, withheld{}, reconfirmed{}, movies{};
     bool active() const { return lifecycle.active(); }
     bool using_linked52() const {

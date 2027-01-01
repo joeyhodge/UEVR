@@ -2,6 +2,7 @@
 // or execute it. An image match is not permission to enter Quad in a game.
 #define NOMINMAX
 #include "QuadLink52.hpp"
+#include "Quad532.hpp"
 #include "Quad57.hpp"
 #include <cstdio>
 #include <filesystem>
@@ -102,7 +103,27 @@ bool review(const wchar_t* path) {
         std::printf("  %-24s %zu/%zu anchors\n",name,size_t(hits),anchors.size());
     };
     bool base_match{}, linked_match{};
-    if (spec.builder == indexed::Construction::after_extensions) {
+    if (shipping532::applicable(major,minor,patch)) {
+        shipping532::Sites s{};
+        if (!unwind::visit(file.base,*pe,file,[&](auto r,auto len){ return s.collect(r,len,code); })) { return false; }
+        group("player and views",{s.client,s.destroy_client,s.draw,s.tail,s.player,s.release,s.calc,s.init,
+            s.view,s.matrices,s.origin,s.frustum});
+        group("viewport and texture",{s.viewport,s.destroy,s.getter,s.create,s.texture,s.rhi,s.common.native});
+        group("submission",{s.common.end,s.common.checked,s.common.flush});
+        const shipping532::Review<DiskImage> check{file.base,*pe,file,s};
+        const auto report = [](const char* name, bool matches) {
+            std::printf("  %-24s %s\n",name,matches ? "matched" : "unverified");
+        };
+        report("viewport dispatch",check.dispatch());
+        report("indexed player",check.player());
+        report("geometry and culling",check.geometry());
+        report("paired exposure",check.exposure());
+        report("screen driver",check.driver()!=0);
+        report("viewport getter",check.viewport()!=0);
+        report("texture owner",check.texture()!=0);
+        report("direct Present",shipping52::submission<shipping52::Submission::ue532>(s.common,*pe,code).has_value());
+        base_match = shipping532::discover(file.base,file.size,file).has_value();
+    } else if (spec.builder == indexed::Construction::after_extensions) {
         std::puts("Compare 5.2: extensions before builder; paired exposure; mono culling; scalar SRV");
         if (spec.all_views) { std::puts("  Recheck AllViews ownership"); }
         if (spec.depth_target) { std::puts("  Recheck RenderTargetDepth"); }
@@ -112,12 +133,8 @@ bool review(const wchar_t* path) {
         group("viewport and texture",{s.viewport,s.destroy,s.getter,s.texture,s.rhi,s.native});
         group("submission",{s.end,s.checked,s.flush});
         if (s.end && s.checked && s.flush) {
-            const bool newer = minor==3 && patch==2;
-            const auto direct = newer ? shipping52::submission<shipping52::Submission::ue532>(s,*pe,code) :
-                                        shipping52::submission(s,*pe,code);
-            if (direct) {
-                std::printf("  Full %s direct Present chain matched (texture owner still separate).\n",
-                    newer ? "5.3.2" : "5.2");
+            if (shipping52::submission(s,*pe,code)) {
+                std::puts("  Full 5.2 direct Present chain matched (texture owner still separate).");
             } else { std::puts("  Submission anchors alone did not prove the direct Present chain."); }
         }
         if (version_matches(Image::shipping52,major,minor,patch)) {

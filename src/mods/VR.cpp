@@ -3130,6 +3130,7 @@ std::optional<std::string> VR::initialize_openxr() {
     std::optional<uevr::quadview::LayerScope> layer;
     bool quad_shared_exposure{};
     bool quad_linked52{};
+    bool quad_cold_target{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
         if (const auto* blocker = quad_blocker()) {
@@ -3141,6 +3142,8 @@ std::optional<std::string> VR::initialize_openxr() {
             quad_status("Native: existing XR instance or unverified engine image");
         } else if (const auto* blocker = uevr::quadview::settings_blocker(*adapter, quad_shared_exposure)) {
             quad_status(blocker);
+        } else if (const auto* blocker = uevr::quadview::presentation_blocker(*adapter)) {
+            quad_status(blocker);
         } else {
             const auto module = utility::get_module_pathw(g_framework->get_framework_module());
             if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
@@ -3148,10 +3151,11 @@ std::optional<std::string> VR::initialize_openxr() {
                 quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
             } else if (const auto* reason = uevr::quadview::project_blocker(
                 adapter->image == uevr::quadview::Image::shipping52 ? m_quad_linked_lighting52->value() :
-                    m_quad_linked_lighting->value(), quad_shared_exposure)) {
+                    adapter->image != uevr::quadview::Image::shipping532 && m_quad_linked_lighting->value(), quad_shared_exposure)) {
                 layer.reset();
                 quad_status(reason);
             } else {
+                quad_cold_target = adapter->image == uevr::quadview::Image::shipping532;
                 quad_linked52 = adapter->image == uevr::quadview::Image::shipping52 &&
                     uevr::quadview::linked_lighting() == uevr::quadview::Lighting::observing;
             }
@@ -3254,6 +3258,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->prepared_system = c->system;
                 trial->shared_exposure = quad_shared_exposure;
                 trial->linked52 = quad_linked52;
+                trial->cold_native_target.store(quad_cold_target, std::memory_order_relaxed);
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
             trial->candidate = false; // Begin in Native. Only the user may request a four-view session.
@@ -9292,7 +9297,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     if (q.verified_pair.ready()) {
                         if (ImGui::Button("Switch to Quad Views")) {
                             const auto* adapter = uevr::quadview::verified_engine_adapter();
-                            if (adapter) { q.request_quad(adapter->image == uevr::quadview::Image::shipping52); }
+                            if (adapter) { q.request_quad(adapter->indexed_pairs()); }
                         }
                         if (uevr::quadview::linked_lighting() == uevr::quadview::Lighting::ready) {
                             ImGui::TextWrapped("Linked lighting ready. Each pair can use the game's Lumen settings.");

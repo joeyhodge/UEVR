@@ -58,7 +58,7 @@
 #include "OpenVRSlateConversionD3D12.hpp"
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include "Quad427Texture.hpp"
-#include "Quad52Live.hpp"
+#include "QuadIndexedLive.hpp"
 #endif
 
 //#define AFR_DEPTH_TEMP_DISABLED
@@ -238,8 +238,8 @@ const uevr::quadview::EngineAdapter* quad_present_adapter() {
     return adapter;
 }
 
-// The Slate allocation and the scene handoff are independent: 5.2 has
-// the old allocation callback but hands the scene off as an SRV, not an RT.
+// The Slate allocation and the scene handoff are independent: 5.2 and 5.3.2 have
+// the old allocation callback but hand the scene off as an SRV, not an RT.
 bool quad_allocation_slate() {
     const auto* adapter = quad_present_adapter();
     return adapter && adapter->allocation_slate();
@@ -317,13 +317,13 @@ bool verify_scene_handoff(FRHITexture2D* texture, ID3D12Resource* resource, ID3D
     uintptr_t vtable{};
     if (!memory.load(rhi, vtable)) { return false; }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-    if (direct && adapter->image == uevr::quadview::Image::shipping52) {
-        if (!uevr::quadview::shipping52::scene(adapter->ue52, image.base, rhi, vtable,
+    if (direct && adapter->indexed_pairs()) {
+        if (!uevr::quadview::indexed::scene(*adapter, image.base, rhi, vtable,
                 reinterpret_cast<uintptr_t>(resource), [&](uintptr_t p, auto& value) { return memory.load(p,value); })) {
             return false;
         }
         state = ENGINE_SRC_COLOR;
-        SPDLOG_INFO_ONCE("[QuadViews] Verified UE5.2 direct viewport SRV handoff");
+        SPDLOG_INFO_ONCE("[QuadViews] Verified indexed direct viewport SRV handoff");
         return true;
     }
     if (direct && adapter->legacy_passes()) {
@@ -5743,6 +5743,10 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     backbuffer.Get() == m_game_tex.texture.Get()) {
                     m_openxr.copy_quad_scene(backbuffer.Get(), scene_source_state);
                 }
+            } else if (openxr_runtime->quad && verified_scene_handoff && !suppress_scene_copy &&
+                       backbuffer.Get() == m_game_tex.texture.Get() &&
+                       openxr_runtime->quad->defer_initial_scene(native_copy)) {
+                omit_native_fix_scene = true;
             } else {
 #endif
             if (is_actually_afr && !is_afr && !m_submitted_left_eye) {

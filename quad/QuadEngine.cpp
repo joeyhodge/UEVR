@@ -12,8 +12,10 @@
 
 #include "QuadEngine.hpp"
 #include "mods/vr/UE584Development.hpp"
+#include "mods/vr/UE59D3D12PresentState.hpp"
 #include "QuadImage.hpp"
 #include "Quad52.hpp"
+#include "Quad532.hpp"
 #include "QuadLinkCommon.hpp"
 #include "Quad57.hpp"
 #include "Quad427.hpp"
@@ -91,6 +93,12 @@ const EngineAdapter* reviewed_image() {
                 [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
             return result ? &*result : nullptr;
         }
+        if (shipping532::applicable(HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                                   HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping532::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
+            return result ? &*result : nullptr;
+        }
         if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
                             HIWORD(file.dwFileVersionLS))) {
             // Cold opt-in discovery only. Never enumerate code or unwind records in Draw or Present.
@@ -160,6 +168,33 @@ bool verified_legacy_device(uintptr_t device) {
 
 Lighting linked_lighting() noexcept { return linked_detail::state.load(std::memory_order_acquire); }
 
+const char* presentation_blocker(const EngineAdapter& adapter) {
+    if (adapter.image != Image::shipping532) { return nullptr; }
+    // Called only on the initial D3D12 Present, before the API layer is
+    // prepared. Reject here to retain normal stereo rather than UI alone.
+    // This is not a substitute for the per-submission resource checks.
+    const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+    const auto caller = ue59_present_state::present_caller;
+    const auto& path = adapter.direct;
+    if (caller && caller != base+path.dxgi_return) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (const auto amd = GetModuleHandleW(L"amd_fidelityfx_dx12.dll");
+            amd && VirtualQuery(reinterpret_cast<void*>(caller),&info,sizeof(info)) &&
+            info.AllocationBase == amd) {
+            return "Native: FidelityFX proxy Present. Disable frame generation and set "
+                   "r.FidelityFX.FI.OverrideSwapChainDX12=0 in Engine.ini [SystemSettings], then restart.";
+        }
+    }
+    std::array<void*,64> stack{};
+    const auto depth = RtlCaptureStackBackTrace(0,static_cast<DWORD>(stack.size()),stack.data(),nullptr);
+    uint32_t gpu_count{};
+    if (!path.gpu_count || !sdk::discovery::process_memory().load(base+path.gpu_count,gpu_count) ||
+        !shipping532::direct_start(path,base,caller,std::span{stack}.first(depth),gpu_count)) {
+        return "Native: UE5.3.2 needs a verified direct D3D12 Present on one GPU. Check frame generation or overlays.";
+    }
+    return nullptr;
+}
+
 const char* project_blocker(bool request_linked, bool automatic_exposure) {
     // Read-only shader setting. Never change it or infer that an actor is present.
     const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
@@ -198,7 +233,7 @@ const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
     const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
-    shared_exposure = adapter.image == Image::shipping52 ? quality == 2 :
+    shared_exposure = adapter.indexed_pairs() ? quality == 2 :
         adapter.legacy_passes() ? adapter.legacy_optics && quality == 2 :
         adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
     if (!shared_exposure) {
@@ -216,6 +251,10 @@ const EngineAdapter* verified_engine_adapter() {
     const auto memory = sdk::discovery::process_memory();
     if (adapter->image == Image::shipping52) {
         return shipping52::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+            adapter : nullptr;
+    }
+    if (adapter->image == Image::shipping532) {
+        return shipping532::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
             adapter : nullptr;
     }
     if (adapter->direct.dxgi_return) {

@@ -61,7 +61,7 @@ struct CullSequence {
     constexpr int consume(uintptr_t caller_rva, uintptr_t offset_rva, uintptr_t projection_rva,
                           bool projection, uint8_t offsets, uint8_t rects, uint8_t projections, uint8_t passes) {
         if (!offset_rva || !projection_rva || offset_rva == projection_rva || queries >= 8 ||
-            (queries & 1) != unsigned(projection) || caller_rva != (projection ? projection_rva : offset_rva)) {
+            (queries & 1u) != unsigned(projection) || caller_rva != (projection ? projection_rva : offset_rva)) {
             return -1;
         }
         const unsigned view = queries / 2;

@@ -17,7 +17,7 @@ safetyhook::InlineHook builder;
 linked52::Sites sites{};
 
 bool driver_ok(const Draw& d, uintptr_t owner, uintptr_t driver) {
-    return shipping52::fixed_output(d.adapter->ue52,d.image_base,owner,driver,
+    return indexed::fixed_output(*d.adapter,d.image_base,owner,driver,
         [](uintptr_t p, auto& dst) { dst = field<std::remove_reference_t<decltype(dst)>>(p); return true; });
 }
 
@@ -55,8 +55,8 @@ bool source_ok(const Draw& d, uintptr_t owner) {
         for (int i=0;i<views.count;++i) {
             const auto v = field<uintptr_t>(views.data+8*i);
             if (!v || v!=d.source_views[i] || field<uintptr_t>(v+0x10)!=owner ||
-                !field<shipping52::ViewIdentity>(v+0x13a0).matches(i) ||
-                field<uintptr_t>(v+0x18)!=d.histories[i] || !field<shipping52::Resolve>(v+0x23e0).spatial() ||
+                !field<indexed::ViewIdentity>(v+0x13a0).matches(i) ||
+                field<uintptr_t>(v+0x18)!=d.histories[i] || !field<indexed::Resolve>(v+0x23e0).spatial() ||
                 (d.session->shared_exposure && field<uintptr_t>(v+0x2450)!=d.histories[i & ~1]) ||
                 !tile_ok(d,v,i)) { return false; }
         }
@@ -86,8 +86,8 @@ bool verified_copy(const Draw& d, uintptr_t renderer, uintptr_t source, int offs
             const auto v = field<uintptr_t>(views.data+i*8);
             if (!v || v==d.source_views[index] || field<uintptr_t>(v+0x10)!=family ||
                 field<uintptr_t>(v+0x18)!=d.histories[index] ||
-                !field<shipping52::ViewIdentity>(v+0x13a0).matches(i) ||
-                !field<shipping52::Resolve>(v+0x23e0).spatial() ||
+                !field<indexed::ViewIdentity>(v+0x13a0).matches(i) ||
+                !field<indexed::Resolve>(v+0x23e0).spatial() ||
                 field<uintptr_t>(v+0x2450)!=field<uintptr_t>(d.source_views[index]+0x2450)) { return false; }
             if (!tile_ok(d,v,index)) { return false; }
         }

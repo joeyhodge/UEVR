@@ -62,8 +62,8 @@ struct Sites {
 };
 
 // Same direct Present call sequence, different command context member.
-// Only the offline tool requests the 5.3.2 proof. Do not accept either
-// shape interchangeably or infer the RHI owner from a successful match.
+// Do not accept these shapes interchangeably or infer the RHI owner
+// from a successful match.
 enum class Submission { ue52, ue532 };
 template<Submission variant = Submission::ue52, class Code>
 std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& image, Code& code) {
@@ -212,7 +212,7 @@ std::optional<EngineAdapter> discover(uintptr_t base, size_t size, Read&& read) 
         .origin_offset=0x350+0x718, .primary_pass=1, .secondary_pass=2, .exposure_offset=0x2450,
         .direct=*direct,
         .viewport_vtable=viewport, .viewport_getter=s.getter,
-        .ue52={init,calc,texture,s.native,frustum+0x18b,frustum+0x434,driver}
+        .indexed_sites={init,calc,texture,s.native,frustum+0x18b,frustum+0x434,driver}
     };
 }
 } // namespace uevr::quadview::shipping52

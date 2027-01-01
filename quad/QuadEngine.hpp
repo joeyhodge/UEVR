@@ -4,13 +4,14 @@
 #include <span>
 #include "QuadIndexed.hpp"
 namespace uevr::quadview {
-enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427, shipping52 };
+enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427, shipping52, shipping532 };
 
 constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint32_t patch) noexcept {
     if (image == Image::shipping427) { return major == 4 && minor == 27 && patch == 2; }
     if (major != 5) { return false; }
     switch (image) {
     case Image::shipping52: return minor == 2 && patch <= 1;
+    case Image::shipping532: return minor == 3 && patch == 2;
     case Image::shipping57: return minor == 7 && patch <= 4;
     case Image::development58: return minor == 8 && patch == 4;
     case Image::development59:
@@ -39,7 +40,8 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
         return "Native: UE4 ordered view-state insertion and inverse pass mapping not verified";
     }
     if (major == 5) {
-        if (version_matches(Image::shipping52, major, minor, patch)) { return nullptr; }
+        if (version_matches(Image::shipping52, major, minor, patch) ||
+            version_matches(Image::shipping532, major, minor, patch)) { return nullptr; }
         if (version_matches(Image::shipping57, major, minor, patch) ||
             version_matches(Image::development58, major, minor, patch) ||
             version_matches(Image::development59, major, minor, patch)) { return nullptr; }
@@ -50,7 +52,7 @@ constexpr const char* version_blocker(uint32_t major, uint32_t minor, uint32_t p
     return "Native: unknown engine layout";
 }
 
-// The reviewed UE4.27.2, UE5.2 and UE5.7 getters select the first reference (+8) on the game
+// The reviewed UE4.27.2, UE5.2, UE5.3.2 and UE5.7 getters select the first reference (+8) on the game
 // thread. This is an identity check, not ownership of the pointed-to object.
 struct ViewportHead57 {
     uintptr_t table{}, texture{};
@@ -112,13 +114,26 @@ struct EngineAdapter {
     uintptr_t legacy_device_offset{};
     uintptr_t legacy_calc_view_rva{};
     bool legacy_optics{};
-    struct Shipping52 {
+    struct IndexedSites {
         uintptr_t init{}, calc{}, texture_table{}, texture_getter{};
         uintptr_t cull_offset_return{}, cull_projection_return{};
         uintptr_t percentage_table{};
-    } ue52{};
+    } indexed_sites{};
+    struct PairLayout {
+        uintptr_t init_slot{}, secondary_fraction{}, resolve{};
+    };
+    // These fields move independently. Select a complete reviewed layout,
+    // never use the older virtual slot as a fallback for a new engine.
+    constexpr PairLayout pair_layout() const {
+        switch (image) {
+        case Image::shipping52:  return {0x2d8,0xc8,0x23e0};
+        case Image::shipping532: return {0x2e0,0xe0,0x24f0};
+        default: return {};
+        }
+    }
+    constexpr bool indexed_pairs() const { return pair_layout().init_slot != 0; }
     constexpr bool legacy_passes() const { return image == Image::shipping427; }
-    constexpr bool allocation_slate() const { return legacy_passes() || image == Image::shipping52; }
+    constexpr bool allocation_slate() const { return legacy_passes() || indexed_pairs(); }
     constexpr bool owns_legacy_device(uintptr_t offset) const {
         return legacy_passes() && legacy_device_offset && legacy_device_offset == offset;
     }
@@ -126,7 +141,7 @@ struct EngineAdapter {
 };
 
 // With the pilot's manual exposure, UE may omit eye adaptation entirely.
-// Verify the exposure owner selected by the adapter (per stereo pair on 5.2).
+// Verify the exposure owner selected by the adapter (per stereo pair on 5.2 and 5.3.2).
 constexpr bool exposure_matches(bool enabled, uintptr_t expected, uintptr_t actual) {
     return enabled ? expected != 0 && actual == expected : actual == 0;
 }
@@ -154,6 +169,7 @@ constexpr bool shader_read_handoff(uint32_t access, uint8_t pipelines) {
 // live constructor layout proof. Unknown images must keep the native pair.
 const EngineAdapter* verified_engine_adapter();
 bool verified_legacy_device(uintptr_t device);
+const char* presentation_blocker(const EngineAdapter& adapter);
 const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure, int* legacy_aa = nullptr);
 enum class Lighting { disabled, observing, ready, rejected };
 Lighting linked_lighting() noexcept;
@@ -178,7 +194,7 @@ constexpr const char* preview_setting_blocker(PreviewSetting setting, std::optio
     switch (setting) {
     case PreviewSetting::anti_aliasing:
         if (!value) { return "Blocked: could not verify r.AntiAliasingMethod"; }
-        if (*value != 0 && *value != 1) { return "Blocked: r.AntiAliasingMethod must be 0 or 1 for this adapter"; }
+        if (*value != 0 && *value != 1) { return "Blocked: use Off or FXAA (r.AntiAliasingMethod 0 or 1) and restart"; }
         return nullptr;
     case PreviewSetting::instanced_stereo:
         if (!value) { return "Blocked: could not verify vr.InstancedStereo"; }
