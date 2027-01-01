@@ -39,7 +39,13 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   On UE4.27.2 use `r.DefaultFeature.AntiAliasing` instead of `r.AntiAliasingMethod`.
   UE4.27.2 keeps 100% screen percentage and dynamic resolution off. In addition to
   Off or FXAA, verified layouts can use built-in TAA (`2`) with
-  `r.TemporalAA.Upsampling=0`. No DLSS, FSR or other temporal upscaler.
+  `r.TemporalAA.Upsampling=0`. No DLSS, DLAA, FSR or other temporal upscaler.
+  On layouts with the additional TAA history and driver match, choose AA before
+  injection. Quad rechecks the actual Native pair at switch time and all four
+  renderer views during play. It requires independent histories, standard TAA,
+  jitter and unscaled output, including any per-view postprocess multiplier.
+  An atlas, history, scene or session change requests a camera cut, not a
+  manual history clear. A 100% screen percentage setting alone is not proof.
   Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
   Only use manual exposure (`0`) if the Native image looks correct with it.
   Some Shipping builds ignore console overrides.
@@ -146,8 +152,14 @@ progress on the runtime's predicted display clock, request a return to Native. A
 the first matching four-view render echo before the deadline restarts the 350 ms clock once,
 not the frame count. With verified planar renderer copies the first matching echo can arrive
 after 350 ms during pipeline creation, but the deadline is 700 ms from the **original** miss.
+On verified UE4.27.2, after 16 successful submissions, two consecutive, fully
+rendered but late frames can exhaust the clock during level loading. If both
+poses were at least 350 ms late, on the same target generation with advancing
+frame, serial and sample time, and the misses are at most two seconds apart,
+allow one fresh attempt. Neither late projection is submitted. A third miss
+still returns to Native; another allowance requires 16 more submissions.
 Neither case extends the 16-frame cap or authorizes a late image.
-After the first accepted projection there is no extension. This is a trigger,
+The deadline is a trigger,
 not a guarantee that the runtime will finish switching in that time. A valid projection or a
 non-rendering frame resets the deadline. Never retry Quad automatically or relabel old poses.
 
@@ -233,7 +245,9 @@ cmake --build build --config Release --target quad-preflight
 
 Use the original game binary under Binaries/Win64, not a launcher or a memory dump.
 The tool reads the PE and its version resource without launching the game. It accepts
-multiple paths in argument order. For UE5.0 it reports the separate resolve requirement;
+multiple paths in argument order. For 4.27.2 it reports the base layout, AA/exposure
+and the additional temporal history/driver evidence separately. Product version
+metadata alone never establishes a 4.27.2 match. For UE5.0 it reports the separate resolve requirement;
 for 5.1-5.5 it compares the 5.2 anchor groups except for 5.3.2, and for 5.6-5.7 the 5.7 groups.
 The 5.3.2 comparison checks viewport dispatch, indexed player allocation, culling, paired exposure,
 screen drivers, viewport, texture ownership and direct Present independently.

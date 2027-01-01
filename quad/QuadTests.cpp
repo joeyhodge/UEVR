@@ -1501,7 +1501,9 @@ void protocol() {
         REQUIRE(q.awaiting_native_check() && q.change.phase() == Change::idle);
         native();
         REQUIRE(!q.awaiting_native_check() && q.change.phase() == Change::idle);
-        REQUIRE(q.request_quad(true) && q.awaiting_native_check());
+        q.temporal_config.aa = 2;
+        REQUIRE(q.request_quad(false) && q.awaiting_native_check());
+        REQUIRE(!q.verified_pair.ready());
         REQUIRE(q.verified_pair.confirm(q.verified_pair.ticket()) && q.awaiting_native_check());
         REQUIRE(q.verified_pair.presented(q.verified_pair.pending()) && !q.awaiting_native_check());
         REQUIRE(q.change.leaving(true));
@@ -1775,6 +1777,7 @@ void forecast_cadence() {
 
 void temporal_views(Image image, int aa) {
     using namespace uevr::quadview::temporal;
+    const bool legacy = image == Image::shipping427;
     const bool newer = image == Image::shipping532;
     EngineAdapter a{};
     a.image=image;
@@ -1787,29 +1790,55 @@ void temporal_views(Image image, int aa) {
     a.temporal_cut=newer ? 0x1aac : 0x19ac;
     a.temporal_jitter=newer ? 0x1610 : 0x1510;
     a.indexed_sites.percentage_table=0x200;
+    if (legacy) {
+        a.screen_percentage=0xb0;
+        a.family_offset=0;
+        a.state_offset=8;
+        a.pass_offset=0xaf0;
+        a.unconstrained_offset=0x268;
+        a.constrained_offset=0x258;
+        a.temporal_cut=0xd90;
+        a.temporal_jitter=0xc18;
+        a.indexed_sites={};
+        a.legacy_optics=true;
+        REQUIRE(!a.temporal_capable());
+        a.legacy_percentage_table=0x200;
+        REQUIRE(a.temporal_capable());
+        REQUIRE(!(temporal::Config{&a,4,0x100000}.supported())); // No TSR on UE4.
+    }
     const temporal::Config config{&a,aa,0x100000};
     alignas(8) std::array<uint8_t,0x140> owner{};
     alignas(8) std::array<std::array<uint8_t,0x2600>,4> views{};
     std::array<uintptr_t,4> ptrs{};
     const uintptr_t family = reinterpret_cast<uintptr_t>(owner.data());
-    indexed::FixedDriver driver{config.image+0x200,family,1.f,1.f};
+    struct TestDriver {
+        indexed::FixedDriver base;
+        uint8_t post;
+    } saved{{config.image+0x200,family,1.f,1.f},uint8_t(legacy)};
+    auto& driver = saved.base;
     const auto set = [](auto& bytes, size_t offset, auto value) {
         REQUIRE(offset+sizeof(value)<=bytes.size());
         std::memcpy(bytes.data()+offset,&value,sizeof(value));
     };
-    set(owner,8,ptrs.data());
-    set(owner,16,4);
-    set(owner,20,4);
-    set(owner,a.screen_percentage,&driver);
-    set(owner,a.pair_layout().secondary_fraction,1.f);
+    const size_t list = legacy ? 0 : 8;
+    const size_t resolve = legacy ? shipping427::aa_offset : a.pair_layout().resolve;
+    const size_t secondary = legacy ? 0xa4 : a.pair_layout().secondary_fraction;
+    set(owner,list,ptrs.data());
+    set(owner,list+8,4);
+    set(owner,list+12,4);
+    set(owner,a.screen_percentage,&saved);
+    set(owner,secondary,1.f);
     Layout previous{}, layout{1,22,33,44,55,{11,12,13,14}};
     for (int i=0;i<4;++i) {
         auto& v=views[i];
         ptrs[i]=reinterpret_cast<uintptr_t>(v.data());
         set(v,a.family_offset,family);
         set(v,a.state_offset,layout.states[i]);
-        set(v,a.pass_offset,indexed::ViewIdentity{1+(i&1),i,i&~1});
-        set(v,a.pair_layout().resolve,indexed::Resolve{uint32_t(aa),aa==4 ? 1u : 0u});
+        if (legacy) {
+            set(v,a.pass_offset,i+1);
+            set(v,0x13b8,100.f);
+        } else { set(v,a.pass_offset,indexed::ViewIdentity{1+(i&1),i,i&~1}); }
+        set(v,resolve,indexed::Resolve{uint32_t(aa),aa==4 ? 1u : 0u});
         const std::array<int,4> tile{i*64,0,(i+1)*64,64};
         set(v,a.unconstrained_offset,tile);
         set(v,a.constrained_offset,tile);
@@ -1851,9 +1880,42 @@ void temporal_views(Image image, int aa) {
     views[3][a.temporal_cut+14]=1;
     REQUIRE(!renderer(config,family).count);
     views[3][a.temporal_cut+14]=0;
-    set(views[3],a.pair_layout().resolve,indexed::Resolve{2,1});
+    if (legacy) {
+        set(views[2],a.pass_offset,1);
+        REQUIRE(!renderer(config,family).count);
+        set(views[2],a.pass_offset,3);
+        set(views[3],0x13b8,66.67f);
+        REQUIRE(!renderer(config,family).count);
+        saved.post=0;
+        REQUIRE(renderer(config,family).count==4);
+        saved.post=2;
+        REQUIRE(!renderer(config,family).count);
+        saved.post=1;
+        set(views[3],0x13b8,100.f);
+        // 100% with a vendor interface still isn't built-in TAA.
+        set(owner,a.screen_percentage+8,uintptr_t{1});
+        set(views[3],resolve,indexed::Resolve{2,1});
+        REQUIRE(!renderer(config,family).count);
+        driver.fraction=driver.upper=0.667f;
+        REQUIRE(!renderer(config,family).count);
+        set(owner,a.screen_percentage+8,uintptr_t{});
+        set(views[3],resolve,indexed::Resolve{2,0});
+        REQUIRE(!renderer(config,family).count);
+        driver.fraction=driver.upper=1.f;
+        ++driver.table;
+        REQUIRE(!renderer(config,family).count);
+        --driver.table;
+        ++driver.family;
+        REQUIRE(!renderer(config,family).count);
+        --driver.family;
+        set(owner,secondary,0.8f);
+        REQUIRE(!renderer(config,family).count);
+        set(owner,secondary,1.f);
+        REQUIRE(renderer(config,family).count==4);
+    }
+    set(views[3],resolve,indexed::Resolve{2,1});
     REQUIRE(!renderer(config,family).count);
-    set(owner,16,2);
+    set(owner,list+8,2);
     REQUIRE(renderer(config,family).count==2);
     views=untouched;
     layout.epoch=0;
@@ -1863,6 +1925,7 @@ void temporal_views(Image image, int aa) {
 
 void temporal_contracts() {
     using namespace uevr::quadview::temporal;
+    temporal_views(Image::shipping427,2);
     for (const auto image : {Image::shipping52,Image::shipping532}) {
         temporal_views(image,2);
         temporal_views(image,4);
@@ -2022,6 +2085,40 @@ void frame_journal() {
     REQUIRE(!recovery.failed(true,false,499+Recovery::budget));
     REQUIRE(recovery.failed(true,false,500+Recovery::budget));
     REQUIRE(!recovery.failed(true,true,600+Recovery::budget) && !recovery.first_miss);
+    {
+        // A long stall between two otherwise complete renders, not a
+        // startup exception or a rolling timeout for missing images.
+        const LateRender first{7,3,80,2476,100}, second{7,3,81,2477,200};
+        constexpr XrTime a = 1'500'000'000, b = 2'218'000'000;
+        Recovery load{};
+        for (unsigned i=0;i<Recovery::limit;++i) {
+            REQUIRE(!load.load_candidate() && !load.failed(true,true,i+1));
+        }
+        REQUIRE(load.load_candidate());
+        REQUIRE(!load.failed(true,false,a,false,false,&first));
+        for (unsigned i=0;i<7;++i) {
+            auto fail = load;
+            auto other = second;
+            switch (i) {
+            case 0: ++other.epoch; break;
+            case 1: ++other.storage; break;
+            case 2: --other.serial; break;
+            case 3: ++other.frame; break;
+            case 4: other.time=first.time; break;
+            case 5: other={}; break;
+            default: break;
+            }
+            REQUIRE(fail.failed(true,false,i==6 ? a+2'000'000'001 : b,false,false,&other));
+        }
+        REQUIRE(!load.failed(true,false,b,false,false,&second));
+        REQUIRE(load.final_attempt && !load.load_candidate() && load.first_miss==a);
+        auto exhausted=load;
+        REQUIRE(exhausted.failed(true,false,b+1));
+        REQUIRE(exhausted.failed(true,false,a-1));
+        REQUIRE(!load.failed(true,true,b+1) && !load.final_attempt);
+        REQUIRE(!load.failed(true,false,b+2,false,false,&first));
+        REQUIRE(load.failed(true,false,b+2+Recovery::budget,false,false,&second));
+    }
     REQUIRE(!recovery.failed(true,false,INT64_MAX));
     REQUIRE(!recovery.failed(true,false,INT64_MIN));
     REQUIRE(!recovery.failed(false,false,INT64_MAX) && !recovery.first_miss);
@@ -2134,13 +2231,20 @@ void frame_journal() {
         // Late prediction before acquiring an XR image. Only the display
         // can use this exact render echo, and only once.
         const auto desktop = [&] { return journal.desktop_only(s.epoch,s.frame,s.time,s.space); };
-        REQUIRE(publish() && !desktop().epoch && echo());
-        REQUIRE(!journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,false,&mirror));
+        LateRender late{};
+        const auto missed = [&] {
+            REQUIRE(!journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,false,&mirror,nullptr,nullptr,0,&late));
+            REQUIRE(!mirror.epoch);
+            return late.epoch != 0;
+        };
+        REQUIRE(publish() && !desktop().epoch && !missed() && echo());
+        REQUIRE(missed() && late.frame == s.frame && late.time == s.time && late.serial == s.serial);
         REQUIRE(!journal.desktop_only(s.epoch+1,s.frame,s.time,s.space).epoch);
         REQUIRE(!journal.desktop_only(s.epoch,s.frame+1,s.time,s.space).epoch);
         REQUIRE(!journal.desktop_only(s.epoch,s.frame,s.time+1,s.space).epoch);
         REQUIRE(!journal.desktop_only(s.epoch,s.frame,s.time,XR_NULL_HANDLE).epoch);
         auto screen = desktop();
+        REQUIRE(!missed()); // The desktop consumed the ticket already.
         REQUIRE(screen.epoch == s.epoch && screen.frame == s.frame && screen.eye(s.epoch,target,0));
         screen.movie_revision = 2;
         REQUIRE(!screen.eye(s.epoch,target,0) && !screen.blend(1,screen.wide[1]));

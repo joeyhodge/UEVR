@@ -243,6 +243,19 @@ struct Ready {
 
 enum class ViewUpdate { none, applied, unchanged, invalid, no_space, busy };
 
+// A timing miss may prove renderer progress, never ownership of an XR image.
+struct LateRender {
+    uint64_t epoch{}, storage{}, serial{};
+    uint32_t frame{};
+    XrTime time{};
+
+    bool follows(const LateRender& prior) const {
+        return epoch && epoch == prior.epoch && storage && storage == prior.storage &&
+            prior.serial && serial > prior.serial && frame == prior.frame + 1u &&
+            prior.time > 0 && time > prior.time;
+    }
+};
+
 // One writer per stage. Never hold the journal lock across XR, UE or D3D calls.
 // A late callback cannot resurrect a retired frame or relabel a different image.
 class Journal {
@@ -495,18 +508,28 @@ public:
 
     bool consume(Projection& out, uint64_t epoch, uint32_t frame, XrTime predicted,
                  XrSpace space, XrSwapchain chain, bool should_render, DesktopMirror* mirror = nullptr,
-                 bool* startup_echo = nullptr, bool* planar_echo = nullptr, XrTime confirmed_at = 0) {
+                 bool* startup_echo = nullptr, bool* planar_echo = nullptr, XrTime confirmed_at = 0,
+                 LateRender* late = nullptr) {
         if (mirror) { *mirror = {}; }
         if (planar_echo) { *planar_echo = false; }
         std::scoped_lock lock{m_lock};
         // Progress only, not permission to submit: a proven four-view render
         // can miss the pose window while pipelines are being created.
-        if (startup_echo) {
+        if (startup_echo || late) {
             const auto& slot = m_frames[frame % m_frames.size()];
-            *startup_echo = epoch && slot.sample.epoch == epoch && slot.sample.frame == frame &&
+            const bool complete = epoch && slot.sample.epoch == epoch && slot.sample.frame == frame &&
                 slot.sample.time == predicted && slot.sample.space == space && slot.storage == m_storage &&
                 slot.rendered && !slot.observed.bad && slot.observed.mask == 15;
-            if (planar_echo) { *planar_echo = *startup_echo && slot.planar_copies; }
+            if (startup_echo) { *startup_echo = complete; }
+            if (planar_echo) { *planar_echo = complete && slot.planar_copies; }
+            if (late) {
+                *late = {};
+                if (complete && !should_render && !confirmed_at && chain && space && !m_pending && !m_ready &&
+                    !slot.linked.enabled() && slot.target == m_target && slot.target.eligible() &&
+                    slot.sample.serial > m_claimed && predicted > m_last_sample) {
+                    *late = {epoch,slot.storage,slot.sample.serial,frame,predicted};
+                }
+            }
         }
         out.layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         const auto ready = m_ready;
@@ -592,6 +615,10 @@ struct Recovery {
     XrTime first_miss{};
     bool startup_complete{};
     bool cold_planar{};
+    LateRender first_late{};
+    uint8_t warm_frames{};
+    bool final_attempt{};
+    bool load_candidate() const { return warm_frames == limit && consecutive < 2; }
     // A success between late frames resets the consecutive timeout, allowing
     // visible blinking indefinitely. Count only proved timing misses after
     // the first projection, not a hidden frame, a movie, or missing resources.
@@ -613,8 +640,12 @@ struct Recovery {
         return previous && overloaded;
     }
     // Tick only after retiring a begun frame. Paused/hidden frames don't count.
-    bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false) {
+    bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false,
+                const LateRender* late_render = nullptr) {
         if (submitted || !visible) {
+            if (!visible) { warm_frames = 0; }
+            else if (warm_frames < limit) { ++warm_frames; }
+            final_attempt = false;
             consecutive = 0;
             first_miss = 0;
             cold_planar = false;
@@ -623,7 +654,8 @@ struct Recovery {
         }
         if (!first_miss && predicted > 0) { first_miss = predicted; }
         if (consecutive < limit) { ++consecutive; }
-        if (consecutive >= limit) { return true; }
+        if (consecutive >= limit || final_attempt) { return true; }
+        if (consecutive == 1) { first_late = late_render ? *late_render : LateRender{}; }
         // First-use planar PSOs can stall a proved four-view render across
         // the first deadline. Spend the same two startup budgets measured
         // from the ORIGINAL miss. Never refresh the clock on this path.
@@ -632,7 +664,18 @@ struct Recovery {
             startup_complete = true;
         }
         if (first_miss > 0 && predicted >= first_miss &&
-            predicted - first_miss >= (cold_planar ? 2*budget : budget)) { return true; }
+            predicted - first_miss >= (cold_planar ? 2*budget : budget)) {
+            // A level load can exhaust the clock between just two complete
+            // but late renders. Allow ONE fresh attempt; never restart the
+            // clock, extend a third miss, or authorize either old pose.
+            if (consecutive == 2 && warm_frames == limit && startup_complete && !cold_planar && late_render &&
+                predicted - first_miss <= 2'000'000'000 && late_render->follows(first_late)) {
+                final_attempt = true;
+                warm_frames = 0;
+                return false;
+            }
+            return true;
+        }
         // The replacement viewport first has to prove a Native pair. Only
         // the first matching four-view echo can restart the clock, never
         // after timeout, and never reset the hard visible-frame limit.
@@ -715,6 +758,7 @@ struct Session {
     XrSystemId prepared_system{};
     bool shared_exposure{}; // immutable after publication
     bool linked52{}; // immutable; only with a verified UE5.2 builder
+    bool legacy427{}; // immutable; verified one-based four-pass renderer
     temporal::Config temporal_config{};
     temporal::Layout last_layout{}; // game thread only
     Journal journal{};
@@ -742,7 +786,7 @@ struct Session {
         // A menu can pass the pilot and then change the renderer settings
         // on level load. Only a new Draw and a new submission may authorize
         // the switch. Do not call engine CVar getters under XR locks.
-        if (recheck_native) { verified_pair.retire(); }
+        if (recheck_native || temporal_config.enabled()) { verified_pair.retire(); }
         return change.request(true);
     }
     bool awaiting_native_check() {

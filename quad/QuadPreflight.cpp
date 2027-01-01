@@ -4,6 +4,7 @@
 #include "QuadLink52.hpp"
 #include "Quad532.hpp"
 #include "Quad57.hpp"
+#include "Quad427.hpp"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -72,8 +73,6 @@ public:
 bool review(const wchar_t* path) {
     DiskImage file;
     if (!file.open(path)) { return false; }
-    const auto pe = unwind::layout(file.base,file.size,file);
-    if (!pe) { return false; }
     DWORD unused{};
     const auto n = GetFileVersionInfoSizeW(path,&unused);
     if (!n || n > 4*1024*1024) { return false; }
@@ -85,7 +84,20 @@ bool review(const wchar_t* path) {
     VS_FIXEDFILEINFO info{};
     std::memcpy(&info,data,sizeof(info));
     const unsigned major=HIWORD(info.dwFileVersionMS), minor=LOWORD(info.dwFileVersionMS), patch=HIWORD(info.dwFileVersionLS);
-    if (info.dwSignature != VS_FFI_SIGNATURE || major != 5 || minor > 7) { return false; }
+    if (info.dwSignature != VS_FFI_SIGNATURE) { return false; }
+    const bool product = shipping427::product_metadata(major);
+    if (product || version_matches(Image::shipping427,major,minor,patch)) {
+        const auto a = shipping427::discover(file.base,file.size,file,product ?
+            unwind::Sections::primary_image : unwind::Sections::standard);
+        if (!a) { std::puts("No verified 4.27.2 image. Stay in Native."); return !product; }
+        std::printf("4.27.2 static base matched. Still requires live Native proof.\n"
+                    "  TAA and exposure         %s\n  TAA history and driver   %s\n",
+                    a->legacy_optics ? "matched" : "unverified", a->temporal_capable() ? "matched" : "unverified");
+        return true;
+    }
+    if (major != 5 || minor > 7) { return false; }
+    const auto pe = unwind::layout(file.base,file.size,file);
+    if (!pe) { return false; }
     const auto spec = indexed::requirements(minor);
     std::printf("UE5.%u.%u - offline only; not gameplay verification\n", minor,patch);
     if (spec.builder == indexed::Construction::single) {
@@ -175,7 +187,7 @@ int wmain(int argc, wchar_t** argv) {
     for (int i=1;i<argc;++i) {
         std::printf("[%d] ",i);
         if (!review(argv[i])) {
-            std::puts("Unreadable, ambiguous or unsupported UE5.0-5.7 image. Stay in Native.");
+            std::puts("Unreadable, ambiguous or unsupported 4.27.2 / UE5.0-5.7 image. Stay in Native.");
             ++failures;
         }
     }

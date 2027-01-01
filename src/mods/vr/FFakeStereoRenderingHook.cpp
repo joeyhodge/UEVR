@@ -243,8 +243,13 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             }
             if (fields.legacy_optics) {
                 shipping427::Resolve resolved{};
-                if (!memory.load(view + shipping427::aa_offset, resolved) || !resolved.accepts(draw.requested_aa) ||
-                    (i && resolved != draw.resolved)) { return false; }
+                if (!memory.load(view + shipping427::aa_offset, resolved)) { return false; }
+                if (!resolved.accepts(draw.requested_aa) ||
+                    (draw.session->temporal_config.enabled() && resolved.aa != draw.session->temporal_config.aa) ||
+                    (i && resolved != draw.resolved)) {
+                    draw.rejection = "Quad: UE4 AA or resolution method changed; disable upscaling and DLAA";
+                    return false;
+                }
                 draw.resolved = resolved;
                 if (draw.session->shared_exposure &&
                     !memory.load(view + shipping427::exposure_owner, draw.legacy_owners[i])) { return false; }
@@ -23278,7 +23283,8 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             }
             bool shared{};
             if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.requested_aa, !(pair_ticket & 1u))) { return reason; }
-            if (adapter->indexed_pairs() && quad::temporal::mode(draw.requested_aa) != session->temporal_config.aa) {
+            if ((adapter->indexed_pairs() || adapter->temporal_capable()) &&
+                quad::temporal::mode(draw.requested_aa) != session->temporal_config.aa) {
                 return "Native: temporal AA method changed; restart the Quad pilot";
             }
             draw.native_ticket = pair_ticket;
@@ -30167,7 +30173,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 // In linked mode all four are proved just before the scoped split.
                 if (draw->focus_source ? draw->wide_source != reinterpret_cast<uintptr_t>(&view_family)
                                        : !quad::verify_source_views(view_family, *draw)) {
-                    return "View identities, histories or rectangles did not match";
+                    return draw->rejection ? draw->rejection : "View identities, histories or rectangles did not match";
                 }
                 uevr::ue58_native::Interfaces interfaces{};
                 const auto driver = reinterpret_cast<uintptr_t>(&view_family) + draw->adapter->screen_percentage;
@@ -30178,6 +30184,9 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     std::copy(slots.begin(),slots.end(),interfaces.begin());
                 } else if (!safe_read_value(driver,interfaces)) { return "Screen percentage unavailable"; }
                 if (!interfaces[0] || !uevr::ue58_native::fresh_interfaces(interfaces)) {
+                    if (draw->adapter->legacy_passes() && interfaces[1]) {
+                        return "Quad: custom temporal upscaler detected; disable DLSS, DLAA or FSR";
+                    }
                     return "Unverified screen percentage or upscaler interface";
                 }
                 if (draw->adapter->indexed_pairs() &&
