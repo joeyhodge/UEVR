@@ -1,0 +1,71 @@
+#pragma once
+#include "QuadEngine.hpp"
+
+namespace uevr::quadview::shipping52 {
+constexpr bool aligned(uintptr_t address, uintptr_t last) {
+    return address >= 0x10000 && address % alignof(uintptr_t) == 0 &&
+        address <= UINTPTR_MAX - last - sizeof(uintptr_t);
+}
+
+// ULocalPlayer subclasses may replace either virtual. Check the actual player
+// before allowing Draw to ask it for more than two views.
+template<class Read>
+bool player(const EngineAdapter::Shipping52& sites, uintptr_t base, uintptr_t object, Read&& read) {
+    struct Slots { uintptr_t init{}, calc{}; } slots{};
+    uintptr_t table{};
+    return base && sites.init && sites.calc && aligned(object,0xdc) && read(object,table) &&
+        aligned(table,0x2e0) && read(table+0x2d8,slots) &&
+        slots.init == base+sites.init && slots.calc == base+sites.calc;
+}
+
+template<class Read>
+bool history(const LocalStates& states, unsigned index, uintptr_t expected, Read&& read) {
+    uintptr_t actual{};
+    return index < 4 && expected && aligned(states.data,3*0x38+8) &&
+        read(states.data+index*0x38+8,actual) && actual == expected;
+}
+
+// UE5.2 FOpenXRHMD uses a primary/secondary pair per resolution. Let
+// FSceneView assign the exposure readers. Never edit a renderer-owned state.
+using indexed::primary_index;
+using indexed::ViewIdentity;
+struct Resolve {
+    uint32_t aa{}, method{};
+    constexpr bool spatial() const { return aa <= 1 && method == 0; }
+};
+static_assert(sizeof(Resolve) == 8);
+
+// An unscaled output rect alone does not prove that every intermediate
+// screen pass sampled the same tile. Check the real driver as well as the CVar.
+struct FixedDriver {
+    uintptr_t table{}, family{};
+    float fraction{}, upper{};
+};
+static_assert(sizeof(FixedDriver) == 24);
+
+template<class Read>
+bool fixed_output(const EngineAdapter::Shipping52& sites, uintptr_t base, uintptr_t family,
+                  uintptr_t driver, Read&& read) {
+    FixedDriver data{};
+    float secondary{};
+    return base && sites.percentage_table && aligned(family,0xc8) && aligned(driver,16) &&
+        read(driver,data) && data.table > base && data.table-base == sites.percentage_table &&
+        data.family == family && data.fraction == 1.f && data.upper == 1.f &&
+        read(family+0xc8,secondary) && secondary == 1.f;
+}
+
+// In 5.2 TrackedAccess is a scalar ERHIAccess, not an access/pipelines pair.
+// Require both SRV bits alone, and the direct FD3D12Resource owner, not a
+// texture reference, fallback image, or the DXGI back buffer.
+template<class Read>
+bool scene(const EngineAdapter::Shipping52& sites, uintptr_t base, uintptr_t texture, uintptr_t table,
+           uintptr_t resource, Read&& read) {
+    uint32_t access{};
+    uintptr_t getter{}, owner{}, native{};
+    return base && sites.texture_table && sites.texture_getter && table == base+sites.texture_table &&
+        aligned(table,0x20) && aligned(texture,0xb8) && aligned(resource,0) &&
+        read(table+0x20,getter) && getter == base+sites.texture_getter &&
+        read(texture+0x18,access) && access == 0x30 &&
+        read(texture+0xb8,owner) && aligned(owner,0x20) && read(owner+0x20,native) && native == resource;
+}
+} // namespace uevr::quadview::shipping52

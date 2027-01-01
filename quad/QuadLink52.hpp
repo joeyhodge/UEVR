@@ -1,0 +1,154 @@
+#pragma once
+#include "Quad52.hpp"
+#include "Quad52Live.hpp"
+#include "QuadLinkCommon.hpp"
+
+namespace uevr::quadview::linked52 {
+struct Sites {
+    uintptr_t build{}, caller{}, context{}, family{}, copy{}, destroy{}, fork{}, deferred{}, info{};
+};
+
+struct Flags {
+    uint8_t additional{}, realtime{}, defer_clear{}, resolve{}, fork_gpu{}, copy_gpu{};
+    uint8_t multiple{}, first{}, textures{}, info{};
+    constexpr bool accepts(bool linked, bool focus, bool copy) const {
+        return (!focus || linked) && additional == uint8_t(focus) && realtime == 1 && !defer_clear && resolve == 1 &&
+            !fork_gpu && !copy_gpu && multiple == uint8_t(linked) && first == uint8_t(!focus) &&
+            !textures && info == uint8_t(copy);
+    }
+};
+static_assert(sizeof(Flags)==10);
+
+// Called only after verifying both private arrays and the four original
+// identities. Views 2/3 keep their actual histories, projection and exposure.
+// Only their family-local indices and owner need rebasing for construction.
+class PairScope {
+    uintptr_t wide;
+    std::array<uintptr_t,2> views;
+public:
+    PairScope(uintptr_t source, uintptr_t focus, uintptr_t pointers, const std::array<uintptr_t,4>& original)
+        : wide(source), views{original[2],original[3]} {
+        using linked_detail::assign;
+        assign(pointers,views);
+        assign(focus+16,int32_t{2});
+        assign(focus+0x88,uint8_t{1}); // ScreenPass: load the existing wide color.
+        assign(focus+0x8e,uint8_t{1});
+        assign(focus+0x8f,uint8_t{0});
+        for (int i=0;i<2;++i) {
+            assign(views[i]+0x10,focus);
+            assign(views[i]+0x13a4,int32_t{i});
+            assign(views[i]+0x13a8,int32_t{0});
+        }
+        assign(wide+0x8e,uint8_t{1});
+        assign(wide+16,int32_t{2});
+    }
+    PairScope(const PairScope&)=delete;
+    PairScope& operator=(const PairScope&)=delete;
+    ~PairScope() {
+        using linked_detail::assign;
+        for (int i=0;i<2;++i) {
+            assign(views[i]+0x10,wide);
+            assign(views[i]+0x13a4,int32_t{i+2});
+            assign(views[i]+0x13a8,int32_t{2});
+        }
+        assign(wide+0x8e,uint8_t{0});
+        assign(wide+16,int32_t{4});
+    }
+};
+
+// BeginRenderingViewFamilies has already run all GT view extensions in 5.2.
+// Its static CreateSceneRenderers takes (array view, hit consumer, out array),
+// NOT the linked builder ABI used by 5.7. Walk the single-family caller all
+// the way to the real family copy, fork and non-owning destructor.
+template<class Read>
+std::optional<Sites> discover(const EngineAdapter& a, uintptr_t base, size_t size, Read&& read) {
+    using image_contract::witness;
+    if (a.image != Image::shipping52 || a.count_return_rva <= 0x777 || a.screen_percentage != 0xf0 ||
+        a.family_offset != 0x10 || a.state_offset != 0x18 || a.pass_offset != 0x13a0 ||
+        a.eye_offset != 0x13a4 || a.exposure_offset != 0x2450 || !a.ue52.percentage_table) { return {}; }
+    const auto pe = unwind::layout(base,size,read);
+    if (!pe) { return {}; }
+    const auto code = [&](uintptr_t r, auto& value) {
+        return pe->code.covers(r,sizeof(value)) && read(base+r,&value,sizeof(value));
+    };
+    const auto relative = [&](uintptr_t field) -> uintptr_t {
+        int32_t displacement{};
+        if (!code(field,displacement)) { return 0; }
+        const auto address = int64_t(field)+4+displacement;
+        return address > 0 && address < int64_t(size) ? uintptr_t(address) : 0;
+    };
+    const auto method = [&](uintptr_t slot) -> uintptr_t {
+        uintptr_t address{};
+        return !(slot%8) && pe->constants.covers(slot,8) && read(base+slot,&address,8) &&
+            address > base && pe->code.covers(address-base,1) ? address-base : 0;
+    };
+    uintptr_t plural{};
+    if (!unwind::visit(base,*pe,read,[&](uint32_t r,uint32_t n) {
+        if (n != 0x35 || !witness(code,r,{0x4c,0x89,0x44,0x24,0x18,0x48,0x83,0xec,0x38,0xc7,0x44,0x24,0x28,1,0,0,0,
+            0x48,0x8d,0x44,0x24,0x50,0x48,0x89,0x44,0x24,0x20,0x4c,0x8d,0x44,0x24,0x20,
+            0x0f,0x28,0x44,0x24,0x20,0x66,0x0f,0x7f,0x44,0x24,0x20,0xe8})) { return true; }
+        const auto p = relative(r+0x2c);
+        if (!pe->code.covers(p,0x38b) || !witness(code,p+0x33c,{0x48,0x8b,0x44,0x24,0x40,0x4c,0x8d,0x44,0x24,0x30,
+            0x89,0x55,0xb8,0x48,0x8d,0x4d,0xc0,0x48,0x8b,0x55,0x68,0x48,0x89,0x45,0xb0,0x0f,0x28,0x45,0xb0,
+            0x66,0x0f,0x7f,0x45,0xc0,0x48,0x8b,0x52,0x60,0xe8})) { return true; }
+        if (plural) { return false; }
+        plural = p;
+        return true;
+    }) || !plural || !witness(code,plural+0x36f,{0x44,0x8b,0xef,0x4c,0x63,0x7c,0x24,0x38,0x39,0xbe,0x30,0x24,0,0,
+        0x7e,0x59,0x48,0x8b,0x4c,0x24,0x30,0x4c,0x8b,0xe7,0x4e,0x8d,0x34,0xf9})) { return {}; }
+    const auto build = relative(plural+0x363);
+    if (!witness(code,build,{0x40,0x53,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x70,0x48,0x63,0x79,8,
+            0x49,0x8b,0xd8,0x4c,0x8b,0xfa,0x4c,0x8b,0xf1}) ||
+        !witness(code,build+0x90,{0x49,0x8b,0x3e,0x49,0x83,0xfd,1,0x75,0x22,0xb9,0xe0,0xf,0,0,0xe8}) ||
+        !witness(code,build+0xa8,{0x4d,0x8b,0xc7,0x48,0x8b,0xd7,0x48,0x8b,0xc8,0xe8}) ||
+        !witness(code,build+0x11a,{0x88,0x88,0x4c,0xa,0,0,0xf,0x94,0xc1}) ||
+        !witness(code,build+0x12d,{0x49,0x83,0xc6,8,0x48,0x83,0xac,0x24,0xb8,0,0,0,1,0x48,0x8b,0x44,0xc2,0xf8,
+            0x88,0x88,0x4d,0xa,0,0})) { return {}; }
+    const auto deferred = relative(build+0xb2);
+    const auto renderer = relative(deferred+0x1c);
+    const auto renderer_table = relative(deferred+0x27);
+    const auto info = relative(renderer+0x58);
+    if (!witness(code,deferred+0x18,{0x4c,0x8b,0xf1,0xe8}) ||
+        !witness(code,deferred+0x20,{0x49,0x8b,0x4e,0x18,0x48,0x8d,5}) ||
+        !method(renderer_table) || !method(info) ||
+        !witness(code,renderer+0x32,{0x4c,0x8b,0xea,0x48,0x8b,0x4a,0x28,0x48,0x8b,1,0xff,0x90,0x40,3,0,0,
+            0x4c,0x8d,0x66,0x20,0x49,0x8b,0xd5,0x49,0x8b,0xcc,0x48,0x89,0x46,0x18,0xe8}) ||
+        !witness(code,renderer+0x55,{0x48,0x8d,5}) ||
+        !witness(code,renderer+0x403,{0x48,0x69,0xfb,0xb0,0xb6,0,0,0x49,3,0x3e,0x48,0x8b,0xcf,0xe8}) ||
+        !witness(code,renderer+0x44b,{0x4c,0x89,0x67,0x10}) ||
+        !witness(code,renderer+0x79b,{0x4c,0x89,0xbe,0x10,1,0,0,0x49,0x8b,0xd4,0x49,0x8b,0x8d,0xf0,0,0,0,
+            0x48,0x8b,1,0xff,0x50,0x18,0x48,0x89,0x86,0x10,1,0,0})) { return {}; }
+    const auto draw = a.count_return_rva-0x777;
+    const auto context = relative(draw+0x23b);
+    const auto copy = relative(renderer+0x51);
+    const auto family = relative(copy+0x1e);
+    const auto destroy = method(family);
+    const auto dtor = relative(destroy+16);
+    if (!witness(code,draw+0x221,{0x48,0x8d,0x8d,0x20,3,0,0,0x83,0x48,0x6c,2,0xe8}) ||
+        !witness(code,draw+0x238,{0x48,0x8d,5}) || !witness(code,draw+0x23f,{0x48,0x89,0x85,0x20,3,0,0}) ||
+        !witness(code,relative(draw+0x22d)+0xc6,{0xc7,0x87,0x8c,0,0,0,0,0,0,1,0x88,0x87,0x8b,0,0,0}) ||
+        !method(context) || method(context)==destroy || !destroy || relative(dtor+9)!=family ||
+        !witness(code,copy,{0x48,0x89,0x5c,0x24,8,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,0x74,0x24,0x18}) ||
+        !witness(code,copy+0x1b,{0x48,0x8d,5}) ||
+        !witness(code,copy+0x2f,{0x48,0x63,0x6a,0x10,0x4c,0x8b,0x72,8,0x89,0x69,0x10}) ||
+        !witness(code,copy+0x73,{0x48,0x8b,0x47,0x20,0x48,0x89,0x43,0x20,0x48,0x8b,0x47,0x28,0x48,0x89,0x43,0x28}) ||
+        !witness(code,copy+0x358,{0x0f,0xb6,0x87,0x22,1,0,0,0x88,0x83,0x22,1,0,0,0x48,0x8b,0xc3}) ||
+        !witness(code,destroy,{0x48,0x89,0x5c,0x24,8,0x57,0x48,0x83,0xec,0x20,0x8b,0xda,0x48,0x8b,0xf9,0xe8}) ||
+        !witness(code,destroy+20,{0xf6,0xc3,1,0x74,0xd,0xba,0x28,1,0,0}) ||
+        !witness(code,dtor,{0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8d,5}) ||
+        !witness(code,dtor+13,{0x48,0x8b,0xd9,0x48,0x89,1,0x48,0x8b,0x89,0xf0,0,0,0})) { return {}; }
+    for (unsigned i=0;i<8;++i) {
+        const auto flag = uint8_t(0x88+i);
+        if (!witness(code,copy+0xbe+13*i,{0xf,0xb6,0x87,flag,0,0,0,0x88,0x83,flag,0,0,0})) { return {}; }
+    }
+    for (unsigned i=0;i<4;++i) {
+        const auto lo = uint8_t(0xf0+i*8), hi = uint8_t(i>=2);
+        if (!witness(code,copy+0x28f+14*i,{0x48,0x8b,0x87,lo,hi,0,0,0x48,0x89,0x83,lo,hi,0,0})) { return {}; }
+    }
+    const auto fork = method(a.ue52.percentage_table+24);
+    if (!witness(code,fork,{0x48,0x89,0x5c,0x24,8,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9,0x48,0x8b,0xfa,
+        0xb9,0x18,0,0,0,0xe8}) || relative(fork+0x27)!=a.ue52.percentage_table) { return {}; }
+    return Sites{base+build,base+plural+0x367,base+context,base+family,base+copy,base+destroy,
+        base+fork,base+renderer_table,base+info};
+}
+} // namespace uevr::quadview::linked52

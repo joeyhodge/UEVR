@@ -180,6 +180,7 @@
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include <QuadDraw.hpp>
 #include <Quad427Storage.hpp>
+#include <Quad52Live.hpp>
 #endif
 #include <tracy/Tracy.hpp>
 
@@ -203,9 +204,10 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
     if (!sdk::FSceneViewFamily::validate_views(&family, views) || views->count != count) { return false; }
     const auto memory = sdk::discovery::process_memory();
     auto& histories = draw.histories;
-    if (fields.legacy_passes()) {
+    const bool indexed52 = fields.image == quad::Image::shipping52;
+    if (fields.legacy_passes() || indexed52) {
         quad::LocalStates states{};
-        if (!memory.load(draw.player+0xa8, states) || !states.room_for_four() ||
+        if (!memory.load(draw.player+(indexed52 ? 0xd0 : 0xa8), states) || !states.room_for_four() ||
             states.data != draw.local_states.data || states.capacity != draw.local_states.capacity ||
             states.count != (std::max)(count,draw.local_states.count)) { return false; }
     }
@@ -217,9 +219,17 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
         int32_t pass{}, index{};
         if (!view || !memory.load(view + fields.family_offset, owner) || owner != reinterpret_cast<uintptr_t>(&family) ||
             !memory.load(view + fields.state_offset, histories[i]) || !histories[i] ||
-            !memory.load(histories[i], state_vtable) || !state_vtable ||
-            !memory.load(view + fields.pass_offset, pass)) { return false; }
-        if (fields.legacy_passes()) {
+            !memory.load(histories[i], state_vtable) || !state_vtable) { return false; }
+        if (!indexed52 && !memory.load(view + fields.pass_offset, pass)) { return false; }
+        if (indexed52) {
+            shipping52::ViewIdentity identity{};
+            shipping52::Resolve resolve{};
+            if (!memory.load(view+fields.pass_offset,identity) || !identity.matches(i) ||
+                !memory.load(view+0x23e0,resolve) || !resolve.spatial() ||
+                !shipping52::history(draw.local_states, i, histories[i],
+                    [&](uintptr_t p, auto& dst) { return memory.load(p,dst); })) { return false; }
+            index = identity.index;
+        } else if (fields.legacy_passes()) {
             uintptr_t local{};
             index = draw.ordinal(pass);
             if (index != i || !memory.load(draw.local_states.data+0x28*i+8,local) || local != histories[i]) {
@@ -241,8 +251,8 @@ bool uevr::quadview::verify_source_views(sdk::FSceneViewFamily& family, Draw& dr
             if (!memory.load(view + fields.exposure_offset, exposure)) { return false; }
             if (i == 0) { adaptation = exposure != 0; }
             const bool shared = draw.session->shared_exposure;
-            if (shared && (!adaptation || !draw.exposure.matches(owner, count, i, view, histories[i]))) { return false; }
-            const int source = draw.building() && !shared ? i : 0;
+            if (shared && (!adaptation || (!indexed52 && !draw.exposure.matches(owner, count, i, view, histories[i])))) { return false; }
+            const int source = indexed52 ? shipping52::primary_index(i) : (draw.building() && !shared ? i : 0);
             if (!quad::exposure_matches(adaptation, histories[source], exposure)) { return false; }
         }
         if (draw.building()) {
@@ -23085,7 +23095,8 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             bool shared{};
             if (const auto* reason = quad::settings_blocker(*adapter, shared, &draw.legacy_aa)) { return reason; }
             if (shared != session->shared_exposure) { return "Native: exposure mode changed; restart the pilot"; }
-            if (shared && !adapter->legacy_passes() && (!adapter->local_view_return_rva || !adapter->exposure_offset ||
+            if (shared && !adapter->legacy_passes() && adapter->image != quad::Image::shipping52 &&
+                (!adapter->local_view_return_rva || !adapter->exposure_offset ||
                 !g_hook->m_sceneview_data.constructor_hook.enabled() ||
                 g_hook->get_scene_view_constructor_hook_target_address() !=
                     reinterpret_cast<uintptr_t>(utility::get_executable()) + adapter->view_constructor_rva)) {
@@ -23094,6 +23105,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             draw.trial = session->active() && session->verified_pair.load();
             if (adapter->viewport_getter) {
                 const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
+                draw.image_base = base;
                 quad::ViewportHead57 head{};
                 uintptr_t slot{};
                 const auto address = base + adapter->viewport_vtable + adapter->viewport_slot() * sizeof(uintptr_t);
@@ -23109,7 +23121,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
                 // A switch can recreate the RHI viewport before Finalize publishes
                 // its replacement. Keep UE's original draw for that interval; do
                 // not enter the linked builder or reuse the previous render echo.
-                if (draw.trial && quad::lighting57() == quad::Lighting57::ready) {
+                if (draw.trial && quad::linked_lighting() == quad::Lighting::ready) {
                     auto* rtm = g_hook->get_render_target_manager();
                     if (!rtm || !head.ready(reinterpret_cast<uintptr_t>(rtm->get_render_target()))) {
                         session->journal.reset();
@@ -23159,7 +23171,13 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             draw.adapter = adapter;
             draw.viewport = reinterpret_cast<uintptr_t>(viewport);
             draw.player = reinterpret_cast<uintptr_t>(player);
-            if (adapter->image == quad::Image::shipping57 || adapter->legacy_passes()) {
+            const bool indexed52 = adapter->image == quad::Image::shipping52;
+            if (indexed52 && !quad::shipping52::player(adapter->ue52,
+                    reinterpret_cast<uintptr_t>(utility::get_executable()), draw.player,
+                    [&](uintptr_t p, auto& value) { return safe_read_value(p,value); })) {
+                return "Native: unverified UE5.2 local player view allocation";
+            }
+            if (adapter->image == quad::Image::shipping57 || adapter->legacy_passes() || indexed52) {
                 // A map change can replace the player even within one XR session.
                 const auto offset = adapter->legacy_passes() ? 0xa8 : 0xd0;
                 if (!sdk::discovery::process_memory().load(draw.player + offset, draw.local_states) ||
@@ -23193,7 +23211,7 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             else if (!draw.counted) { vr->quad_status("Native: unverified view-count call site"); }
             else if (draw.verified && !draw.failed) {
                 if (draw.trial) { vr->quad_status("Trial: four distinct render views verified"); }
-                else if (quad::lighting57() == quad::Lighting57::observing) {
+                else if (quad::linked_lighting() == quad::Lighting::observing) {
                     vr->quad_status("Native: waiting for the linked builder and fixed resolution driver");
                 } else if (session->verified_pair.confirm(pair_ticket)) {
                     vr->quad_status(session->active() ? "Verifying four-view presentation" : "Native views verified. Waiting for a stereo submission.");
@@ -29703,13 +29721,17 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
     if (auto* draw = quad::draw; draw && vr->quad_attached()) {
         auto* const target = view_family.get_render_target();
         if (target && reinterpret_cast<uintptr_t>(target) == draw->viewport) {
-            if (draw->family_seen) { draw->failed = true; }
+            const bool duplicate_family = draw->family_seen;
+            if (duplicate_family) { draw->failed = true; }
             draw->family_seen = true;
             const auto prove = [&]() -> const char* {
                 if (!draw->counted || draw->failed || draw->dormant_player != draw->dormant_counted) {
+                    if (draw->rejection) { return draw->rejection; }
                     return "Unverified or duplicate viewport family";
                 }
-                if (draw->building() && !draw->focus_source && quad::lighting57() != quad::Lighting57::disabled) {
+                const bool linked52 = draw->adapter->image == quad::Image::shipping52 &&
+                    quad::linked_lighting() != quad::Lighting::disabled;
+                if (draw->building() && !linked52 && !draw->focus_source && quad::linked_lighting() != quad::Lighting::disabled) {
                     return "Waiting for both linked stereo families";
                 }
                 // In linked mode all four are proved just before the scoped split.
@@ -29719,21 +29741,27 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 }
                 uevr::ue58_native::Interfaces interfaces{};
                 const auto driver = reinterpret_cast<uintptr_t>(&view_family) + draw->adapter->screen_percentage;
-                if (draw->adapter->legacy_passes()) {
-                    // UE4 ends at SecondarySpatialUpscalerInterface, one pointer earlier.
-                    std::array<uintptr_t,4> legacy{};
-                    if (!safe_read_value(driver,legacy)) { return "UE4 screen percentage unavailable"; }
-                    std::copy(legacy.begin(),legacy.end(),interfaces.begin());
+                if (draw->adapter->legacy_passes() || draw->adapter->image == quad::Image::shipping52) {
+                    // Both layouts end at SecondarySpatialUpscalerInterface.
+                    std::array<uintptr_t,4> slots{};
+                    if (!safe_read_value(driver,slots)) { return "Screen percentage unavailable"; }
+                    std::copy(slots.begin(),slots.end(),interfaces.begin());
                 } else if (!safe_read_value(driver,interfaces)) { return "Screen percentage unavailable"; }
                 if (!interfaces[0] || !uevr::ue58_native::fresh_interfaces(interfaces)) {
                     return "Unverified screen percentage or upscaler interface";
+                }
+                if (draw->adapter->image == quad::Image::shipping52 &&
+                    !quad::shipping52::fixed_output(draw->adapter->ue52, draw->image_base,
+                        reinterpret_cast<uintptr_t>(&view_family), interfaces[0],
+                        [&](uintptr_t p, auto& dst) { return safe_read_value(p,dst); })) {
+                    return "Unverified UE5.2 fixed spatial resolution driver";
                 }
                 auto* rtm = g_hook->get_render_target_manager();
                 if (!rtm) { return "Viewport target manager unavailable"; }
                 ID3D12Resource* resource{};
                 D3D12_RESOURCE_DESC desc{};
                 try {
-                    // The verified 4.27.2 and 5.7 FSceneViewport getters select +8 here
+                    // The verified 4.27.2, 5.2 and 5.7 FSceneViewport getters select +8 here
                     // on the game thread, not the render-thread reference.
                     auto* const texture_ref = draw->adapter->viewport_getter
                         ? reinterpret_cast<FRHITexture2D**>(draw->viewport + 8) : target->get_render_target_texture();
@@ -29748,7 +29776,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 } catch (...) { return "Scene target unavailable"; }
                 draw->scene.render_scene = reinterpret_cast<uintptr_t>(si);
                 if (draw->adapter->viewport_getter) { rtm->observe_quad_direct_viewport(target); }
-                if (quad::planar_enabled() || draw->focus_source ||
+                if (linked52 || quad::planar_enabled() || draw->focus_source ||
                     (draw->adapter->legacy_passes() && draw->session->shared_exposure)) {
                     draw->planar_family = reinterpret_cast<uintptr_t>(&view_family);
                 }
@@ -29759,7 +29787,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                 // Travel can restart the scene counter before the next pose.
                 // The two builder callbacks must agree with each other; the
                 // journal then requires this exact frame to match the pose.
-                if (draw->focus_source) { scene.linked.family_frame = frame_count; }
+                if (linked52 || draw->focus_source) { scene.linked.family_frame = frame_count; }
                 if (!draw->session || !draw->session->active() || sample.epoch != draw->session->lifecycle.epoch() ||
                     (!draw->focus_source && sample.frame != frame_count) ||
                     draw->target.generation != rtm->get_scene_capture_generation() ||
@@ -29778,11 +29806,16 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     scene.observed.observe(p, p.key, i, draw->readback[i]);
                 }
                 if (scene.observed.bad) { return "Final UE view origin does not match the intended physical eye"; }
-                // Clip-plane projects also require the renderer's private view copies.
+                // The 5.2 linked builder runs after this callback. As with planar
+                // projects, publish only after verifying the private view copies.
                 if (!draw->planar_family && !draw->session->journal.publish(scene)) { return "Frame changed before publication"; }
                 return nullptr;
             };
             if (auto reason = prove()) {
+                if (draw->adapter->image == quad::Image::shipping52 && draw->building()) {
+                    SPDLOG_INFO_EVERY_N_SEC(2, "[QuadViews] UE5.2 family withheld: {} (duplicate={}, rects={}, offsets={}, projections={}, passes={}, near={})",
+                        reason, duplicate_family, draw->rects, draw->offsets, draw->projections, draw->passes, draw->near_plane);
+                }
                 if (draw->focus_source) {
                     SPDLOG_INFO_EVERY_N_SEC(1, "[QuadViews] Linked viewport rejected: {} (frame={}/{}, generation={}/{})",
                         reason, draw->scene.sample.frame, frame_count, draw->target.generation,
@@ -33066,12 +33099,23 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     auto* const qdraw = quad::draw && quad::draw->building() ? quad::draw : nullptr;
     if (qdraw) {
+        if (view_index == -1 && view_rotation && view_location) {
+            const int eye = qdraw->culling_eye(view_index, reinterpret_cast<uintptr_t>(_ReturnAddress()), false);
+            if (eye >= 0) {
+                qdraw->apply_pose(eye,view_rotation,view_location);
+                return;
+            }
+        }
         const auto slot = qdraw->ordinal(view_index);
         if (!qdraw->claim(qdraw->offsets, slot) || !view_rotation || !view_location) { qdraw->failed = true; return; }
         const auto input = qdraw->pose(view_rotation,view_location);
         if (slot >= 2) {
             const auto eye = slot-2;
-            if (!(qdraw->offsets & (1u << eye)) || input != qdraw->before[eye]) { qdraw->failed = true; return; }
+            if (!(qdraw->offsets & (1u << eye)) || input != qdraw->before[eye]) {
+                if (!qdraw->failed) { qdraw->rejection = "Wide and focus camera inputs differ"; }
+                qdraw->failed = true;
+                return;
+            }
             qdraw->apply_pose(eye,view_rotation,view_location);
             return;
         }
@@ -33478,6 +33522,18 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (auto* draw = quad::draw; draw && draw->building()) {
         if (!out) { draw->failed = true; return nullptr; }
+        if (view_index == -1) {
+            const int eye = draw->culling_eye(view_index, reinterpret_cast<uintptr_t>(_ReturnAddress()), true);
+            if (eye >= 0) {
+                if (!draw->culling_matrix) {
+                    draw->culling_matrix = quad::projection(quad::culling_fov52(draw->scene.sample.stage), draw->near_plane);
+                }
+                if (!draw->culling_matrix) { draw->failed = true; }
+                const auto& cull = draw->culling_matrix ? *draw->culling_matrix : draw->matrices[eye];
+                std::memcpy(out,cull.data(),sizeof(quad::Matrix));
+                return out;
+            }
+        }
         const auto slot = draw->ordinal(view_index);
         const bool valid_index = draw->claim(draw->projections, slot);
         if (draw->near_plane == 0) { draw->near_plane = VR::get()->m_nearz; }
@@ -34187,6 +34243,9 @@ EStereoscopicPass FFakeStereoRenderingHook::get_view_pass_for_index_hook(FFakeSt
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     if (auto* draw = quad::draw; draw && draw->building()) {
         if (!draw->claim(draw->passes, view_index)) { return EStereoscopicPass::eSSP_FULL; }
+        if (draw->adapter->image == quad::Image::shipping52 && (view_index & 1)) {
+            return EStereoscopicPass::eSSP_SECONDARY;
+        }
         // Independent non-instanced passes. No invented EStereoscopicPass values.
         return EStereoscopicPass::eSSP_PRIMARY;
     }

@@ -13,12 +13,15 @@
 #include "QuadEngine.hpp"
 #include "mods/vr/UE584Development.hpp"
 #include "QuadImage.hpp"
+#include "Quad52.hpp"
+#include "QuadLinkCommon.hpp"
 #include "Quad57.hpp"
 #include "Quad427.hpp"
 #include "Quad427Optics.hpp"
 
 namespace uevr::quadview {
 bool install_renderer_adapter(const EngineAdapter& adapter, bool planar);
+bool prepare_linked52(const EngineAdapter& adapter);
 bool prepare_linked57(const EngineAdapter& adapter);
 namespace {
 
@@ -80,6 +83,12 @@ const EngineAdapter* reviewed_image() {
             static const auto result = shipping427::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
                 [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); },
                 product ? unwind::Sections::primary_image : unwind::Sections::standard);
+            return result ? &*result : nullptr;
+        }
+        if (version_matches(Image::shipping52,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                            HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping52::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
             return result ? &*result : nullptr;
         }
         if (version_matches(Image::shipping57,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
@@ -149,6 +158,8 @@ bool verified_legacy_device(uintptr_t device) {
     return reviewed && live == *reviewed;
 }
 
+Lighting linked_lighting() noexcept { return linked_detail::state.load(std::memory_order_acquire); }
+
 const char* project_blocker(bool request_linked, bool automatic_exposure) {
     // Read-only shader setting. Never change it or infer that an actor is present.
     const auto clip = sdk::get_cvar_int(L"Renderer", L"r.AllowGlobalClipPlane");
@@ -162,7 +173,11 @@ const char* project_blocker(bool request_linked, bool automatic_exposure) {
         !install_renderer_adapter(*adapter, false)) {
         return "Native: UE4.27 automatic exposure requires verified renderer copies";
     }
-    if (request_linked && (!adapter || adapter->image != Image::shipping57 || !prepare_linked57(*adapter))) {
+    if (request_linked && adapter && adapter->image == Image::shipping52) {
+        if (clip != 0 || !prepare_linked52(*adapter)) {
+            return "Native: unverified UE5.2 linked renderer. Disable linked lighting and restart.";
+        }
+    } else if (request_linked && (!adapter || adapter->image != Image::shipping57 || !prepare_linked57(*adapter))) {
         return "Native: linked lighting requires a verified UE5.7 Shipping renderer. Disable it and restart.";
     }
     return nullptr;
@@ -183,7 +198,8 @@ const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure
     if (auto p = check(S::mobile_multiview, sdk::get_cvar_int(L"Engine", L"vr.MobileMultiView"))) { return p; }
     if (auto p = check(S::dynamic_resolution, sdk::get_cvar_int(L"Engine", L"r.DynamicRes.OperationMode"))) { return p; }
     const auto quality = sdk::get_cvar_int(L"Renderer", L"r.EyeAdaptationQuality");
-    shared_exposure = adapter.legacy_passes() ? adapter.legacy_optics && quality == 2 :
+    shared_exposure = adapter.image == Image::shipping52 ? quality == 2 :
+        adapter.legacy_passes() ? adapter.legacy_optics && quality == 2 :
         adapter.local_view_return_rva && adapter.exposure_offset && quality && *quality >= 1 && *quality <= 3;
     if (!shared_exposure) {
         if (auto p = check(S::eye_adaptation, quality)) { return p; }
@@ -198,6 +214,10 @@ const EngineAdapter* verified_engine_adapter() {
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
     const auto ctor = base + adapter->view_constructor_rva;
     const auto memory = sdk::discovery::process_memory();
+    if (adapter->image == Image::shipping52) {
+        return shipping52::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
+            adapter : nullptr;
+    }
     if (adapter->direct.dxgi_return) {
         return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
             adapter : nullptr;

@@ -27,7 +27,7 @@ actor filters or LOD edits.
   discovery and instance creation only, suppress the matching implicit copy of
   Quad-Views-Foveated. Other implicit layers are not disabled or reordered. Existing
   explicit path/list overrides still block the pilot; they are not overwritten.
-- Use a **verified Win64 layout**: UE4.27.2 or UE5.7 Shipping (see below), UE5.8.4 Development
+- Use a **verified Win64 layout**: UE4.27.2, UE5.2 or UE5.7 Shipping (see below), UE5.8.4 Development
   (CL 58902052) or UE5.9.0 Development or Shipping (CL 61469031).
   Neither a game name nor a version or changelist alone is sufficient.
   The pilot requires D3D12, non-instanced, one
@@ -43,6 +43,10 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
   Only use manual exposure (`0`) if the Native image looks correct with it.
   Some Shipping builds ignore console overrides.
+  On UE5.2, use Off or FXAA, dynamic resolution off and the game's normal
+  `r.EyeAdaptationQuality=2` or manual exposure (0). Keep `r.ScreenPercentage=100`.
+  In Expedition, 70% spatial scaling showed bands even in Native and misplaced
+  views in Quad despite valid output rectangles. Check the actual driver, too.
   For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
   zero can wash out even the Native baseline. No temporal upscalers, dynamic gaze,
   instancing, shader conversion, constant-buffer rewriting or independent depth submission.
@@ -53,10 +57,23 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   This writes a separate `VR_OpenXRQuadViewsV1` preference. **Do not change**
   `VR_RenderingMethod` to a new number: Native stays 0 for compatibility with earlier builds.
   Other methods, DIBR and Mono never select this pilot.
-- **Linked lighting (UE5.7 Shipping, restart required)** is a separate, default-off
-  preference (`VR_OpenXRQuadLinkedLighting57`). Enable before saving the Native profile if
+- **Linked lighting (UE5.2 or UE5.7 Shipping, restart required)** is a separate,
+  default-off preference (`VR_OpenXRQuadLinkedLighting52` or
+  `VR_OpenXRQuadLinkedLighting57`). Enable before saving the Native profile if
   four-view lighting differs from Native. This can improve color and reflections at a
   substantial GPU cost. If the extra checks fail, disable it and restart for ordinary Quad.
+- **Limit spotlight shadow cache resizing** (`VR_OpenXRQuadSpotCache52`, default off)
+  is a separate UE5.2 linked-lighting experiment. Wide and focus views can keep
+  requesting different shadow map sizes. This allows UE to reuse a valid cached
+  spotlight map instead of rebuilding it for a resolution change. It can keep a
+  softer shadow when moving closer. It does not disable lights, shadows or Lumen.
+  Try it in the same shot with the same resolution. It is not expected to help
+  virtual shadow maps or scenes without cacheable spotlights.
+  Only the untouched constructor default of
+  `r.Shadow.MaxNumSpotShadowCacheUpdatesPerFrame` (-1) is eligible. The game
+  thread requests 0 at that same priority while linked Quad is active, and
+  restores -1 on disable or return if the console object and setting still match.
+  No continuous writes, priority override, or changes to game config files.
 - Injection starts in ordinary Native. After a verified two-eye draw **and a submitted scene**, use **Switch to Quad Views**
   or **Return to Native** without closing the game or reinjecting. Each direction starts a new
   OpenXR session; expect a brief pause, not a seamless frame. Preparation persists, the live
@@ -174,7 +191,10 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 4.26.2, 4.27.0-1 | No verified pass mapping, history allocation and submission contract. |
 | 4.27.2 | Four reviewed monolithic Win64 Shipping layouts with synchronous D3D12 Present. Separate checks for clip planes, TAA and per-pair exposure. No D3D11 or linked lighting. |
 | 5.0 | Indexed views with initial allocation and growth. The sampled 5.0.3 viewport uses a self-resolve, not the 5.1+ explicit transition. Verify the final resource state and legacy command list submission separately. |
-| 5.1-5.5 | Verify indexed growth, draw and Present call sites per binary. Family and State fields move in 5.1 and 5.5. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
+| 5.1 | No verified layout. Family and State move relative to 5.0. |
+| 5.2.0-5.2.1 | One monolithic Win64 Shipping layout. Optional linked lighting; no global clip planes. The reviewed 5.2.0 source matches the 5.2.1 paths, not a separate runtime test. |
+| 5.3 | A 5.3.2 direct Present chain is checked offline only. Still needs indexed growth, view construction, texture ownership and live queue evidence. |
+| 5.4-5.5 | Verify indexed growth, draw and Present call sites per binary. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
 | 5.7.0-5.7.4 | One monolithic Win64 Shipping code layout. Tested on 5.7.0 and 5.7.4, not every patch or compiler configuration. The Editor layout differs. |
 | 5.8 | External state ownership. Only the reviewed 5.8.4 Development image. |
@@ -182,7 +202,30 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 6.x | The sampled renderer constructs from render inputs on the render thread. Do not reuse the synchronous UE5 family witness. |
 | Unknown or modified layouts | No adapter. |
 
-The 4.27.2 and 5.7 adapters use the engine version only to select a one-time check at opt-in
+**Offline screening (developers).** Configure the Quad pilot with
+`-DUEVR_BUILD_COMPATIBILITY_TESTS=ON`. On Win64 with the Visual Studio generator:
+
+```powershell
+cmake --build build --config Release --target quad-preflight
+& .\build\quad\Release\quad-preflight.exe 'D:\path\Game-Win64-Shipping.exe'
+```
+
+Use the original game binary under Binaries/Win64, not a launcher or a memory dump.
+The tool reads the PE and its version resource without launching the game. It accepts
+multiple paths in argument order. For UE5.0 it reports the separate resolve requirement;
+for 5.1-5.5 it compares the 5.2 anchor groups and for 5.6-5.7 the 5.7 groups.
+Group counts are leads for source review, **not** a compatibility score. A completed
+review (exit code 0) may legitimately find no adapter. Even a full static match
+still needs the live Native checks and a separate visual test. This tool is not shipped
+with the backend and never changes a profile or the runtime allowlist.
+
+On linked UE5.2, interleaved late projections can cause flicker without hitting
+the consecutive miss limit. After the first accepted projection, two consecutive
+16-sample windows with at least three late pose rejections each request a return
+to Native. Hidden frames and independent movies reset this check. This does not
+relax pose validity, reuse a frame, or switch back to Quad automatically.
+
+The 4.27.2, 5.2 and 5.7 adapters use the engine version only to select a one-time check at opt-in
 startup. It walks bounded Win64 unwind records, not a list of game names, PDB IDs or
 absolute addresses. The Draw and LocalPlayer allocation code, constructor call and
 layout, viewport owner and getter, renderer and shader slots, and direct Present
@@ -242,6 +285,36 @@ at the main menu with **Dispatch World-Locked Movies** on. The callbacks
 registered, but this screen had no movie. Episode playback, its pause menu
 and physical headset output still need separate checks.
 
+On 5.2, recheck a fresh Native pair and submission when switching, since a level
+can change the menu's resolution settings. Verify the live local player methods,
+preallocated storage, indexed history selection and primary view index. Follow the
+engine's own OpenXR Quad pass order: primary/secondary for wide and again for
+focus. Each pair reads its primary's exposure, not one shared writable state
+across both pairs. This can leave different brightness between wide and focus.
+Only the two verified monoscopic culling call sites may query an extra pose
+and projection, once per constructed view. They never consume a display slot.
+
+The stock fixed spatial driver must belong to the same family, have equal
+resolution fraction and upper bound, and leave secondary resolution at 1.
+Check the final unscaled rectangles, not scaled internal shading sizes. Reject
+raw output, temporal or custom upscalers. At Present require the original direct
+submission chain, texture owner and scalar SRV mask (0x30). The desktop mirror
+can use the independently allocated Slate texture, not a scene fallback.
+
+On UE5.2 the optional linked path intercepts the static renderer builder **after**
+the game-thread extensions have run. Check the completed four-view family, then
+split only while UE constructs its own two renderers. The focus pair loads the
+atlas rather than clearing it. The original Context retains all four views. Keep
+the same frame number and deferred renderer, and verify both copied families and
+their own fixed spatial drivers before publishing. Never raise MaxLumenViews.
+This is a different ABI and callback order from UE5.7.
+
+Full-screen lens effects can warp the focus image differently from the wide
+image. In The Complex: Expedition, try `r.PostProcessing.DisableMaterials 1`
+if objects appear twice. This also removes unrelated post-process materials;
+restore the previous value (normally 0) to undo it. Quad never forces this CVar.
+This addresses distortion, not missing lighting.
+
 The 5.7 live checks still require a direct DXGI call chain, single GPU, and the separated
 viewport texture in graphics SRV access with the expected native owner. The local
 player must already have storage for four view states; the pilot does not force
@@ -256,14 +329,15 @@ through Unreal's dedicated InitOptions field during the other three local-view
 constructors. Restore the caller's field immediately. Each view is constructed as primary
 with a separate temporal state. Reject an existing override, unexpected caller,
 out-of-order view, mismatched family, duplicate state or divergent final owner.
-Other adapters retain the manual exposure requirement. Compare both eyes before,
+UE4.27.2 and UE5.2 use separate paired exposure contracts. UE5.8 and UE5.9
+retain the manual exposure requirement. Compare both eyes before,
 during and after the switch, especially on bright exteriors. Shared adaptation
 does not guarantee matching local exposure, screen-space effects or translucency.
 
-**Lighting:** UE5.7 can disable Lumen in a four-view family. In a comparison scene,
+**Lighting:** UE5.2 and UE5.7 can disable Lumen in a four-view family. In a UE5.7 comparison scene,
 disabling Lumen in Native reproduced the cooler lighting seen with Quad. The pilot
 does not raise the engine's two-view Lumen limit or change lighting settings.
-The optional linked path requires separate evidence for the Shipping renderer
+The optional 5.7 linked path requires separate evidence for the Shipping renderer
 builder, family copy/destruction, and fork of the fixed 100% screen-percentage
 driver. Observe a real Native pair first. Only during synchronous renderer
 construction, group the four verified views into wide and focus stereo families.

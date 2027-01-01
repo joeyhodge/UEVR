@@ -69,6 +69,7 @@
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
 #include "PluginLoader.hpp"
 #include <QuadEngine.hpp>
+#include <QuadShadow52.hpp>
 #endif
 
 namespace {
@@ -3057,7 +3058,7 @@ std::optional<std::string> VR::initialize_openvr_input() {
 const char* VR::quad_blocker() const {
     if (!quad_observing() || !m_quad_views->value()) { return "Not requested at startup"; }
     if (uevr::quadview::planar_conflict()) { return "Native: renderer wrote a conflicting planar eye slot"; }
-    if (uevr::quadview::lighting57() == uevr::quadview::Lighting57::rejected) {
+    if (uevr::quadview::linked_lighting() == uevr::quadview::Lighting::rejected) {
         return "Native: linked renderer contract changed. Disable linked lighting and restart.";
     }
     if (!g_framework->is_dx12()) { return "Requires D3D12"; }
@@ -3128,6 +3129,7 @@ std::optional<std::string> VR::initialize_openxr() {
     // always Native, with a live change possible after viewport verification.
     std::optional<uevr::quadview::LayerScope> layer;
     bool quad_shared_exposure{};
+    bool quad_linked52{};
     if (quad_observing() && !m_init_finished && !m_quad_attempted.exchange(true)) {
         const auto file = sdk::get_file_version_info();
         if (const auto* blocker = quad_blocker()) {
@@ -3144,9 +3146,14 @@ std::optional<std::string> VR::initialize_openxr() {
             if (!module || !layer.emplace().prepare(std::filesystem::path(*module).parent_path() / "quad-views-layer")) {
                 layer.reset();
                 quad_status("Native: embedded layer missing, conflicting, elevated or not verified");
-            } else if (const auto* reason = uevr::quadview::project_blocker(m_quad_linked_lighting->value(), quad_shared_exposure)) {
+            } else if (const auto* reason = uevr::quadview::project_blocker(
+                adapter->image == uevr::quadview::Image::shipping52 ? m_quad_linked_lighting52->value() :
+                    m_quad_linked_lighting->value(), quad_shared_exposure)) {
                 layer.reset();
                 quad_status(reason);
+            } else {
+                quad_linked52 = adapter->image == uevr::quadview::Image::shipping52 &&
+                    uevr::quadview::linked_lighting() == uevr::quadview::Lighting::observing;
             }
         }
     }
@@ -3246,6 +3253,7 @@ std::optional<std::string> VR::initialize_openxr() {
                 trial->prepared_instance = c->instance;
                 trial->prepared_system = c->system;
                 trial->shared_exposure = quad_shared_exposure;
+                trial->linked52 = quad_linked52;
                 trial->view_changes.enabled = c->view_changes;
                 trial->journal.configure(c->config);
             trial->candidate = false; // Begin in Native. Only the user may request a four-view session.
@@ -4972,6 +4980,15 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     const bool hitch_diagnostics_enabled = m_enable_hitch_diagnostics->value();
 
     m_cvar_manager->on_pre_engine_tick(engine, delta);
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    const bool spot_requested = m_quad_spot_wanted52.load(std::memory_order_acquire);
+    if (spot_requested || m_quad_spot_servicing52) {
+        // The render session is published once. Never call console setters from XR or Present.
+        m_quad_spot_servicing52 = uevr::quadview::shadow52::tick(spot_requested && quad_attached() &&
+            m_quad_render_session->using_linked52() &&
+            uevr::quadview::linked_lighting() == uevr::quadview::Lighting::ready);
+    }
+#endif
     if (!hitch_diagnostics_enabled) {
         if (m_hitch_diagnostics_enabled_last_frame) {
             stop_hitch_snapshot_writer();
@@ -7896,6 +7913,9 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
     }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     m_quad_views->value() = quad_requested;
+    m_quad_linked_lighting52->value() = !set_defaults && cfg.get("VR_OpenXRQuadLinkedLighting52").value_or("") == "true";
+    m_quad_spot_cache52->value() = !set_defaults && cfg.get("VR_OpenXRQuadSpotCache52").value_or("") == "true";
+    m_quad_spot_wanted52.store(quad_requested && m_quad_spot_cache52->value(),std::memory_order_release);
     m_quad_linked_lighting->value() = !set_defaults && cfg.get("VR_OpenXRQuadLinkedLighting57").value_or("") == "true";
     // Reload may cancel the trial, but keep its render observer until the
     // last queued atlas has been accounted for on the return to Native.
@@ -8761,6 +8781,7 @@ void VR::service_quad_switch() {
     }
     // STOPPING, EXITING and READY are driven by xrPollEvent, not by Present.
     if (phase != Change::idle && !change.requested() && phase != Change::drained) { return; }
+    if (phase == Change::to_quad && trial.awaiting_native_check()) { return; }
     if (m_native_openxr_async_worker.busy()) { return; }
     std::unique_lock reset{m_reinitialize_mtx, std::try_to_lock};
     if (!reset) { return; }
@@ -9244,7 +9265,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 if (q.suspended.load() || state == Change::failed) {
                     ImGui::TextWrapped("Switching stopped. Restart the game in Native. %s", m_quad_status.load());
                 } else if (state != Change::idle || q.native_return.ticket()) {
-                    ImGui::TextWrapped("Switching OpenXR sessions. The headset may go blank briefly.");
+                    if (state == Change::to_quad && !q.verified_pair.ready()) {
+                        ImGui::TextWrapped("Checking current Native views and settings before switching.");
+                    } else {
+                        ImGui::TextWrapped("Switching OpenXR sessions. The headset may go blank briefly.");
+                    }
                 } else if (q.borrowed.load()) {
                     ImGui::TextWrapped("Live switching unavailable: an external client has requested session handles.");
                 } else if (q.active()) {
@@ -9261,12 +9286,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     ImGui::TextWrapped("Finish the Resolution Scale change under VR > Runtime before switching.");
                 } else {
                     if (q.missed_deadline.load()) {
-                        ImGui::TextWrapped("Returned to Native: no complete four-view frame arrived in time. No automatic retry.");
+                        ImGui::TextWrapped("Returned to Native: four-view frames missed the submission deadline. No automatic retry.");
                     }
                     ImGui::TextWrapped("%s", m_quad_status.load());
                     if (q.verified_pair.ready()) {
-                        if (ImGui::Button("Switch to Quad Views")) { q.change.request(true); }
-                        if (uevr::quadview::lighting57() == uevr::quadview::Lighting57::ready) {
+                        if (ImGui::Button("Switch to Quad Views")) {
+                            const auto* adapter = uevr::quadview::verified_engine_adapter();
+                            if (adapter) { q.request_quad(adapter->image == uevr::quadview::Image::shipping52); }
+                        }
+                        if (uevr::quadview::linked_lighting() == uevr::quadview::Lighting::ready) {
                             ImGui::TextWrapped("Linked lighting ready. Each pair can use the game's Lumen settings.");
                         } else if (sdk::get_engine_version().major == 5) {
                             ImGui::TextWrapped("UE5 may disable Lumen lighting and reflections with four views. "
@@ -9289,11 +9317,27 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                     ImGui::TextWrapped("%s", m_quad_status.load());
                 }
             }
-            if (m_quad_views->value() && sdk::get_engine_version().major == 5 && sdk::get_engine_version().minor == 7) {
-                m_quad_linked_lighting->draw("Linked lighting (UE5.7 Shipping, restart required)");
+            if (m_quad_views->value() && sdk::get_engine_version().major == 5 &&
+                (sdk::get_engine_version().minor == 2 || sdk::get_engine_version().minor == 7)) {
+                if (sdk::get_engine_version().minor == 2) {
+                    m_quad_linked_lighting52->draw("Linked lighting (UE5.2 Shipping, restart required)");
+                } else {
+                    m_quad_linked_lighting->draw("Linked lighting (UE5.7 Shipping, restart required)");
+                }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s", "Experimental. Render wide and focus as two stereo pairs to keep Lumen eligible. "
                         "Can lower FPS. Requires a verified renderer. Save and restart to apply.");
+                }
+                if (sdk::get_engine_version().minor == 2) {
+                    m_quad_spot_cache52->draw("Limit spotlight shadow cache resizing (linked Quad only)");
+                    m_quad_spot_wanted52.store(m_quad_spot_cache52->value(),std::memory_order_release);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", "Experimental. Reuse valid cached spotlight shadows across wide and focus views. "
+                            "May reduce shadow detail when moving closer. Does not disable shadows.");
+                    }
+                    if (m_quad_spot_cache52->value()) {
+                        ImGui::TextWrapped("%s",uevr::quadview::shadow52::status_text());
+                    }
                 }
             }
 #endif
