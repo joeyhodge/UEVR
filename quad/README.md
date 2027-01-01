@@ -62,9 +62,18 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   views in Quad despite valid output rectangles. The game can reapply 70%
   on level load even if a frozen slider says 100. Check the actual console
   value after loading, then switch. Quad never forces it.
-- For the supported 5.7 layout, omit the exposure override first (see below). Forcing it to
+- For the supported 5.7 layouts, omit the exposure override first (see below). Forcing it to
   zero can wash out even the Native baseline. No TAAU, DLSS, FSR, dynamic gaze,
   instancing, shader conversion, constant-buffer rewriting or independent depth submission.
+- **UE5.7.3 / SubwaySim 2:** Select FXAA and 100% resolution scale before
+  injection. The game can override the startup `Engine.ini` values. Check
+  `My Games\SubwaySim 2\settings.lua` in the Windows Documents folder
+  (which can be redirected). In `settings.video` the tested fields are
+  `AntiAliasingMethod = 1,` and `resolutionScale = 100,`, not the separate
+  `antiAliasing` quality field. Prefer the game menu; if editing, close the
+  game, back up the file, edit those existing values only, and restart.
+  Restore the backup with the game closed to undo the test. Verify in
+  gameplay as well as the menu. UEVR never edits the file.
 - **UE5.3.2 / LIFTED:** For the spatial control select **Off** in the game's AA settings
   (no FXAA option). For temporal testing select **TAA** or **TSR** with the settings above.
   If UEVR reports **FidelityFX proxy Present**, turning off frame generation alone
@@ -163,6 +172,17 @@ The deadline is a trigger,
 not a guarantee that the runtime will finish switching in that time. A valid projection or a
 non-rendering frame resets the deadline. Never retry Quad automatically or relabel old poses.
 
+On verified UE5.7 Shipping, Slate can keep presenting while a synchronous
+map load stops the game tick. After 16 successful projections, a Present
+without a render-frame ticket may submit just the current dedicated game
+UI. Require a fresh copy and release, a single whole binocular UI layer in
+the current session, and the same stalled tick (50 ms to under 90 seconds).
+Only an accepted UI-only submission interrupts the missed-projection count.
+This does not require desktop mirroring, add a GPU copy, replay the last
+scene or count as a four-view submission. ImGui alone cannot qualify.
+During a return to Native the same bounded tick check pauses the 600-Present
+watchdog, but a newly verified stereo pair is still required.
+
 Quad estimates render cadence from consecutive visible OpenXR waits in the current session.
 The lookahead is limited to two engine frames and eight display periods in total. A gap,
 hidden frame, refresh change or clock discontinuity discards the estimate. The original
@@ -229,7 +249,7 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 5.3.2 | One monolithic Win64 Shipping layout, direct single-GPU D3D12 only. Optional built-in TAA/TSR; no linked lighting or global clip planes. Other 5.3 builds stay Native. |
 | 5.4-5.5 | Verify indexed growth, draw and Present call sites per binary. AllViews appears in 5.4 and RenderTargetDepth in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
-| 5.7.0-5.7.4 | One monolithic Win64 Shipping code layout. Tested on 5.7.0 and 5.7.4, not every patch or compiler configuration. The Editor layout differs. |
+| 5.7.0-5.7.4 | Three monolithic Win64 Shipping code shapes for one ABI, not every patch or compiler configuration. See the 5.7 checks below. The Editor layout differs. |
 | 5.8 | External state ownership. Only the reviewed 5.8.4 Development image. |
 | 5.9 | Reviewed 5.9.0 Development and Shipping images only. Distinct Draw, allocation, constructor and renderer evidence; screen-percentage interface at +0x178 vs +0x168. |
 | 6.x | The sampled renderer constructs from render inputs on the render thread. Do not reuse the synchronous UE5 family witness. |
@@ -257,6 +277,20 @@ Group counts are leads for source review, **not** a compatibility score. A compl
 review (exit code 0) may legitimately find no adapter. Even a full static match
 still needs the live Native checks and a separate visual test. This tool is not shipped
 with the backend and never changes a profile or the runtime allowlist.
+
+**5.7 layout checks.** Test the binary, not just the patch number. The original
+constructor occurs with the classic Draw shape (Venice 5.7.0 and Marblearium
+5.7.4). A second compiler splits construction across chained unwind entries.
+Both the classic Draw (End of Abyss 5.7.4) and extended Draw (SubwaySim 2
+5.7.3) have been checked offline. Each has its own exact fragment boundaries,
+primary-index site, presentation chain and linked-lighting call sites. Do not
+combine individual offsets from a near match. The one-time discovery must
+prove the constructor's caller, complete chain and matrix initialization.
+The live checks for scene ownership, viewport access and view copies still
+apply. SubwaySim 2 also passed a D3D12 OpenXR simulator check with FXAA,
+100% scale and linked lighting: Berlin, return to menu, Hamburg and live
+Native/Quad switches. End of Abyss is an offline match only. These variants
+do not add 5.7 temporal upscaler support.
 
 On linked UE5.2, interleaved late projections can cause flicker without hitting
 the consecutive miss limit. After the first accepted projection, two consecutive
@@ -403,7 +437,7 @@ not inferred from the desktop backbuffer. The 5.1-5.6 sources also use SRVMask, 
 this does not prove the same compiled owners or queue ordering. Do not use the 5.7
 offsets there. For 4.27.2, a self-resolve alone is not evidence of SRV access.
 
-On the verified 5.7 layout, with nonzero eye adaptation, verify the original
+On the verified 5.7 layouts, with nonzero eye adaptation, verify the original
 Native pair first. For each Quad family, pass the first wide view's exposure owner
 through Unreal's dedicated InitOptions field during the other three local-view
 constructors. Restore the caller's field immediately. Each view is constructed as primary

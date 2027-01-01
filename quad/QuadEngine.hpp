@@ -5,6 +5,7 @@
 #include "QuadIndexed.hpp"
 namespace uevr::quadview {
 enum class Image { unknown, development58, development59, shipping59, shipping57, shipping427, shipping52, shipping532 };
+enum class Shape57 : uint8_t { contiguous, chained_classic_draw, chained_extended_draw };
 
 constexpr bool version_matches(Image image, uint32_t major, uint32_t minor, uint32_t patch) noexcept {
     if (image == Image::shipping427) { return major == 4 && minor == 27 && patch == 2; }
@@ -126,6 +127,7 @@ struct EngineAdapter {
         uintptr_t cull_offset_return{}, cull_projection_return{};
         uintptr_t percentage_table{};
     } indexed_sites{};
+    Shape57 shape57{};
     struct PairLayout {
         uintptr_t init_slot{}, secondary_fraction{}, resolve{};
     };

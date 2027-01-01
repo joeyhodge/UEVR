@@ -193,6 +193,7 @@ public:
         uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         , uevr::quadview::DesktopMirror* mirror = nullptr, const uevr::quadview::NativeCopy* native_copy = nullptr
+        , const uevr::quadview::DesktopSlate* loading_slate = nullptr
 #endif
         , const uevr::ue60::GloryFrame* glory = nullptr
     );

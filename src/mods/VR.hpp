@@ -355,6 +355,7 @@ public:
         return quad_attached() ? m_quad_render_session : nullptr;
     }
     const char* quad_blocker() const;
+    auto quad_engine_tick() const { return m_last_engine_tick.load(std::memory_order_relaxed); }
     void service_quad_switch();
     void quad_status(const char* reason);
     template<typename Handle>

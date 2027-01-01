@@ -193,6 +193,18 @@ struct DesktopSlate {
         default: return false;
         }
     }
+
+    XrCompositionLayerBaseHeader* loading_layer(uint64_t current, XrSwapchain ui,
+        std::span<XrCompositionLayerBaseHeader* const> layers) const noexcept {
+        if (!included || !dedicated || !epoch || epoch != current || !ui || ui != released) { return nullptr; }
+        XrCompositionLayerBaseHeader* found{};
+        for (auto* layer : layers) {
+            if (!layer || !covers(*layer)) { continue; }
+            if (found) { return nullptr; }
+            found = layer;
+        }
+        return found;
+    }
 };
 
 // Render-thread identities only. No engine pointer is retained for dereference.
@@ -564,6 +576,22 @@ private:
     XrTime m_last_time{}, m_last_sample{};
 };
 
+// The loading screen can Present on its own while the game thread is
+// blocked in LoadMap. Never extend the allowance by sampling a new tick.
+struct LoadGap {
+    using Time = std::chrono::steady_clock::time_point;
+    Time frozen{};
+    static constexpr bool eligible(Time tick, Time now) {
+        return tick > Time{} && tick <= now && now - tick >= std::chrono::milliseconds(50) &&
+            now - tick < std::chrono::seconds(90);
+    }
+    bool hold(Time tick, Time now) {
+        if (!eligible(tick, now)) { return false; }
+        if (frozen == Time{}) { frozen = tick; }
+        return frozen == tick;
+    }
+};
+
 struct Recovery {
     static constexpr unsigned limit = 16;
     static constexpr XrDuration budget = 350'000'000; // 350 ms on the OpenXR clock
@@ -574,6 +602,13 @@ struct Recovery {
     LateRender first_late{};
     uint8_t warm_frames{};
     bool final_attempt{};
+    LoadGap slate_gap{};
+    // Called only for an accepted full, binocular game UI layer with
+    // no render-frame ticket. An overlay or a rejected scene is not proof.
+    bool pause_slate(LoadGap::Time tick, LoadGap::Time now) {
+        return (warm_frames == limit || slate_gap.frozen != LoadGap::Time{}) &&
+            !final_attempt && slate_gap.hold(tick, now);
+    }
     bool load_candidate() const { return warm_frames == limit && consecutive < 2; }
     // A success between late frames resets the consecutive timeout, allowing
     // visible blinking indefinitely. Count only proved timing misses after
@@ -597,9 +632,10 @@ struct Recovery {
     }
     // Tick only after retiring a begun frame. Paused/hidden frames don't count.
     bool failed(bool visible, bool submitted, XrTime predicted, bool startup_echo = false, bool planar_echo = false,
-                const LateRender* late_render = nullptr) {
-        if (submitted || !visible) {
-            if (!visible) { warm_frames = 0; }
+                const LateRender* late_render = nullptr, bool slate_only = false) {
+        if (!slate_only) { slate_gap = {}; }
+        if (submitted || !visible || slate_only) {
+            if (!visible || slate_only) { warm_frames = 0; }
             else if (warm_frames < limit) { ++warm_frames; }
             final_attempt = false;
             consecutive = 0;
@@ -715,6 +751,8 @@ struct Session {
     bool shared_exposure{}; // immutable after publication
     bool linked52{}; // immutable; only with a verified UE5.2 builder
     bool legacy427{}; // immutable; verified one-based four-pass renderer
+    bool slate_load57{}; // immutable; verified UE5.7 viewport
+    LoadGap return_gap{}; // presentation thread only
     temporal::Config temporal_config{};
     temporal::Layout last_layout{}; // game thread only
     Journal journal{};
@@ -730,6 +768,12 @@ struct Session {
         return cold_native_target.exchange(false, std::memory_order_relaxed) && !copy.ticket;
     }
     std::atomic<unsigned> submits{}, withheld{}, reconfirmed{}, movies{};
+    bool native_return_expired(LoadGap::Time tick, LoadGap::Time now) {
+        // Don't spend the Native return budget on a frozen game tick.
+        // The render-thread pair, target and generation are still required.
+        if (slate_load57 && return_gap.hold(tick, now)) { return false; }
+        return ++drain_attempts > 600;
+    }
     bool active() const { return lifecycle.active(); }
     bool using_linked52() const {
         return linked52 && active() && !suspended.load() && change.phase() == Change::idle;
