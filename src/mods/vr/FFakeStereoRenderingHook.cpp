@@ -23207,7 +23207,9 @@ void FFakeStereoRenderingHook::game_viewport_client_draw_hook(sdk::UGameViewport
             if (draw.trial) {
                 const auto width = vr->get_hmd_width(), height = vr->get_hmd_height();
                 if (width > 8192 || !width || !height) { return "Trial: invalid dimensions"; }
-                if (session->suspended.load() || !session->journal.prepare(session->lifecycle.epoch(), 2*width, height, draw.scene)) {
+                auto* history = adapter->image == quad::Image::shipping542 && session->temporal_config.enabled() &&
+                    shf_is_current_game() ? &draw.history : nullptr;
+                if (session->suspended.load() || !session->journal.prepare(session->lifecycle.epoch(), 2*width, height, draw.scene, history)) {
                     return "Trial: waiting for a current pose and valid atlas";
                 }
                 draw.target = {draw.viewport, 0, g_hook->get_render_target_manager()->get_scene_capture_generation(), 2*width, height};
@@ -29807,9 +29809,14 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
                     const auto& temporal = draw->session->temporal_config;
                     if (!temporal.requires_echo()) { return nullptr; }
                     const auto generation = rtm->get_scene_capture_generation();
-                    const quad::temporal::Layout layout{four ? draw->scene.sample.epoch : 0, generation,
+                    quad::temporal::Layout layout{four ? draw->scene.sample.epoch : 0, generation,
                         draw->viewport, draw->scene.render_scene, reinterpret_cast<uintptr_t>(resource),
                         draw->histories, draw->scene.layout};
+                    if (four && temporal.enabled() && draw->adapter->image == quad::Image::shipping542 &&
+                        desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
+                        !desc.SampleDesc.Quality) {
+                        draw->history.apply(layout,draw->scene.target);
+                    }
                     auto& previous = draw->session->last_layout;
                     draw->scene.history_reset = temporal.enabled() && previous.needs_cut(layout);
                     if (!quad::temporal::prepare_views(temporal,previous,layout,draw->source_views,four ? 4 : 2)) {

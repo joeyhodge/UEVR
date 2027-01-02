@@ -83,6 +83,7 @@ struct Draw {
     std::shared_ptr<Session> session;
     uintptr_t viewport{}, player{};
     Target target{};
+    HistoryRotation history{};
     Scene scene{};
     std::array<std::array<double, 6>,2> before{}, after{};
     std::array<Matrix,4> matrices{};

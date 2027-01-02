@@ -6,7 +6,7 @@
 #include "Quad52.hpp"
 #include "QuadIndexedLive.hpp"
 #include "Quad532.hpp"
-#include "Quad544.hpp"
+#include "Quad54.hpp"
 #include "QuadLink52.hpp"
 #include "QuadShadow52.hpp"
 #include "Quad57.hpp"
@@ -346,7 +346,8 @@ void unwind_contracts() {
     REQUIRE(!shipping57::discover(base,file.size(),read)); // Valid .pdata alone is not evidence.
     REQUIRE(!shipping52::discover(base,file.size(),read));
     REQUIRE(!shipping532::discover(base,file.size(),read));
-    REQUIRE(!shipping544::discover(base,file.size(),read));
+    REQUIRE(!shipping54::discover<Image::shipping542>(base,file.size(),read));
+    REQUIRE(!shipping54::discover<Image::shipping544>(base,file.size(),read));
     const EngineAdapter unproved52{.image=Image::shipping52,.count_return_rva=0xf00,.screen_percentage=0xf0,
         .family_offset=0x10,.state_offset=0x18,.eye_offset=0x13a4,.pass_offset=0x13a0,
         .exposure_offset=0x2450,.indexed_sites={.percentage_table=0x2000}};
@@ -442,7 +443,83 @@ void chained57_contracts() {
     REQUIRE(shipping57::chained_constructor(base,pe,classic.build,1,read));
 }
 
+void planar542_contracts() {
+    using shipping542::FamilyHeader;
+    struct View {
+        uintptr_t pad[2], family, state;
+        uint8_t head[0x14c0];
+        indexed::ViewIdentity id;
+        uint8_t body[0x60d];
+        uint8_t info;
+        uintptr_t custom;
+        uint8_t capture, unused[2], reflection, planar;
+    };
+    static_assert(offsetof(View,id)==0x14e0 && offsetof(View,info)==0x1af9 &&
+        offsetof(View,custom)==0x1b00 && offsetof(View,planar)==0x1b0c);
+    struct Renderer { uintptr_t vt,scene,other[18]; FamilyHeader family; } r{};
+    static_assert(offsetof(Renderer,family)==shipping542::family_offset);
+    std::array<uintptr_t,4> sources{10,20,30,40}, histories{101,102,103,104}, copies{};
+    std::array<uintptr_t,5> all{};
+    std::array<View,4> views{};
+    FamilyHeader gt{};
+    gt.views={uintptr_t(sources.data()),4,4};
+    gt.viewport=42;
+    gt.scene=r.scene=99;
+    r.family=gt;
+    r.family.views.data=uintptr_t(copies.data());
+    r.family.all={uintptr_t(all.data()),5,5};
+    all[4]=1; // Never follow a trailing custom pass.
+    for (int i=0;i<4;++i) {
+        views[i].family=uintptr_t(&r.family);
+        views[i].state=histories[i];
+        views[i].id={1+(i&1),i,i&~1};
+        views[i].info=1;
+        copies[i]=all[i]=uintptr_t(&views[i]);
+    }
+    const auto valid=[&](bool pair=false) {
+        planar::Family f{.renderer=uintptr_t(&r),.pair=pair};
+        return shipping542::identify(f,uintptr_t(&gt),42,99,sources,histories,[](uintptr_t p,auto value) {
+            std::memcpy(&value,reinterpret_cast<const void*>(p),sizeof(value));
+            return value;
+        });
+    };
+    REQUIRE(valid() && !valid(true));
+    const auto reject=[&](auto& field,auto bad) {
+        const auto old=field;
+        field=static_cast<std::remove_reference_t<decltype(field)>>(bad);
+        REQUIRE(!valid());
+        field=old;
+    };
+    reject(gt.all.count,1);
+    reject(gt.scene,100);
+    reject(r.scene,0);
+    reject(r.family.viewport,43);
+    reject(r.family.views.capacity,3);
+    reject(r.family.all.count,3);
+    reject(r.family.all.data,r.family.views.data);
+    reject(gt.views.data,r.family.views.data);
+    reject(views[2].family,uintptr_t(&gt));
+    reject(views[2].state,histories[0]);
+    reject(views[2].id.index,0);
+    reject(views[3].id.primary,0);
+    reject(views[3].id.pass,1);
+    reject(views[2].info,0);
+    reject(views[2].custom,42);
+    reject(views[2].capture,1);
+    reject(views[2].reflection,1);
+    reject(views[2].planar,1);
+    reject(all[2],copies[0]);
+    reject(copies[2],copies[0]);
+    REQUIRE(valid());
+    r.family.views.count=gt.views.count=r.family.all.count=2;
+    REQUIRE(valid(true) && !valid());
+    shipping542::PlanarProbe optional{};
+    const auto reader=[](uintptr_t,auto&) { return false; };
+    REQUIRE(!shipping542::PlanarProbe::matches(optional.sites,reader));
+}
+
 void renderer_contracts() {
+    planar542_contracts();
     // A Native -> Quad transition can replace the viewport texture first.
     // Neither an empty target nor the previous RHI reference is a match.
     ViewportHead57 viewport{0x1000,0x2000};
@@ -668,6 +745,30 @@ void submission52_contracts() {
         REQUIRE(!shipping52::submission(sites,image,code));
         bytes[r]^=1;
     }
+    // Both reviewed 5.4 patches flush through the same command context.
+    // PresentChecked and its swapchain offset must still agree as a pair.
+    constexpr auto shf = shipping52::Submission::ue542;
+    constexpr auto later = shipping52::Submission::ue544;
+    rel(0x153,0x300);
+    bytes[0x4b3]=0xb;
+    const auto v544 = shipping52::submission<later>(sites,image,code);
+    REQUIRE(v544 && v544->dxgi_return==0x71f && v544->end_return==0x157);
+    REQUIRE(!shipping52::submission<shf>(sites,image,code));
+    bytes[0x70e]=0x40;
+    REQUIRE(!shipping52::submission<shf>(sites,image,code) && !shipping52::submission<later>(sites,image,code));
+    std::memmove(bytes.data()+0x70e,bytes.data()+0x70b,20);
+    const auto v542 = shipping52::submission<shf>(sites,image,code);
+    REQUIRE(v542 && v542->dxgi_return==0x722 && v542->end_return==0x157 && v542->checked_return==0x4fc);
+    REQUIRE(!shipping52::submission<later>(sites,image,code));
+    for (const auto r : {0x153,0x4b3,0x711,0x721}) {
+        bytes[r]^=1;
+        REQUIRE(!shipping52::submission<shf>(sites,image,code));
+        bytes[r]^=1;
+    }
+    std::memmove(bytes.data()+0x70b,bytes.data()+0x70e,20);
+    bytes[0x70e]=0x30;
+    bytes[0x4b3]=0xa;
+    REQUIRE(shipping52::submission(sites,image,code));
     rel(0x332,0x400); rel(0x486,0x400);
     REQUIRE(!shipping52::submission(sites,image,code));
 }
@@ -943,9 +1044,14 @@ void indexed52_contracts() {
     next.image = Image::shipping532;
     REQUIRE(next.indexed_pairs() && next.allocation_slate() && !next.legacy_passes());
     REQUIRE(!next.loading_slate() && !layout.loading_slate());
-    auto allocation_load = next;
-    allocation_load.image = Image::shipping544;
-    REQUIRE(allocation_load.loading_slate() && allocation_load.allocation_slate());
+    for (auto image : {Image::shipping542, Image::shipping544}) {
+        auto allocation_load = next;
+        allocation_load.image = image;
+        const auto pair = allocation_load.pair_layout();
+        REQUIRE(pair.init_slot == 0x2e0 && pair.secondary_fraction == 0xf0 && pair.resolve == 0x2530);
+        REQUIRE(allocation_load.loading_slate() && allocation_load.allocation_slate() &&
+            allocation_load.direct_bootstrap() && allocation_load.deferred_settings() && allocation_load.indexed_all_views());
+    }
     REQUIRE(next.pair_layout().resolve == 0x24f0 && !next.local_view_return_rva);
     other.adapter = &next;
     REQUIRE(other.culling_eye(-1,offset,false) == 0 && !other.complete());
@@ -1064,11 +1170,12 @@ void startup() {
             for (unsigned patch = 0; patch <= 5; ++patch) {
                 const auto* blocked = version_blocker(major, minor, patch);
                 const bool legacy = major == 4 && minor == 27 && patch == 2;
-                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping532, Image::shipping544, Image::shipping57, Image::development58,
+                for (const auto image : {Image::unknown, Image::shipping427, Image::shipping52, Image::shipping532, Image::shipping542, Image::shipping544, Image::shipping57, Image::development58,
                                          Image::development59, Image::shipping59}) {
                     const bool exact = (legacy && image == Image::shipping427) || (major == 5 &&
                         ((minor == 2 && patch <= 1 && image == Image::shipping52) ||
                          (minor == 3 && patch == 2 && image == Image::shipping532) ||
+                         (minor == 4 && patch == 2 && image == Image::shipping542) ||
                          (minor == 4 && patch == 4 && image == Image::shipping544) ||
                          (minor == 7 && patch <= 4 && image == Image::shipping57) ||
                          (minor == 8 && patch == 4 && image == Image::development58) ||
@@ -1076,7 +1183,7 @@ void startup() {
                     REQUIRE(version_matches(image, major, minor, patch) == exact);
                 }
                 REQUIRE((!blocked) == (legacy || major == 5 && ((minor == 2 && patch <= 1) || (minor == 3 && patch == 2) ||
-                    (minor == 4 && patch == 4) || (minor == 7 && patch <= 4) ||
+                    (minor == 4 && (patch == 2 || patch == 4)) || (minor == 7 && patch <= 4) ||
                     (minor == 8 && patch == 4) || (minor == 9 && patch == 0))));
                 auto request = good_start;
                 request.known_adapter = false; // Even a matching semver cannot authorize a custom image.
@@ -1684,7 +1791,7 @@ void temporal_views(Image image, int aa) {
     using namespace uevr::quadview::temporal;
     const bool legacy = image == Image::shipping427;
     const bool newer = image == Image::shipping532;
-    const bool all_views = image == Image::shipping544;
+    const bool all_views = image == Image::shipping542 || image == Image::shipping544;
     EngineAdapter a{};
     a.image=image;
     a.screen_percentage=newer ? 0x110 : 0xf0;
@@ -1699,8 +1806,8 @@ void temporal_views(Image image, int aa) {
     if (all_views) {
         a.screen_percentage=0x120;
         a.pass_offset=0x14e0;
-        a.unconstrained_offset=shipping544::unconstrained;
-        a.constrained_offset=shipping544::unscaled;
+        a.unconstrained_offset=shipping54::unconstrained;
+        a.constrained_offset=shipping54::unscaled;
         a.temporal_cut=0x1aec;
         a.temporal_jitter=0x1650;
         REQUIRE(a.indexed_all_views() && a.direct_bootstrap() && a.indexed_pairs());
@@ -1834,6 +1941,29 @@ void temporal_views(Image image, int aa) {
     }
     REQUIRE(views==untouched);
     REQUIRE(prepare_views(config,previous,layout,ptrs,4) && views==untouched);
+    if (image == Image::shipping542) {
+        // Run the actual cut writer for both TAA and TSR. Only the first
+        // verified pair and the change to the stable key need a reset.
+        HistoryRotation history;
+        Target input{layout.viewport,layout.resource,layout.generation,256,64};
+        constexpr uintptr_t destination = 400;
+        for (unsigned i=0;i<16;++i) {
+            ++input.resource;
+            auto next = layout;
+            next.resource = input.resource;
+            history.apply(next,input);
+            views = untouched;
+            if (i==8) { views[1][a.temporal_cut]=1; } // Engine-requested cut.
+            const auto reset = previous.needs_cut(next);
+            REQUIRE(reset == (i<3));
+            REQUIRE(prepare_views(config,previous,next,ptrs,4) && previous==next);
+            for (int j=0;j<4;++j) {
+                REQUIRE(views[j][a.temporal_cut] == (reset || (i==8 && j==1)));
+            }
+            history.observe(next.epoch,input,{input,destination,31,true});
+        }
+        REQUIRE(views==untouched);
+    }
     REQUIRE(!renderer(config,family).count); // Not a renderer-owned copy.
     for (auto& v:views) { v[a.temporal_cut+13]=1; }
     if (all_views) {
@@ -1932,7 +2062,7 @@ void temporal_views(Image image, int aa) {
 void temporal_contracts() {
     using namespace uevr::quadview::temporal;
     temporal_views(Image::shipping427,2);
-    for (const auto image : {Image::shipping52,Image::shipping532,Image::shipping544}) {
+    for (const auto image : {Image::shipping52,Image::shipping532,Image::shipping542,Image::shipping544}) {
         temporal_views(image,2);
         temporal_views(image,4);
     }
@@ -2041,7 +2171,7 @@ void slate_load_contracts() {
     REQUIRE(!expired.pause_slate(tick,tick+90s));
     REQUIRE(!expired.failed(true,true,300) && !expired.pause_slate(tick,tick+1s));
 
-    // 5.4.4: LoadMap, a successful scene, then a short burst of late views.
+    // 5.4.2 and 5.4.4: LoadMap, a successful scene, then a short burst of late views.
     // The original 350 ms deadline and every journal receipt still matter.
     Recovery resume{};
     constexpr XrTime load = 1'000'000'000, now = load + 2'000'000'000;
@@ -2095,6 +2225,171 @@ void slate_load_contracts() {
     s.native_return.rendered(ticket,10,42,9,true);
     REQUIRE(!s.native_return.accept(10,42,10) && !s.native_return.accept(11,42,9));
     REQUIRE(s.native_return.accept(10,42,9) && s.native_controls_available());
+}
+
+void cinematic_pair_contracts() {
+    const auto owner = handle<XrSession>(1);
+    const auto stage = handle<XrSpace>(2), view = handle<XrSpace>(3);
+    struct Chain { XrSwapchain handle; int32_t width, height; };
+    Chain a{handle<XrSwapchain>(4),1920,1080}, b{handle<XrSwapchain>(5),1920,1080};
+    const Chain menu{handle<XrSwapchain>(6),640,480};
+    const auto layer = [&](Chain chain, XrEyeVisibility eye) {
+        XrCompositionLayerQuad l{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        l.space = stage;
+        l.eyeVisibility = eye;
+        l.subImage = {chain.handle,{{0,0},{chain.width,chain.height}},0};
+        return l;
+    };
+    auto l = layer(a,XR_EYE_VISIBILITY_LEFT), r = layer(b,XR_EYE_VISIBILITY_RIGHT);
+    auto ui = layer(menu,XR_EYE_VISIBILITY_BOTH);
+    ui.space = view;
+    const auto base = [](auto& value) { return reinterpret_cast<XrCompositionLayerBaseHeader*>(&value); };
+    std::array list{base(l),base(r),base(ui)};
+    CinematicPair pair{owner,7,0,a.handle,b.handle};
+    REQUIRE(pair.expanded_movie(3840,1080,1920,1080));
+    REQUIRE(pair.expanded_movie(2560,720,1280,720));
+    REQUIRE(!pair.expanded_movie(1920,1080,1920,1080));
+    REQUIRE(!pair.expanded_movie(3840,1080,1920,720));
+    REQUIRE(!pair.expanded_movie(5120,1080,2560,1080));
+    REQUIRE(!pair.expanded_movie(0,0,0,0));
+    REQUIRE(!pair.expanded_movie(32768,9216,16384,9216));
+    auto movie = pair;
+    movie.returning = 2;
+    REQUIRE(!movie.expanded_movie(3840,1080,1920,1080));
+    movie.epoch = 0;
+    REQUIRE(movie.expanded_movie(3840,1080,1920,1080));
+    movie.owner = XR_NULL_HANDLE;
+    REQUIRE(!movie.expanded_movie(3840,1080,1920,1080));
+    const auto present = [&](size_t n = 2, uint64_t epoch = 7, uint64_t ticket = 0) {
+        return pair.matches(owner,epoch,ticket,stage,view,a,b,menu,std::span{list}.first(n));
+    };
+    REQUIRE(present() && present(3));
+    REQUIRE(!present(1) && !present(2,8) && !present(2,0,7));
+    pair.owner = handle<XrSession>(42);
+    REQUIRE(!present());
+    pair.owner = owner;
+    pair.right = XR_NULL_HANDLE;
+    REQUIRE(!present());
+    pair.right = a.handle;
+    REQUIRE(!present());
+    pair.right = b.handle;
+    std::swap(list[0],list[1]);
+    REQUIRE(!present());
+    std::swap(list[0],list[1]);
+    r.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    REQUIRE(!present());
+    r.eyeVisibility = XR_EYE_VISIBILITY_RIGHT;
+    r.subImage.imageArrayIndex = 1;
+    REQUIRE(!present());
+    r.subImage.imageArrayIndex = 0;
+    --r.subImage.imageRect.extent.width;
+    REQUIRE(!present());
+    ++r.subImage.imageRect.extent.width;
+    r.space = view;
+    REQUIRE(!present());
+    r.space = stage;
+    b.handle = menu.handle;
+    REQUIRE(!present());
+    b.handle = pair.right;
+    list[2] = base(r);
+    REQUIRE(present() && !present(3));
+    list[1] = nullptr;
+    REQUIRE(!present());
+    XrCompositionLayerCylinderKHR cyl{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+    cyl.space = stage;
+    cyl.eyeVisibility = l.eyeVisibility;
+    cyl.subImage = l.subImage;
+    auto other = cyl;
+    other.eyeVisibility = r.eyeVisibility;
+    other.subImage = r.subImage;
+    list[1] = base(other);
+    REQUIRE(!present());
+    list[0] = base(cyl);
+    REQUIRE(present());
+    pair.epoch = 0;
+    REQUIRE(!present(2,0));
+    pair.returning = 9;
+    REQUIRE(present(2,0,9) && !present(2,0,10));
+    pair.epoch = 7;
+    REQUIRE(!present(2,7,9));
+
+    Recovery recovery{};
+    REQUIRE(!recovery.failed(true,true,1));
+    for (int i = 1; i <= 4200; ++i) {
+        if (recovery.failed(false,false,i*25'000'000LL)) { REQUIRE(false); }
+    }
+    REQUIRE(recovery.startup_complete && !recovery.consecutive && !recovery.warm_frames);
+    REQUIRE(!recovery.failed(true,false,106'000'000'000LL));
+    auto stale = recovery;
+    REQUIRE(stale.failed(true,false,107'000'000'000LL));
+    REQUIRE(!recovery.failed(true,true,106'025'000'000LL) && !recovery.consecutive);
+}
+
+void rotating_output_history() {
+    const Target a{400,11,0,2560,1400}, b{400,12,0,2560,1400};
+    const StableSceneCopy first{a,21,31,true}, second{b,21,31,true};
+    HistoryRotation rotation;
+    const auto key = [&](Target t, uint64_t epoch = 1) {
+        temporal::Layout layout{epoch,t.generation,t.viewport,123,t.resource,{1,2,3,4}};
+        rotation.apply(layout,t);
+        return layout;
+    };
+    const auto raw = key(a);
+    REQUIRE(raw.needs_cut(key(b)));
+    rotation.observe(1,a,first);
+    rotation.observe(1,a,first);
+    REQUIRE(key(a) == raw && key(a).needs_cut(key(b)));
+    rotation.observe(1,b,second);
+    const auto stable = key(a);
+    REQUIRE(stable.resource == first.destination && stable.owned_width == a.width);
+    REQUIRE(!stable.needs_cut(key(b)) && stable.needs_cut(raw));
+    REQUIRE(stable.needs_cut(key(b,2)) && stable.needs_cut(key(b,0)));
+    for (int i=0;i<5;++i) {
+        auto other = b;
+        if (i==0) { ++other.viewport; }
+        if (i==1) { ++other.generation; }
+        if (i==2) { ++other.width; }
+        if (i==3) { ++other.height; }
+        if (i==4) { other.resource = first.destination; }
+        REQUIRE(stable.needs_cut(key(other)) && !key(other).owned_width);
+    }
+    auto changed = key(b);
+    ++changed.scene;
+    REQUIRE(stable.needs_cut(changed));
+    changed = key(b);
+    ++changed.states[2];
+    REQUIRE(stable.needs_cut(changed));
+    changed = key(b);
+    ++changed.tiles[1].x;
+    REQUIRE(stable.needs_cut(changed));
+    changed = key(b);
+    changed.interrupted();
+    REQUIRE(stable.needs_cut(changed));
+    for (int i=0;i<5;++i) {
+        rotation.observe(1,a,first);
+        auto different = second;
+        if (i==0) { different.ordered = false; }
+        if (i==1) { ++different.queue; }
+        if (i==2) { ++different.destination; }
+        if (i==3) { different.destination = b.resource; }
+        if (i==4) { ++different.input.resource; }
+        rotation.observe(1,b,different);
+        REQUIRE(stable.needs_cut(key(a)));
+    }
+    // This is not a small reusable swapchain. New input addresses must
+    // not interrupt a proven output with the same four view histories.
+    rotation.observe(1,a,first);
+    rotation.observe(1,b,second);
+    for (unsigned i=0;i<128;++i) {
+        auto next = a;
+        next.resource = 100+i;
+        REQUIRE(!stable.needs_cut(key(next)));
+        rotation.observe(1,next,{next,21,31,true});
+    }
+    auto resized = b;
+    ++resized.width;
+    rotation.observe(1,resized,{resized,21,31,true});
+    REQUIRE(!key(a).owned_width && !key(resized).owned_width);
 }
 
 void frame_journal() {
@@ -2298,6 +2593,40 @@ void frame_journal() {
     const auto consume = [&] {
         return journal.consume(out,s.epoch,s.frame,s.time,s.space,chain,true,&mirror);
     };
+    {
+        auto owned = target;
+        owned.resource += 1;
+        StableSceneCopy copy{target,owned.resource,0x345,false};
+        REQUIRE(!copy.origin(owned,copy.queue).eligible());
+        copy.ordered = true;
+        REQUIRE(!copy.origin(owned,0).eligible() && !copy.origin(owned,copy.queue+1).eligible());
+        for (int i=0;i<5;++i) {
+            auto wrong = owned;
+            if (i==0) { ++wrong.viewport; }
+            if (i==1) { ++wrong.generation; }
+            if (i==2) { ++wrong.width; }
+            if (i==3) { ++wrong.height; }
+            if (i==4) { ++wrong.resource; }
+            REQUIRE(!copy.origin(wrong,copy.queue).eligible());
+        }
+        auto alias = copy;
+        alias.destination = target.resource;
+        REQUIRE(!alias.origin(target,alias.queue).eligible());
+        REQUIRE(publish() && echo() && !journal.claim(s.epoch,s.frame,owned,s.time));
+        journal.reset();
+        REQUIRE(publish() && echo());
+        const auto engine = copy.origin(owned,copy.queue);
+        const auto pending = journal.claim(s.epoch,s.frame,engine,s.time,nullptr,nullptr,&copy);
+        REQUIRE(engine == target && pending && pending->target == engine &&
+            pending->packet.key.resource == engine.resource && !claim());
+        journal.reset();
+        REQUIRE(publish() && echo());
+        auto screen = journal.desktop_only(s.epoch,s.frame,s.time,s.space);
+        REQUIRE(!screen.eye(s.epoch,owned,0) && screen.eye(s.epoch,engine,0));
+        copy.input.resource += 2;
+        REQUIRE(!screen.eye(s.epoch,copy.origin(owned,copy.queue),0));
+        journal.reset();
+    }
     source.requires_echo = true;
     REQUIRE(publish() && !echo() && !claim());
     journal.reset();
@@ -2730,6 +3059,48 @@ void frame_journal() {
         for (size_t i = 0; i < 4; ++i) { source.packet.expected[i].rect = source.layout[i]; }
         source.observed = observe(source.packet);
     };
+    {
+        start_draw();
+        const StableSceneCopy snapshot{target,target.resource+1,73,true};
+        REQUIRE(journal.publish(source) && echo());
+        REQUIRE(journal.claim(s.epoch,s.frame,target,s.time,nullptr,nullptr,&snapshot));
+        const auto history_key = [&] {
+            HistoryRotation saved;
+            Scene prepared{};
+            REQUIRE(journal.prepare(s.epoch,target.width,target.height,prepared,&saved));
+            temporal::Layout key{s.epoch,target.generation,target.viewport,source.render_scene,target.resource};
+            saved.apply(key,target);
+            return key.resource;
+        };
+        const auto rotate = [&] {
+            start_draw();
+            REQUIRE(history_key() == target.resource);
+            auto rotated = snapshot;
+            rotated.input.resource += 2;
+            source.target = rotated.input;
+            source.packet.key.resource = rotated.input.resource;
+            source.observed = observe(source.packet);
+            REQUIRE(journal.publish(source) && echo());
+            REQUIRE(journal.claim(s.epoch,s.frame,rotated.input,s.time,nullptr,nullptr,&rotated));
+            source.target = target;
+            source.packet.key.resource = target.resource;
+            start_draw();
+            REQUIRE(history_key() == snapshot.destination);
+        };
+        rotate();
+        REQUIRE(journal.publish(source) && echo());
+        auto wrong = target;
+        wrong.resource = snapshot.destination;
+        REQUIRE(!journal.claim(s.epoch,s.frame,wrong,s.time,nullptr,nullptr,&snapshot));
+        REQUIRE(history_key() == target.resource);
+        start_draw();
+        REQUIRE(journal.publish(source) && echo());
+        REQUIRE(journal.claim(s.epoch,s.frame,target,s.time,nullptr,nullptr,&snapshot));
+        rotate();
+        journal.reset();
+        start_draw();
+        REQUIRE(history_key() == target.resource);
+    }
     // A resize arriving between Draw and render confirmation does not
     // blank a frame, mix old and new rectangles, or make a receipt reusable.
     start_draw();
@@ -3048,6 +3419,8 @@ void layer_files(const std::filesystem::path& directory) {
 int main(int argc, char** argv) {
     chained57_contracts();
     slate_load_contracts();
+    cinematic_pair_contracts();
+    rotating_output_history();
     temporal_contracts();
     legacy_product_contracts();
     media_layers();

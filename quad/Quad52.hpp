@@ -64,12 +64,17 @@ struct Sites {
 // Same direct Present call sequence, different command context member.
 // Do not accept these shapes interchangeably or infer the RHI owner
 // from a successful match.
-enum class Submission { ue52, ue532, ue544 };
+enum class Submission { ue52, ue532, ue544, ue542 };
 template<Submission variant = Submission::ue52, class Code>
 std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& image, Code& code) {
     using image_contract::witness;
-    constexpr uint16_t context = variant == Submission::ue544 ? 0xb40 : variant == Submission::ue532 ? 0xac0 : 0xa40;
-    constexpr unsigned end_call = variant == Submission::ue544 ? 0x52 : 0x59;
+    constexpr bool earlier54 = variant == Submission::ue542;
+    constexpr bool family54 = variant == Submission::ue544 || earlier54;
+    constexpr uint16_t context = family54 ? 0xb40 : variant == Submission::ue532 ? 0xac0 : 0xa40;
+    constexpr unsigned end_call = family54 ? 0x52 : 0x59;
+    // PresentChecked moves independently of the outer viewport and queue.
+    constexpr unsigned dxgi = earlier54 ? 0x10e : 0x10b;
+    constexpr uint8_t swapchain = earlier54 ? 0x40 : 0x30;
     if (!s.end || !s.checked || s.flush <= 0x33) { return {}; }
     const auto relative = [&](uintptr_t field) -> uintptr_t {
         int32_t d{};
@@ -85,12 +90,12 @@ std::optional<DirectPresent> submission(const Sites& s, const unwind::Layout& im
         !witness(code,present+0x1aa,{0xba,1,0,0,0,0x48,0x8b,0x89,uint8_t(context&0xff),uint8_t(context>>8),0,0,0xe8}) ||
         relative(present+0x1b7) != s.flush-0x33 || !witness(code,s.flush+4,{0x44,0x8b,0xe2}) ||
         !witness(code,present+0x1f2,{0x8b,0xd7,0x48,0x8b,0xcb,0xe8}) || relative(present+0x1f8) != s.checked ||
-        !witness(code,s.checked+0x10b,{0x48,0x8b,0x4f,0x30,0x48,0x85,0xc9,0x74,0x43,0x48,0x8b,1,
+        !witness(code,s.checked+dxgi,{0x48,0x8b,0x4f,swapchain,0x48,0x85,0xc9,0x74,0x43,0x48,0x8b,1,
             0x44,0x8b,0xc3,0x8b,0xd5,0xff,0x50,0x40})) { return {}; }
     const auto gpu_count = relative(present+0x32);
     if (gpu_count%4 || !image.data.covers(gpu_count,4) ||
         gpu_count != relative(present+0x186)) { return {}; }
-    return DirectPresent{s.checked+0x11f,present+0x1fc,s.end+end_call+5,gpu_count};
+    return DirectPresent{s.checked+dxgi+0x14,present+0x1fc,s.end+end_call+5,gpu_count};
 }
 
 template<class Read>

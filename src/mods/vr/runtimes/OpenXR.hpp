@@ -194,6 +194,7 @@ public:
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
         , uevr::quadview::DesktopMirror* mirror = nullptr, const uevr::quadview::NativeCopy* native_copy = nullptr
         , const uevr::quadview::DesktopSlate* loading_slate = nullptr
+        , const uevr::quadview::CinematicPair* cinematic = nullptr
 #endif
         , const uevr::ue60::GloryFrame* glory = nullptr
     );

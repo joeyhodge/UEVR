@@ -17,7 +17,7 @@
 #include "QuadImage.hpp"
 #include "Quad52.hpp"
 #include "Quad532.hpp"
-#include "Quad544.hpp"
+#include "Quad54.hpp"
 #include "QuadLinkCommon.hpp"
 #include "QuadTemporal.hpp"
 #include "Quad57.hpp"
@@ -102,9 +102,15 @@ const EngineAdapter* reviewed_image() {
                 [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
             return result ? &*result : nullptr;
         }
+        if (version_matches(Image::shipping542,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
+                            HIWORD(file.dwFileVersionLS))) {
+            static const auto result = shipping54::discover<Image::shipping542>(image,utility::get_module_size(utility::get_executable()).value_or(0),
+                [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
+            return result ? &*result : nullptr;
+        }
         if (version_matches(Image::shipping544,HIWORD(file.dwFileVersionMS),LOWORD(file.dwFileVersionMS),
                             HIWORD(file.dwFileVersionLS))) {
-            static const auto result = shipping544::discover(image,utility::get_module_size(utility::get_executable()).value_or(0),
+            static const auto result = shipping54::discover<Image::shipping544>(image,utility::get_module_size(utility::get_executable()).value_or(0),
                 [&](uintptr_t p, void* out, size_t n) { return memory.read(memory.context,p,out,n); });
             return result ? &*result : nullptr;
         }
@@ -287,9 +293,12 @@ const char* settings_blocker(const EngineAdapter& adapter, bool& shared_exposure
         }
         static const Settings54 settings{};
         deferred = &settings;
-        // The project setting is read-only. No reviewed planar hook on 5.4.
+        // Read-only project setting. Only install the complete optional
+        // group after tagged CVar verification, before the first Native draw.
         if (qualifying) {
-            if (auto p = planar_blocker(settings.clip.read(&sdk::IConsoleVariable::TryGetInt))) { return p; }
+            const auto clip=settings.clip.read(&sdk::IConsoleVariable::TryGetInt);
+            if (auto p = planar_blocker(clip,clip == 1 && adapter.image == Image::shipping542 &&
+                    adapter.planar.construct && install_renderer_adapter(adapter,true))) { return p; }
         }
     }
     const auto integer = [deferred](Registration54 Settings54::*slot, const wchar_t* name, const wchar_t* module = L"Engine") {
@@ -342,9 +351,11 @@ const EngineAdapter* verified_engine_adapter() {
         return shipping532::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
             adapter : nullptr;
     }
-    if (adapter->image == Image::shipping544) {
-        return shipping544::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }) ?
-            adapter : nullptr;
+    if (adapter->reviewed54()) {
+        const auto code = [&](uintptr_t p, auto& dst) { return memory.load(p, dst); };
+        const bool match = adapter->image == Image::shipping542 ?
+            shipping54::constructor<Image::shipping542>(ctor,code) : shipping54::constructor<Image::shipping544>(ctor,code);
+        return match ? adapter : nullptr;
     }
     if (adapter->direct.dxgi_return) {
         return shipping57::constructor(ctor, [&](uintptr_t p, auto& dst) { return memory.load(p, dst); }, adapter->shape57) ?

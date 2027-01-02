@@ -32,7 +32,7 @@
 
 class VR;
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-namespace uevr::quadview { struct DesktopMirror; struct NativeCopy; }
+namespace uevr::quadview { struct DesktopMirror; struct NativeCopy; struct StableSceneCopy; }
 #endif
 namespace uevr::dispatch_movie { struct Frame; }
 namespace runtimes { struct OpenXR; }
@@ -150,7 +150,8 @@ private:
     bool stage_quad_movie(d3d12::CommandContext& commands, const uevr::dispatch_movie::Frame& movie,
         D3D12_RESOURCE_STATES source_state);
     void draw_quad_spectator(const uevr::quadview::DesktopMirror& mirror, uevr::desktop_spectator::Eye eye,
-        d3d12::TextureContext& empty_ui, D3D12_RESOURCE_STATES handoff, const QuadSlateCopy& slate);
+        d3d12::TextureContext& empty_ui, D3D12_RESOURCE_STATES handoff, const QuadSlateCopy& slate,
+        const uevr::quadview::StableSceneCopy* snapshot);
 #endif
     void release_retired_spectator_capture_reads();
     bool retain_spectator_capture_read(const d3d12::CommandContext& commands, const d3d12::TextureContext& source
@@ -321,6 +322,14 @@ private:
     // Declared before the copy contexts so destruction drains them first.
     std::array<ComPtr<ID3D12Resource>, 3> m_nascar_scene_copy_sources{};
     std::array<ComPtr<ID3D12Resource>, 3> m_swgr_scene_copy_sources{};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    struct {
+        std::array<ComPtr<ID3D12Resource>, 3> sources{};
+        ComPtr<ID3D12Resource> destination{};
+        ComPtr<ID3D12CommandQueue> queue{};
+        bool fault{};
+    } m_quad_shf_copy;
+#endif
     std::array<d3d12::CommandContext, 3> m_game_tex_commands{};
     d3d12::CommandContext m_shf_mono_scene_commands{};
     bool m_shf_scene_retirement_deferred{};
@@ -509,7 +518,8 @@ private:
 #endif
         );
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-        bool copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state);
+        bool copy_quad_scene(ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+            const uevr::quadview::StableSceneCopy* snapshot);
 #endif
         bool retire_dispatch_movie(bool drain);
         uint64_t dispatch_movie_failed_epoch{};

@@ -354,7 +354,10 @@ public:
     std::shared_ptr<uevr::quadview::Session> quad_render_observer() const {
         return quad_attached() ? m_quad_render_session : nullptr;
     }
-    const char* quad_blocker() const;
+    const char* quad_blocker(bool presenting_shf_movie = false) const;
+    bool quad_shf_movie() const {
+        return m_quad_shf_movie.load(std::memory_order_acquire) && is_using_2d_screen();
+    }
     auto quad_engine_tick() const { return m_last_engine_tick.load(std::memory_order_relaxed); }
     void service_quad_switch();
     void quad_status(const char* reason);
@@ -1378,6 +1381,9 @@ private:
     std::chrono::steady_clock::time_point m_shf_auto_2d_last_sample{};
     bool m_shf_auto_2d_active{false};
     bool m_shf_auto_2d_previous_mode{false};
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+    std::atomic<bool> m_quad_shf_movie{};
+#endif
     std::chrono::steady_clock::time_point m_mixtape_auto_2d_last_sample{};
     std::atomic_bool m_mixtape_auto_2d_active{false};
     bool m_mixtape_auto_2d_previous_mode{false};
