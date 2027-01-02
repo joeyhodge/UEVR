@@ -52,7 +52,7 @@ or that the commands took effect. Recheck the live values, the Quad status
 in VR > Unreal, and actual gameplay before treating a setup as working.
 
 For comparison, these are **game Engine.ini** lines for built-in TAA on
-a verified UE5.2 / 5.3.2 / 5.4.4 temporal layout, **not** a user script:
+a verified UE5.2 / 5.3.2 / 5.4.2 / 5.4.4 temporal layout, **not** a user script:
 
 ```ini
 [SystemSettings]
@@ -84,7 +84,7 @@ changed, then restart in Native. Quad doesn't install a script or edit the INI.
   discovery and instance creation only, suppress the matching implicit copy of
   Quad-Views-Foveated. Other implicit layers are not disabled or reordered. Existing
   explicit path/list overrides still block the pilot; they are not overwritten.
-- Use a **verified Win64 layout**: UE4.27.2, UE5.2, UE5.3.2, UE5.4.4 or UE5.7 Shipping (see below), UE5.8.4 Development
+- Use a **verified Win64 layout**: UE4.27.2, UE5.2, UE5.3.2, UE5.4.2, UE5.4.4 or UE5.7 Shipping (see below), UE5.8.4 Development
   (CL 58902052) or UE5.9.0 Development or Shipping (CL 61469031).
   Neither a game name nor a version or changelist alone is sufficient.
   The pilot requires D3D12, non-instanced, one
@@ -106,7 +106,7 @@ rendering local player, OpenXR, Native stereo, Game aim, no Native Fix, no rooms
   Prefer the game's exposure at `r.EyeAdaptationQuality=2` on verified layouts.
   Only use manual exposure (`0`) if the Native image looks correct with it.
   Some Shipping builds ignore console overrides.
-- **UE5.2, UE5.3.2 and UE5.4.4:** Off and FXAA remain available. With a matching
+- **UE5.2, UE5.3.2, UE5.4.2 and UE5.4.4:** Off and FXAA remain available. With a matching
   **TAA/TSR constructor** in `quad-preflight`, try built-in TAA
   (`r.AntiAliasingMethod=2`, `r.TemporalAA.Upsampling=0`) or built-in TSR
   (`r.AntiAliasingMethod=4`). Choose before injection and restart to change
@@ -229,7 +229,7 @@ The deadline is a trigger,
 not a guarantee that the runtime will finish switching in that time. A valid projection or a
 non-rendering frame resets the deadline. Never retry Quad automatically or relabel old poses.
 
-On verified UE5.4.4 and UE5.7 Shipping, Slate can keep presenting while a synchronous
+On verified UE5.4.2, UE5.4.4 and UE5.7 Shipping, Slate can keep presenting while a synchronous
 map load stops the game tick. After 16 successful projections, a Present
 without a render-frame ticket may submit just the current dedicated game
 UI. Require a fresh copy and release, a single whole binocular UI layer in
@@ -240,7 +240,7 @@ scene or count as a four-view submission. ImGui alone cannot qualify.
 During a return to Native the same bounded tick check pauses the 600-Present
 watchdog, but a newly verified stereo pair is still required.
 
-On UE5.4.4 only, for five seconds after a verified UI-only load, 16 fresh
+On verified UE5.4.2 and UE5.4.4 only, for five seconds after a verified UI-only load, 16 fresh
 projections can qualify a short burst of two or three late four-view renders
 for one final attempt. Require uninterrupted advancing frame, serial and
 sample time in the same session and storage, with no pending image or linked
@@ -311,7 +311,7 @@ UE5.0 through 5.9, UE6.0 and unknown versions, including missing or conflicting 
 | 5.1 | No verified layout. Family and State move relative to 5.0. |
 | 5.2.0-5.2.1 | One monolithic Win64 Shipping layout. Optional built-in TAA/TSR and linked lighting; no global clip planes. The reviewed 5.2.0 source matches the 5.2.1 paths, not a separate runtime test. |
 | 5.3.2 | One monolithic Win64 Shipping layout, direct single-GPU D3D12 only. Optional built-in TAA/TSR; no linked lighting or global clip planes. Other 5.3 builds stay Native. |
-| 5.4.4 | One monolithic Win64 Shipping layout. Direct single-GPU D3D12 and built-in AA only, no linked lighting or global clip planes. Requires a matching renderer copy even with Off or FXAA. |
+| 5.4.2, 5.4.4 | One monolithic Win64 Shipping layout per patch. Direct single-GPU D3D12 and built-in AA only, no linked lighting. Global clip planes require the additional 5.4.2 planar checks below. Both patches require a matching renderer copy even with Off or FXAA. |
 | Other 5.4 and 5.5 | No approved adapter. Verify indexed growth, Draw, renderer copies and Present per layout. RenderTargetDepth appears in 5.5. |
 | 5.6 | No verified exposure and submission adapter. |
 | 5.7.0-5.7.4 | Three monolithic Win64 Shipping code shapes for one ABI, not every patch or compiler configuration. See the 5.7 checks below. The Editor layout differs. |
@@ -333,8 +333,8 @@ The tool reads the PE and its version resource without launching the game. It ac
 multiple paths in argument order. For 4.27.2 it reports the base layout, AA/exposure
 and the additional temporal history/driver evidence separately. Product version
 metadata alone never establishes a 4.27.2 match. For UE5.0 it reports the separate resolve requirement;
-for 5.1-5.5 it compares the 5.2 anchor groups except for 5.3.2 and 5.4.4, and for 5.6-5.7 the 5.7 groups.
-The 5.3.2 and 5.4.4 comparisons check viewport dispatch, indexed player allocation, culling, paired exposure,
+for 5.1-5.5 it compares the 5.2 anchor groups except for 5.3.2, 5.4.2 and 5.4.4, and for 5.6-5.7 the 5.7 groups.
+The 5.3.2, 5.4.2 and 5.4.4 comparisons check viewport dispatch, indexed player allocation, culling, paired exposure,
 screen drivers, viewport, texture ownership and direct Present independently.
 Both an ordinary texture and a back-buffer wrapper can use the same native
 getter. A getter match alone never identifies which one the game is presenting.
@@ -363,7 +363,7 @@ the consecutive miss limit. After the first accepted projection, two consecutive
 to Native. Hidden frames and independent movies reset this check. This does not
 relax pose validity, reuse a frame, or switch back to Quad automatically.
 
-The 4.27.2, 5.2, 5.3.2, 5.4.4 and 5.7 adapters use the engine version only to select a one-time check at opt-in
+The 4.27.2, 5.2, 5.3.2, 5.4.2, 5.4.4 and 5.7 adapters use the engine version only to select a one-time check at opt-in
 startup. It walks bounded Win64 unwind records, not a list of game names, PDB IDs or
 absolute addresses. The Draw and LocalPlayer allocation code, constructor call and
 layout, viewport owner and getter, renderer and shader slots, and direct Present
@@ -442,20 +442,57 @@ The simulator showed the crowd, a single strike zone and the pitch cursor in
 both eyes on this build. This is not a physical headset test or a guarantee
 of a steady frame rate. Return to Native before changing the two options.
 
-On 5.4.4 the OpenXR instance can precede UESDK's tagged console interface check.
+On 5.4.2 and 5.4.4 the OpenXR instance can precede UESDK's tagged console interface check.
 Keep the first session Native and verify the project and graphics settings during Native Draw.
 An unreadable setting is not zero. The two renderer-owned views must match the
 Native pair before a switch, including for spatial AA. The game-thread family
 must have an empty `AllViews`; on the renderer, require the ordered `Views`
 prefix in `AllViews`. Never treat appended captures or custom render passes as eyes.
 
-The 5.4.4 adapter also cross-checks the postprocess blend, quality and
+The 5.4 adapters also cross-check the postprocess blend, quality and
 show-flag paths for the vignette intensity. Quad centers four independent
 vignettes on different rectangles. Remove just that effect on the four
 verified main views before the renderer copies them, preserving grain, the
 global tonemapper quality, Native and non-gameplay captures.
 
-On 5.2, 5.3.2 and 5.4.4, recheck a fresh Native pair and submission when switching, since a level
+The two 5.4 layouts differ in view initialization, constructor code and
+PresentChecked. Require the entire matching layout; never substitute missing
+sites from the other patch. Silent Hill f already snapshots the viewport
+before submission. With Quad attached, verify the original engine texture,
+retain it until its copy slot retires and check the copy fence on the XR queue.
+Only this Present can associate that snapshot with the original render ticket.
+The mirror and headset read the owned copy, not the volatile engine resource.
+
+For built-in temporal AA, Silent Hill f can supply a different BGRA texture
+on **every** Draw. Treating that address as a camera cut destroys all four
+histories. After two different verified inputs reach the same owned output
+on the bound queue, use the output identity and dimensions **only** for the
+history comparison. Keep the original resource in the render packet and require
+an exact match at Present. A different viewport, generation, scene, layout,
+view state, mode or interrupted Draw still requests a cut. Never clear a cut
+requested by the game. No previous image or render ticket is reused.
+
+Silent Hill f can replace the scene with a prerendered movie for longer than
+the Native return timeout. During its automatic 2D interval, do not render or
+submit a four-view projection. Require the verified desktop-sized movie source,
+an ordered copy on the bound queue, both eye images drawn and released this
+Present, and two full matching eye layers in the current session. Only a
+successful presentation can interrupt the missed-frame count. If returning to
+Native, it can renew the wait but cannot complete the stereo ticket. The first
+3D frame still needs fresh engine and submission evidence. Manually selecting
+2D is not an exception to the Quad settings checks. For a verified 16:9
+movie expanded across twice the desktop width, fit the full picture once;
+mirror the newly drawn image before adding Slate for Full spectator mode.
+To check this path, enter Quad at the title screen, start a new game and let
+the opening movie play through. Check both eyes and the mirror on return to
+gameplay. Compare stationary foliage in Quad, Native and Quad again, using
+the same screen percentage. Confirm actual AA in the renderer log rather
+than trusting the saved menu setting. In the 5.4.2 simulator test the
+game selected TSR at 100%. Repeated full-frame flashing stopped, but fine
+foliage can still shimmer in the lower-resolution wide portion of the mirror.
+This check does not establish physical headset or vendor upscaler support.
+
+On 5.2, 5.3.2, 5.4.2 and 5.4.4, recheck a fresh Native pair and submission when switching, since a level
 can change the menu's resolution settings. Verify the live local player methods,
 preallocated storage, indexed history selection and primary view index. Follow the
 engine's own OpenXR Quad pass order: primary/secondary for wide and again for
@@ -576,6 +613,13 @@ Verify the engine pointer and device offset against the local-player draw,
 the shared constructor/destructor table, the visibility call and the
 two-slot shader store. Do not substitute the UE5 writer or change the
 device's view-index mapping; local-player history still needs four indices.
+
+UE5.4.2 has a separate six-argument writer. Check both calls to the visibility
+query, the two-eye capture limit, the uniform output store and the lifetime of
+the same renderer. Require the four private view copies to have distinct
+histories and primary indices 0, 0, 2, 2. Never use this contract for 5.4.4.
+On Silent Hill f the simulator reported visibility and uniform masks of 3
+in Native and 15 in Quad. This verifies routing, not reflection quality.
 
 Only the main renderer's private copies qualify. The source and copied families must
 agree on viewport, scene, count, order, pass and histories. The fixed-size table never

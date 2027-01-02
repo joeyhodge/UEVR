@@ -4539,6 +4539,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
     , uevr::quadview::DesktopMirror* mirror, const uevr::quadview::NativeCopy* native_copy
     , const uevr::quadview::DesktopSlate* loading_slate
+    , const uevr::quadview::CinematicPair* cinematic
 #endif
     , const uevr::ue60::GloryFrame* glory
 ) {
@@ -4951,6 +4952,26 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     bool quad_missed_pose{};
     bool sent_projection{};
     bool loading_ui{};
+    // SHf temporarily stops producing stereo views. Keep the running XR
+    // configuration, but count only a fresh pair of independent movie layers.
+    // Missing or mismatched images spend the normal recovery budget.
+    const bool shf_interval = quad && (use_quad || cinematic) && vr->quad_shf_movie() &&
+        quad->settings_ready() && quad->temporal_config.adapter &&
+        quad->temporal_config.adapter->image == uevr::quadview::Image::shipping542;
+    const auto current_cinematic = [&](const auto& list) {
+        if (!cinematic || !shf_interval || vr->quad_blocker(true) || quad->suspended.load() ||
+            quad->change.phase() != uevr::quadview::Change::idle || debug_submit_empty || packed_stereo ||
+            wants_reinitialize || wants_reset_origin || frame_state.shouldRender != XR_TRUE ||
+            movie_eligible || !omit_native_fix_scene) { return false; }
+        const auto chain = [&](SwapchainIndex index) {
+            const auto it = swapchains.find(uint32_t(index));
+            return it == swapchains.end() ? Swapchain{} : it->second;
+        };
+        return cinematic->matches(session, quad->lifecycle.epoch(), quad->native_return.ticket(),
+            stage_space, view_space, chain(SwapchainIndex::UI), chain(SwapchainIndex::UI_RIGHT),
+            chain(SwapchainIndex::FRAMEWORK_UI), list);
+    };
+    bool showing_cinematic = !use_quad && current_cinematic(layers);
     XrTime quad_confirmed_at{};
     if (use_quad) {
         layers.clear();
@@ -4993,6 +5014,10 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         sent_projection = projected && !movie_override;
         uevr::quadview::compose(layers, quad_layers, projected ? &quad_projection->layer : nullptr,
             reserved, held_movie ? &last_dispatch_movie.quad : fresh_movie);
+        if (!projected && layers.empty() && current_cinematic(quad_layers)) {
+            layers.assign(quad_layers.begin(), quad_layers.end());
+            showing_cinematic = true;
+        }
         // compose normally discards overlays with a rejected projection.
         // Only an independent UI copy from this Present may stand alone.
         if (loading_slate && quad->slate_load && !quad_frame && !projected && !movie_eligible &&
@@ -5018,7 +5043,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             }
         } else if (projected) {
             frame_end_info.displayTime = quad_confirmed_at ? quad_confirmed_at : stamp.time;
-        } else if (loading_ui) {
+        } else if (loading_ui || showing_cinematic) {
             frame_end_info.displayTime = frame_state.predictedDisplayTime;
         } else {
             // A late display prediction can withhold a valid UE4 frame from
@@ -5085,9 +5110,18 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     }
     if (dimmed) { projection_layer_cache.front().next=nullptr; }
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
+    if (showing_cinematic && result == XR_SUCCESS) {
+        SPDLOG_INFO_EVERY_N_SEC(10, "[QuadViews] SHf: fresh movie layers accepted (quad={})", use_quad);
+        if (!use_quad) {
+            // A user may explicitly return to Native during the movie. Keep
+            // waiting for the genuine stereo ticket; never clear it here.
+            quad->drain_attempts = 0;
+            quad->return_gap = {};
+        }
+    }
     if (use_quad) {
         const bool submitted = sent_projection && result == XR_SUCCESS;
-        const bool sent_movie = movie_override && !layers.empty() && result == XR_SUCCESS;
+        const bool sent_movie = (movie_override || showing_cinematic) && !layers.empty() && result == XR_SUCCESS;
         if (result != XR_SUCCESS && mirror) { *mirror = {}; }
         if (sent_movie) { ++quad->movies; }
         if (submitted && quad_confirmed_at) {
@@ -5106,7 +5140,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         const bool overloaded = quad->using_linked52() &&
             quad->recovery.repeated_lateness(visible,submitted,quad_missed_pose);
         const bool track_resume = slate_only && quad->settings_ready() && quad->temporal_config.adapter &&
-            quad->temporal_config.adapter->image == uevr::quadview::Image::shipping544;
+            quad->temporal_config.adapter->reviewed54();
         const bool timed_out = quad->recovery.failed(visible, submitted,
             frame_state.predictedDisplayTime, startup_echo, planar_echo,
             result == XR_SUCCESS && late_render.epoch ? &late_render : nullptr, slate_only, track_resume);
@@ -5114,7 +5148,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             SPDLOG_INFO("[QuadViews] {} late render echoes during a stall; waiting for one fresh projection",
                 quad->recovery.consecutive);
         }
-        if (timed_out || overloaded || quad->suspended.load() || vr->quad_blocker() || XR_FAILED(result)) {
+        if (timed_out || overloaded || quad->suspended.load() || vr->quad_blocker(shf_interval) || XR_FAILED(result)) {
             if (quad->change.request(false)) {
                 quad->missed_deadline.store(timed_out || overloaded);
                 if (overloaded) { SPDLOG_WARN("[QuadViews] UE5.2 repeated late projections; returning to Native"); }

@@ -3,7 +3,7 @@
 #define NOMINMAX
 #include "QuadLink52.hpp"
 #include "Quad532.hpp"
-#include "Quad544.hpp"
+#include "Quad54.hpp"
 #include "QuadLink57.hpp"
 #include "Quad427.hpp"
 #include <cstdio>
@@ -146,17 +146,26 @@ bool review(const wchar_t* path) {
         report("viewport getter",check.viewport()!=0);
         report("texture owner",check.texture()!=0);
     };
-    if (version_matches(Image::shipping544,major,minor,patch)) {
-        shipping544::Sites s{};
+    const auto report54 = [&]<Image Build>() {
+        shipping54::Sites<Build> s{};
         if (!collect(s)) { return false; }
-        const shipping544::Review<DiskImage> check{file.base,*pe,file,s};
+        const shipping54::Review<Build,DiskImage> check{file.base,*pe,file,s};
         indexed_groups(s,check);
         report("per-view vignette",check.optics());
         group("renderer view copies",{s.from_init,s.from_view,s.init_info});
-        report("direct Present",shipping52::submission<shipping52::Submission::ue544>(s.common,*pe,code).has_value());
-        const auto a = shipping544::discover(file.base,file.size,file);
+        report("direct Present",shipping52::submission<shipping54::Patch<Build>::submission>(s.common,*pe,code).has_value());
+        const auto a = shipping54::discover<Build>(file.base,file.size,file);
         base_match = a.has_value();
+        if constexpr (Build==Image::shipping542) {
+            report("planar renderer",a && a->planar.construct);
+        }
         if (a) { report("TAA/TSR constructor",a->temporal_capable()); }
+        return true;
+    };
+    if (version_matches(Image::shipping542,major,minor,patch)) {
+        if (!report54.template operator()<Image::shipping542>()) { return false; }
+    } else if (version_matches(Image::shipping544,major,minor,patch)) {
+        if (!report54.template operator()<Image::shipping544>()) { return false; }
     } else if (shipping532::applicable(major,minor,patch)) {
         shipping532::Sites s{};
         if (!collect(s)) { return false; }

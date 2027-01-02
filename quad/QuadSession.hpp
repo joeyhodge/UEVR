@@ -105,6 +105,62 @@ struct Target {
     bool eligible() const { return viewport && resource && width && height && width<=16384 && height<=16384; }
 };
 
+// Present-local only. The renderer saw the engine target, but both the XR
+// copy and desktop sample an owned snapshot. Never replace the engine
+// resource in a packet or let a matching size authorize a different pair.
+struct StableSceneCopy {
+    Target input{};
+    uintptr_t destination{}, queue{};
+    bool ordered{};
+
+    Target origin(Target current, uintptr_t consumer) const noexcept {
+        if (!ordered || !queue || queue != consumer || !current.eligible() ||
+            current.resource != destination || destination == input.resource) { return {}; }
+        current.resource = input.resource;
+        return current == input && input.eligible() ? input : Target{};
+    }
+};
+
+// SHf can allocate a different external output every frame. Only use the
+// owned copy as a history key after two different inputs have reached it.
+// This is never evidence for claiming or submitting a frame.
+struct HistoryRotation {
+    void observe(uint64_t epoch, const Target& input, const StableSceneCopy& copy) noexcept {
+        auto output = input;
+        output.resource = copy.destination;
+        if (!epoch || !input.eligible() || copy.origin(output,copy.queue) != input) {
+            *this = {};
+            return;
+        }
+        if (epoch != m_epoch || output != m_output || copy.queue != m_queue) {
+            m_epoch = epoch;
+            m_output = output;
+            m_queue = copy.queue;
+            m_first = input.resource;
+            m_rotating = false;
+        } else if (input.resource != m_first) {
+            m_rotating = true;
+        }
+    }
+
+    void apply(temporal::Layout& layout, const Target& current) const noexcept {
+        if (!m_rotating || layout.epoch != m_epoch || layout.viewport != current.viewport ||
+            layout.generation != current.generation || layout.resource != current.resource ||
+            !current.eligible() || current.resource == m_output.resource) { return; }
+        auto output = current;
+        output.resource = m_output.resource;
+        if (output != m_output) { return; }
+        layout.resource = output.resource;
+        layout.owned_width = output.width;
+        layout.owned_height = output.height;
+    }
+private:
+    uint64_t m_epoch{};
+    Target m_output{};
+    uintptr_t m_queue{}, m_first{};
+    bool m_rotating{};
+};
+
 // An empty or UI-only xrEndFrame can succeed while the scene is black.
 // One call-local receipt joins the real copy and submission for this pair.
 struct NativeCopy {
@@ -177,12 +233,13 @@ struct DesktopSlate {
             dedicated == current && released && included;
     }
 
-    bool covers(const XrCompositionLayerBaseHeader& layer) const noexcept {
+    static bool whole_image(const XrCompositionLayerBaseHeader& layer, XrEyeVisibility eye,
+        XrSwapchain released, int32_t width, int32_t height) noexcept {
         if (!released || width <= 0 || height <= 0) { return false; }
         const auto whole = [&](const auto& ui) {
             const auto& image = ui.subImage;
             const auto& rect = image.imageRect;
-            return ui.eyeVisibility == XR_EYE_VISIBILITY_BOTH && image.swapchain == released &&
+            return ui.eyeVisibility == eye && image.swapchain == released &&
                 !image.imageArrayIndex && !rect.offset.x && !rect.offset.y &&
                 rect.extent.width == width && rect.extent.height == height;
         };
@@ -195,6 +252,10 @@ struct DesktopSlate {
         }
     }
 
+    bool covers(const XrCompositionLayerBaseHeader& layer) const noexcept {
+        return whole_image(layer, XR_EYE_VISIBILITY_BOTH, released, width, height);
+    }
+
     XrCompositionLayerBaseHeader* loading_layer(uint64_t current, XrSwapchain ui,
         std::span<XrCompositionLayerBaseHeader* const> layers) const noexcept {
         if (!included || !dedicated || !epoch || epoch != current || !ui || ui != released) { return nullptr; }
@@ -205,6 +266,39 @@ struct DesktopSlate {
             found = layer;
         }
         return found;
+    }
+};
+
+// Present-local, never cached. SHf draws the same movie and Slate to two
+// distinct eye images. A previous release or ImGui alone cannot cover a gap.
+struct CinematicPair {
+    XrSession owner{};
+    uint64_t epoch{}, returning{};
+    XrSwapchain left{}, right{};
+
+    // SHf expands its single 16:9 opening movie to twice the window width.
+    // Only undo that stretch after the Present-local movie handoff is proven.
+    constexpr bool expanded_movie(uint64_t width, uint32_t height, uint64_t screen_width, uint32_t screen_height) const noexcept {
+        return owner && bool(epoch) != bool(returning) && screen_width && screen_width <= 8192 &&
+            width == 2 * screen_width && height == screen_height && screen_width * 9 == uint64_t(height) * 16;
+    }
+
+    template<class Chain>
+    bool matches(XrSession session, uint64_t current, uint64_t ticket, XrSpace stage, XrSpace view,
+        const Chain& a, const Chain& b, const Chain& overlay,
+        std::span<XrCompositionLayerBaseHeader* const> layers) const noexcept {
+        if (!owner || owner != session || epoch != current || returning != ticket || bool(epoch) == bool(ticket) ||
+            !left || !right || left == right || left != a.handle || right != b.handle ||
+            a.width != b.width || a.height != b.height || layers.size() < 2 || layers.size() > 3) { return false; }
+        const auto valid = [&](size_t index, XrEyeVisibility eye, const Chain& chain) {
+            const auto* layer = layers[index];
+            return layer && !layer->next && layer->space && (layer->space == stage || layer->space == view) &&
+                DesktopSlate::whole_image(*layer, eye, chain.handle, chain.width, chain.height);
+        };
+        return valid(0, XR_EYE_VISIBILITY_LEFT, a) && valid(1, XR_EYE_VISIBILITY_RIGHT, b) &&
+            layers[0]->type == layers[1]->type && layers[0]->space == layers[1]->space &&
+            (layers.size() == 2 || (overlay.handle != left && overlay.handle != right &&
+                valid(2, XR_EYE_VISIBILITY_BOTH, overlay) && layers[2]->type == XR_TYPE_COMPOSITION_LAYER_QUAD));
     }
 };
 
@@ -355,10 +449,12 @@ public:
         return m_current;
     }
 
-    bool prepare(uint64_t epoch, uint32_t width, uint32_t height, Scene& scene, bool baseball_alignment = false) {
+    bool prepare(uint64_t epoch, uint32_t width, uint32_t height, Scene& scene, bool baseball_alignment = false,
+                 HistoryRotation* history = nullptr) {
         std::scoped_lock lock{m_lock};
         if (!epoch || epoch != m_current.epoch || !m_current.serial) { return false; }
         if (width != m_width || height != m_height) {
+            m_history = {};
             m_baseball.reset();
             m_layout = pack(m_config, width, height, m_changed ? &*m_changed : nullptr);
             m_next_layout.reset();
@@ -382,6 +478,7 @@ public:
         }
         scene.sample = m_current;
         scene.layout = m_baseball ? m_baseball->raster : *m_layout;
+        if (history) { *history = m_history; }
         return true;
     }
 
@@ -419,6 +516,7 @@ public:
             }
         }
         if (m_scene != scene.render_scene || m_player != scene.packet.key.owner || m_target != scene.target) {
+            if (m_scene != scene.render_scene || m_player != scene.packet.key.owner) { m_history = {}; }
             ++m_storage;
             m_ready = {};
             m_pending = {};
@@ -474,12 +572,14 @@ public:
 
     // This claim is final, including timeout, queue failure and release failure.
     std::optional<Scene> claim(uint64_t epoch, uint32_t frame, const Target& source, XrTime predicted,
-                               const char** reason = nullptr, const Sample* confirmation = nullptr) {
+                               const char** reason = nullptr, const Sample* confirmation = nullptr,
+                               const StableSceneCopy* snapshot = nullptr) {
         std::scoped_lock lock{m_lock};
         m_pending = {};
         m_ready = {};
         auto& scene = m_frames[frame % m_frames.size()];
         const auto reject = [&](const char* message) -> std::optional<Scene> {
+            m_history = {};
             if (reason) { *reason = message; }
             return {};
         };
@@ -492,6 +592,8 @@ public:
         if (scene.target != source) { return reject("different target"); }
         if (scene.sample.time != predicted) { return reject("different pose time"); }
         if (confirmation && !same_render_views(scene.sample, *confirmation)) { return reject("views changed at display time"); }
+        if (snapshot) { m_history.observe(epoch,source,*snapshot); }
+        else { m_history = {}; }
         m_pending = scene;
         m_pending->confirmed_at = confirmation ? confirmation->time : 0;
         return m_pending;
@@ -594,6 +696,7 @@ private:
     }
     void invalidate_locked() {
         ++m_storage;
+        m_history = {};
         m_baseball.reset();
         m_current = {};
         m_ready = {};
@@ -615,6 +718,7 @@ private:
     uint64_t m_storage{1}, m_sequence{}, m_claimed{}, m_ticket{};
     uintptr_t m_scene{}, m_player{};
     Target m_target{};
+    HistoryRotation m_history{};
     XrSwapchain m_bound_chain{};
     uint32_t m_image{};
     XrTime m_last_time{}, m_last_sample{};

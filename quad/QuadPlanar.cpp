@@ -10,6 +10,7 @@
 
 #include "QuadImage.hpp"
 #include "Quad427Planar.hpp"
+#include "Quad542Planar.hpp"
 #include "QuadDraw.hpp"
 #include "QuadPlanar.hpp"
 
@@ -35,6 +36,10 @@ bool matches(uintptr_t base, const Sites& s, const EngineAdapter& adapter) {
         return witness(read,base+site,{0xe8}) && read(base+site+1,delta) &&
             int64_t(site)+5+delta == int64_t(s.visible);
     };
+    if (image == Image::shipping542) {
+        const auto code = [&](uintptr_t p, auto& dst) { return read(base+p,dst); };
+        return shipping542::PlanarProbe::matches(s,code);
+    }
     if (adapter.legacy_passes()) {
         if (!s.construct || !s.destroy || !s.visible || !s.uniform || !s.store || !s.check ||
             !calls_visibility(s.check)) { return false; }
@@ -119,6 +124,10 @@ bool identify(const Draw& d, Family& f, uintptr_t owner, int offset) {
     const bool linked = d.focus_source != 0;
     const int count = f.pair || linked ? 2 : 4;
     __try {
+        if (a.image == Image::shipping542) {
+            return !linked && !offset && shipping542::identify(f, owner, d.viewport, d.scene.render_scene,
+                d.source_views, d.histories, [](uintptr_t p, auto type) { return field<decltype(type)>(p); });
+        }
         if (a.legacy_passes()) {
             return !linked && !offset && shipping427::identify(f, owner, d.viewport, d.scene.render_scene,
                 d.source_views, d.histories, [](uintptr_t p, auto type) { return field<decltype(type)>(p); });
@@ -276,6 +285,7 @@ bool install(const EngineAdapter& adapter, bool planar) {
     Sites s{};
     switch (image) {
     case Image::shipping427:
+    case Image::shipping542:
     case Image::shipping57: s = adapter.planar; break;
     case Image::shipping59: s = ship59; break;
     case Image::development59: s = dev59; break;
@@ -283,7 +293,8 @@ bool install(const EngineAdapter& adapter, bool planar) {
     default: return false;
     }
     const auto base = reinterpret_cast<uintptr_t>(utility::get_executable());
-    const auto on_uniform = image == Image::shipping57 ? &uniform<0xddc> : &uniform<0xe1c>;
+    const auto on_uniform = image == Image::shipping542 ? &uniform<shipping542::uniform_slot> :
+        image == Image::shipping57 ? &uniform<0xddc> : &uniform<0xe1c>;
     if (!matches(base,s,adapter)) { return false; }
     const auto prepare = [&](auto& hook, uintptr_t rva, auto callback) {
         hook = safetyhook::create_inline(reinterpret_cast<void*>(base+rva), callback, safetyhook::InlineHook::StartDisabled);

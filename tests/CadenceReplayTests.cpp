@@ -509,7 +509,8 @@ int test_native_openxr_submit_guard() {
         call == "vr->m_openxr->end_frame(quad_layers,submit_scene_depth,"
             "(ui_composition_request&1)?&m_openxr.ui_composition:nullptr,nullptr,dispatch_movie,omit_native_fix_scene"
             "#ifdefined(UEVR_ENABLE_QUAD_VIEWS),request_mirror?&mirror:nullptr,native_copy.color?&native_copy:nullptr"
-            ",quad_slate.loading&&quad_slate.receipt.included?&quad_slate.receipt:nullptr#endif"
+            ",quad_slate.loading&&quad_slate.receipt.included?&quad_slate.receipt:nullptr"
+            ",quad_slate.cinematic.owner?&quad_slate.cinematic:nullptr#endif"
             ",glory_frame.source!=uevr::ue60::GlorySource::None?&glory_frame:nullptr";
     expect(guard_start != std::string::npos && guard_end != std::string::npos &&
         dx12.find("if (!omit_native_fix_scene) {", guard_start) < guard_end &&

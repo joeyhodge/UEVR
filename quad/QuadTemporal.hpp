@@ -29,6 +29,7 @@ struct Layout {
     uintptr_t viewport{}, scene{}, resource{};
     std::array<uintptr_t,4> states{};
     std::array<Rect,4> tiles{};
+    uint32_t owned_width{}, owned_height{};
     bool operator==(const Layout&) const = default;
     bool needs_cut(const Layout& next) const { return (epoch || next.epoch) && *this != next; }
     // A skipped Quad draw can still run the stock two-view renderer.

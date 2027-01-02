@@ -1,7 +1,7 @@
 #include <type_traits>
 #include "QuadLinkCommon.hpp"
 #include "Quad427Optics.hpp"
-#include "Quad544.hpp"
+#include "Quad54.hpp"
 #include "QuadTemporal.hpp"
 
 namespace uevr::quadview::temporal {
@@ -29,7 +29,7 @@ bool main_view(const EngineAdapter& a, uintptr_t family, uintptr_t prefix, uintp
     const auto cut = view+a.temporal_cut;
     if (field<uint8_t>(cut+13)!=uint8_t(renderer)) { return false; }
     if (!a.indexed_all_views()) { return !field<uint8_t>(cut+14); }
-    // UE5.4.4 inserts CustomRenderPass between bIsViewInfo and bIsSceneCapture.
+    // UE5.4 inserts CustomRenderPass between bIsViewInfo and bIsSceneCapture.
     if (field<uintptr_t>(cut+20) || field<uint8_t>(cut+28) ||
         field<uintptr_t>(view+a.family_offset)!=family) { return false; }
     return field<uintptr_t>(prefix+i*sizeof(uintptr_t))==view;
@@ -48,7 +48,7 @@ bool prepare_views(const Config& config, Layout& previous, const Layout& next,
     const bool reset = config.enabled() && previous.needs_cut(next);
     // Unreal centers its vignette on each sub-view, producing an artificial
     // dark rim inside the wide image. Leave Native, grain and exposure alone.
-    const bool quad_lens = count == 4 && a.image == Image::shipping544;
+    const bool quad_lens = count == 4 && a.reviewed54();
     __try {
         WriteRegion region{};
         bool clear_lens[4]{};
@@ -70,15 +70,15 @@ bool prepare_views(const Config& config, Layout& previous, const Layout& next,
                 !main_view(a,family,prefix,v,i,false) ||
                 (reset && !region.covers(v+a.temporal_cut,1))) { return false; }
             if (quad_lens) {
-                const auto intensity = field<float>(v+shipping544::vignette);
+                const auto intensity = field<float>(v+shipping54::vignette);
                 if (!(intensity >= 0.f && intensity <= 1.f)) { return false; }
                 clear_lens[i] = intensity != 0.f;
-                if (clear_lens[i] && !region.covers(v+shipping544::vignette,sizeof(float))) { return false; }
+                if (clear_lens[i] && !region.covers(v+shipping54::vignette,sizeof(float))) { return false; }
             }
         }
         if (quad_lens) {
             for (int i=0;i<count;++i) {
-                if (clear_lens[i]) { assign<float>(views[i]+shipping544::vignette,0.f); }
+                if (clear_lens[i]) { assign<float>(views[i]+shipping54::vignette,0.f); }
             }
         }
         if (!config.enabled()) { return true; }

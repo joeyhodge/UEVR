@@ -4424,7 +4424,7 @@ std::optional<std::string> VR::initialize_openvr_input() {
 }
 
 #if defined(UEVR_ENABLE_QUAD_VIEWS)
-const char* VR::quad_blocker() const {
+const char* VR::quad_blocker(bool presenting_shf_movie) const {
     if (!quad_observing() || !m_quad_views->value()) { return "Not requested at startup"; }
     if (uevr::quadview::planar_conflict()) { return "Native: renderer wrote a conflicting planar eye slot"; }
     if (uevr::quadview::linked_lighting() == uevr::quadview::Lighting::rejected) {
@@ -4436,9 +4436,15 @@ const char* VR::quad_blocker() const {
         return "Requires a settled Native rendering method";
     }
     if (is_sceneview_compatibility_enabled()) { return "Disable SceneView Compatibility before starting Quad"; }
-    if (is_using_2d_screen() || is_stereo_emulation_enabled() || is_splitscreen_compatibility_enabled() ||
+    // Only the presentation owner can keep a running session during a movie.
+    // Draw and admission must still treat this as a non-Quad interval.
+    if (is_stereo_emulation_enabled() || is_splitscreen_compatibility_enabled() ||
         is_extreme_compatibility_mode_enabled()) {
         return "Incompatible stereo, screen or split-screen setting";
+    }
+    if (is_using_2d_screen()) {
+        if (!quad_shf_movie()) { return "Incompatible stereo, screen or split-screen setting"; }
+        if (!presenting_shf_movie) { return "SHf: automatic 2D movie; waiting for fresh 3D views"; }
     }
     if (m_native_openxr_wait_only->value() || m_native_stereo_fix_async_openxr_wait->value() ||
         m_native_stereo_fix_texture_array_submit->value()) { return "Requires the normal OpenXR wait and image path"; }
@@ -9428,6 +9434,9 @@ void VR::update_shf_auto_2d_mode(sdk::UGameEngine* engine) {
         if (!m_shf_auto_2d_active) {
             m_shf_auto_2d_previous_mode = m_2d_screen_mode->value();
             m_shf_auto_2d_active = true;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+            m_quad_shf_movie.store(!m_shf_auto_2d_previous_mode, std::memory_order_release);
+#endif
             spdlog::info(
                 "[SHf][Auto2D] active=true previous={} cutscene={} fov={:.3f} url={} target={}",
                 m_shf_auto_2d_previous_mode,
@@ -9444,6 +9453,9 @@ void VR::update_shf_auto_2d_mode(sdk::UGameEngine* engine) {
     if (m_shf_auto_2d_active) {
         m_2d_screen_mode->value() = m_shf_auto_2d_previous_mode;
         m_shf_auto_2d_active = false;
+#if defined(UEVR_ENABLE_QUAD_VIEWS)
+        m_quad_shf_movie.store(false, std::memory_order_release);
+#endif
         spdlog::info(
             "[SHf][Auto2D] active=false restored={} cutscene={} fov={} url={} target={}",
             m_shf_auto_2d_previous_mode,
